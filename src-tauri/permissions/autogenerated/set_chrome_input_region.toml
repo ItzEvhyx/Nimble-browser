@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-chrome-input-region"
+description = "Enables the set_chrome_input_region command without any pre-configured scope."
+commands.allow = ["set_chrome_input_region"]
+
+[[permission]]
+identifier = "deny-set-chrome-input-region"
+description = "Denies the set_chrome_input_region command without any pre-configured scope."
+commands.deny = ["set_chrome_input_region"]

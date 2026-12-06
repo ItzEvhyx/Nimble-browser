@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>New tab</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; color: #f6f6f6; }
+    body { margin: 0; background: #1f1f23; }
+    body[data-wallpaper-count="0"] { background: #3e3e3f; }
+    .wallpaper {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    body[data-wallpaper-open="true"]::before {
+      content: "";
+      position: fixed;
+      z-index: 1;
+      inset: 0;
+      background: linear-gradient(transparent 15%, rgb(0 0 0 / 33%) 52%, transparent 86%),
+        linear-gradient(transparent 85%, rgb(0 0 0 / 38%));
+      pointer-events: none;
+    }
+    main {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      box-sizing: border-box;
+      position: relative;
+      z-index: 2;
+      text-align: center;
+    }
+    .tab-mark {
+      display: grid;
+      place-items: center;
+      width: 46px;
+      height: 46px;
+      margin: 0 auto 10px;
+      background: #39393b;
+      border: 1px solid #646466;
+      border-radius: 14px;
+    }
+    h1 { margin: 0; font-size: clamp(28px, 4vw, 40px); line-height: 1.2; font-weight: 700; }
+    p { margin: 12px 0 0; color: #e2e2e3; font-size: 14px; line-height: 1.5; }
+    body[data-wallpaper-open="true"] main { text-shadow: 0 2px 8px #000; }
+    .wallpaper-picker {
+      position: fixed;
+      z-index: 3;
+      right: 16px;
+      bottom: 16px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 6px;
+      border: 1px solid rgb(255 255 255 / 28%);
+      border-radius: 999px;
+      background: rgb(31 31 35 / 75%);
+      color: #f6f6f6;
+      font-size: 12px;
+    }
+    .wallpaper-picker[hidden] { display: none; }
+    .wallpaper-picker button {
+      width: 30px;
+      height: 30px;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: inherit;
+      font: 20px/1 system-ui, sans-serif;
+      cursor: pointer;
+    }
+    .wallpaper-picker button:hover { background: rgb(255 255 255 / 15%); }
+  </style>
+</head>
+<body data-wallpaper-count="__WALLPAPER_COUNT__" data-wallpaper-open="__WALLPAPER_OPEN__">
+  <img class="wallpaper" id="wallpaper" alt="" decoding="async" __INITIAL_WALLPAPER_ATTRS__>
+  <main>
+    <div>
+      <span class="tab-mark" aria-hidden="true">
+        <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          stroke-width="1.6">
+          <rect x="3" y="4.5" width="18" height="15" rx="2.5"/>
+          <path d="M3 9.5h18"/>
+        </svg>
+      </span>
+      <h1>New tab</h1>
+      <p>Double-press / or Super to toggle browser tools</p>
+    </div>
+  </main>
+  <div class="wallpaper-picker" id="wallpaper-picker" role="group" aria-label="Placeholder wallpapers" __PICKER_HIDDEN__>
+    <button type="button" id="previous-wallpaper" aria-label="Previous wallpaper" title="Previous wallpaper">‹</button>
+    <output id="wallpaper-number" aria-live="polite">__INITIAL_WALLPAPER_LABEL__</output>
+    <button type="button" id="next-wallpaper" aria-label="Next wallpaper" title="Next wallpaper">›</button>
+  </div>
+  <script>
+    const count = Number(document.body.dataset.wallpaperCount);
+    const wallpaper = document.getElementById("wallpaper");
+    const picker = document.getElementById("wallpaper-picker");
+    const number = document.getElementById("wallpaper-number");
+    let index = 0;
+    let requestToken = 0;
+
+    function showWallpaper(next) {
+      index = (next + count) % count;
+      const url = "/wallpaper/" + index;
+      number.textContent = (index + 1) + " / " + count;
+      const token = ++requestToken;
+
+      const preloader = new Image();
+      preloader.decoding = "async";
+      preloader.onload = () => {
+        if (token !== requestToken) return;
+        wallpaper.src = url;
+        wallpaper.hidden = false;
+        document.body.dataset.wallpaperOpen = "true";
+      };
+      preloader.onerror = () => {
+        if (token !== requestToken) return;
+        wallpaper.hidden = true;
+        delete document.body.dataset.wallpaperOpen;
+      };
+      preloader.src = url;
+    }
+
+    wallpaper.addEventListener("load", () => {
+      wallpaper.hidden = false;
+      document.body.dataset.wallpaperOpen = "true";
+    });
+    wallpaper.addEventListener("error", () => {
+      wallpaper.hidden = true;
+      delete document.body.dataset.wallpaperOpen;
+    });
+    if (count > 0) {
+      if (!wallpaper.getAttribute("src")) {
+        showWallpaper(index);
+      } else {
+        number.textContent = (index + 1) + " / " + count;
+      }
+      picker.hidden = count < 2;
+      document.getElementById("previous-wallpaper").addEventListener("click", () => showWallpaper(index - 1));
+      document.getElementById("next-wallpaper").addEventListener("click", () => showWallpaper(index + 1));
+    } else {
+      delete document.body.dataset.wallpaperOpen;
+    }
+  </script>
+</body>
+</html>

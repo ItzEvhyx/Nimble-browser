@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-popup-transition-finished"
+description = "Enables the popup_transition_finished command without any pre-configured scope."
+commands.allow = ["popup_transition_finished"]
+
+[[permission]]
+identifier = "deny-popup-transition-finished"
+description = "Denies the popup_transition_finished command without any pre-configured scope."
+commands.deny = ["popup_transition_finished"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-navigate-back"
+description = "Enables the navigate_back command without any pre-configured scope."
+commands.allow = ["navigate_back"]
+
+[[permission]]
+identifier = "deny-navigate-back"
+description = "Denies the navigate_back command without any pre-configured scope."
+commands.deny = ["navigate_back"]

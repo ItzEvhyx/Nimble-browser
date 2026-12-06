@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-tools-outside"
+description = "Enables the dismiss_tools_outside command without any pre-configured scope."
+commands.allow = ["dismiss_tools_outside"]
+
+[[permission]]
+identifier = "deny-dismiss-tools-outside"
+description = "Denies the dismiss_tools_outside command without any pre-configured scope."
+commands.deny = ["dismiss_tools_outside"]

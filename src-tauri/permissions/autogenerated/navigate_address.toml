@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-navigate-address"
+description = "Enables the navigate_address command without any pre-configured scope."
+commands.allow = ["navigate_address"]
+
+[[permission]]
+identifier = "deny-navigate-address"
+description = "Denies the navigate_address command without any pre-configured scope."
+commands.deny = ["navigate_address"]

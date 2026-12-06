@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-navigate-forward"
+description = "Enables the navigate_forward command without any pre-configured scope."
+commands.allow = ["navigate_forward"]
+
+[[permission]]
+identifier = "deny-navigate-forward"
+description = "Denies the navigate_forward command without any pre-configured scope."
+commands.deny = ["navigate_forward"]

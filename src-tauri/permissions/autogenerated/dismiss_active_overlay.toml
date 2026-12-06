@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-active-overlay"
+description = "Enables the dismiss_active_overlay command without any pre-configured scope."
+commands.allow = ["dismiss_active_overlay"]
+
+[[permission]]
+identifier = "deny-dismiss-active-overlay"
+description = "Denies the dismiss_active_overlay command without any pre-configured scope."
+commands.deny = ["dismiss_active_overlay"]
