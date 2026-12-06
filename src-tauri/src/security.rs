@@ -1,46 +1,82 @@
 use url::Url;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
-pub const SECONDARY_WINDOW_LABEL: &str = "secondary";
+pub const BROWSER_WINDOW_PREFIX: &str = "window-";
 pub const TOPBAR_WEBVIEW_LABEL: &str = "shell-topbar";
-pub const SECONDARY_TOPBAR_WEBVIEW_LABEL: &str = "shell-topbar-2";
-pub const MAX_BROWSER_WINDOWS: usize = 2;
+pub const TOPBAR_WEBVIEW_PREFIX: &str = "shell-topbar-";
 
-pub const TRUSTED_SHELL_WEBVIEWS: [&str; MAX_BROWSER_WINDOWS] =
-    [TOPBAR_WEBVIEW_LABEL, SECONDARY_TOPBAR_WEBVIEW_LABEL];
+#[cfg(test)]
+pub const TRUSTED_SHELL_CAPABILITY_PATTERNS: [&str; 2] = [TOPBAR_WEBVIEW_LABEL, "shell-topbar-*"];
 
-pub fn window_label_for_shell(shell_label: &str) -> &'static str {
-    if shell_label == SECONDARY_TOPBAR_WEBVIEW_LABEL {
-        SECONDARY_WINDOW_LABEL
+fn parse_secondary_window_number(suffix: &str) -> Option<u64> {
+    if suffix.is_empty() || suffix.starts_with('0') {
+        return None;
+    }
+    let seq = suffix.parse::<u64>().ok()?;
+    (seq >= 2).then_some(seq)
+}
+
+pub fn browser_window_label(window_seq: u64) -> String {
+    if window_seq <= 1 {
+        MAIN_WINDOW_LABEL.to_string()
     } else {
-        MAIN_WINDOW_LABEL
+        format!("{BROWSER_WINDOW_PREFIX}{window_seq}")
     }
 }
 
-pub fn topbar_label_for_window(window_label: &str) -> &'static str {
-    if window_label == SECONDARY_WINDOW_LABEL {
-        SECONDARY_TOPBAR_WEBVIEW_LABEL
-    } else {
-        TOPBAR_WEBVIEW_LABEL
-    }
+pub fn is_primary_browser_window(window_label: &str) -> bool {
+    window_label == MAIN_WINDOW_LABEL
 }
 
-pub fn peer_window_label(window_label: &str) -> &'static str {
-    if window_label == SECONDARY_WINDOW_LABEL {
-        MAIN_WINDOW_LABEL
-    } else {
-        SECONDARY_WINDOW_LABEL
+pub fn is_valid_browser_window_label(window_label: &str) -> bool {
+    if window_label == MAIN_WINDOW_LABEL {
+        return true;
     }
+    window_label
+        .strip_prefix(BROWSER_WINDOW_PREFIX)
+        .and_then(parse_secondary_window_number)
+        .is_some()
 }
 
-pub fn ensure_trusted_shell(webview_label: &str) -> Result<(), String> {
-    if TRUSTED_SHELL_WEBVIEWS.contains(&webview_label) {
-        Ok(())
-    } else {
-        Err(format!(
-            "unauthorized command caller webview `{webview_label}`"
-        ))
+pub fn window_label_for_shell(shell_label: &str) -> Option<String> {
+    if shell_label == TOPBAR_WEBVIEW_LABEL {
+        return Some(MAIN_WINDOW_LABEL.to_string());
     }
+    let seq = shell_label
+        .strip_prefix(TOPBAR_WEBVIEW_PREFIX)
+        .and_then(parse_secondary_window_number)?;
+    Some(format!("{BROWSER_WINDOW_PREFIX}{seq}"))
+}
+
+pub fn topbar_label_for_window(window_label: &str) -> String {
+    if window_label == MAIN_WINDOW_LABEL {
+        return TOPBAR_WEBVIEW_LABEL.to_string();
+    }
+    if let Some(seq) = window_label
+        .strip_prefix(BROWSER_WINDOW_PREFIX)
+        .and_then(parse_secondary_window_number)
+    {
+        return format!("{TOPBAR_WEBVIEW_PREFIX}{seq}");
+    }
+    TOPBAR_WEBVIEW_LABEL.to_string()
+}
+
+pub fn ensure_trusted_shell(webview_label: &str) -> Result<String, String> {
+    window_label_for_shell(webview_label)
+        .ok_or_else(|| format!("unauthorized command caller webview `{webview_label}`"))
+}
+
+pub fn ensure_trusted_shell_owner(
+    webview_label: &str,
+    owning_window_label: &str,
+) -> Result<String, String> {
+    let expected_window = ensure_trusted_shell(webview_label)?;
+    if expected_window != owning_window_label {
+        return Err(format!(
+            "trusted shell `{webview_label}` does not match owning window `{owning_window_label}`"
+        ));
+    }
+    Ok(expected_window)
 }
 
 pub fn is_allowed_shell_navigation(url: &Url, allow_dev_server: bool) -> bool {
@@ -162,31 +198,70 @@ mod tests {
 
     #[test]
     fn enforces_trusted_shell_labels() {
-        assert!(ensure_trusted_shell(TOPBAR_WEBVIEW_LABEL).is_ok());
-        assert!(ensure_trusted_shell(SECONDARY_TOPBAR_WEBVIEW_LABEL).is_ok());
-        assert!(ensure_trusted_shell("shell-topbar-3").is_err());
-        assert!(ensure_trusted_shell("content-0").is_err());
-        assert!(ensure_trusted_shell("main").is_err());
+        assert_eq!(
+            ensure_trusted_shell(TOPBAR_WEBVIEW_LABEL).as_deref(),
+            Ok(MAIN_WINDOW_LABEL)
+        );
+        assert_eq!(
+            ensure_trusted_shell("shell-topbar-2").as_deref(),
+            Ok("window-2")
+        );
+        assert_eq!(
+            ensure_trusted_shell("shell-topbar-3").as_deref(),
+            Ok("window-3")
+        );
+        assert_eq!(
+            ensure_trusted_shell("shell-topbar-42").as_deref(),
+            Ok("window-42")
+        );
+
+        for rejected in [
+            "shell-topbar-0",
+            "shell-topbar-1",
+            "shell-topbar-02",
+            "shell-topbar-",
+            "shell-topbar-evil",
+            "shell-topbar-3-extra",
+            "content-0",
+            "content-3",
+            "popup-1",
+            "main",
+            "window-2",
+        ] {
+            assert!(
+                ensure_trusted_shell(rejected).is_err(),
+                "expected `{rejected}` to be rejected"
+            );
+        }
 
         assert_eq!(
-            window_label_for_shell(TOPBAR_WEBVIEW_LABEL),
-            MAIN_WINDOW_LABEL
+            ensure_trusted_shell_owner(TOPBAR_WEBVIEW_LABEL, MAIN_WINDOW_LABEL).as_deref(),
+            Ok(MAIN_WINDOW_LABEL)
         );
         assert_eq!(
-            window_label_for_shell(SECONDARY_TOPBAR_WEBVIEW_LABEL),
-            SECONDARY_WINDOW_LABEL
+            ensure_trusted_shell_owner("shell-topbar-3", "window-3").as_deref(),
+            Ok("window-3")
         );
+        assert!(ensure_trusted_shell_owner("shell-topbar-3", MAIN_WINDOW_LABEL).is_err());
+        assert!(ensure_trusted_shell_owner("shell-topbar-3", "window-2").is_err());
+        assert!(ensure_trusted_shell_owner("content-0", "window-3").is_err());
+
         assert_eq!(
             topbar_label_for_window(MAIN_WINDOW_LABEL),
             TOPBAR_WEBVIEW_LABEL
         );
-        assert_eq!(
-            topbar_label_for_window(SECONDARY_WINDOW_LABEL),
-            SECONDARY_TOPBAR_WEBVIEW_LABEL
-        );
-        assert_eq!(peer_window_label(MAIN_WINDOW_LABEL), SECONDARY_WINDOW_LABEL);
-        assert_eq!(peer_window_label(SECONDARY_WINDOW_LABEL), MAIN_WINDOW_LABEL);
-        assert_eq!(MAX_BROWSER_WINDOWS, 2);
+        assert_eq!(topbar_label_for_window("window-2"), "shell-topbar-2");
+        assert_eq!(topbar_label_for_window("window-3"), "shell-topbar-3");
+        assert_eq!(browser_window_label(1), MAIN_WINDOW_LABEL);
+        assert_eq!(browser_window_label(2), "window-2");
+        assert_eq!(browser_window_label(3), "window-3");
+        assert!(is_primary_browser_window(MAIN_WINDOW_LABEL));
+        assert!(!is_primary_browser_window("window-2"));
+        assert!(is_valid_browser_window_label(MAIN_WINDOW_LABEL));
+        assert!(is_valid_browser_window_label("window-3"));
+        assert!(!is_valid_browser_window_label("window-1"));
+        assert!(!is_valid_browser_window_label("window-03"));
+        assert!(!is_valid_browser_window_label("popup-1"));
     }
 
     #[test]
@@ -335,9 +410,26 @@ mod tests {
                 .collect();
             assert_eq!(
                 webviews,
-                TRUSTED_SHELL_WEBVIEWS.to_vec(),
-                "capabilities must target only the trusted shell webview"
+                TRUSTED_SHELL_CAPABILITY_PATTERNS.to_vec(),
+                "capabilities must target only the trusted shell webview patterns"
             );
+            let matches_capability = |label: &str| {
+                webviews.iter().any(|pat| {
+                    if let Some(prefix) = pat.strip_suffix('*') {
+                        label.starts_with(prefix)
+                    } else {
+                        label == *pat
+                    }
+                })
+            };
+            assert!(matches_capability("shell-topbar"));
+            assert!(matches_capability("shell-topbar-2"));
+            assert!(matches_capability("shell-topbar-3"));
+            assert!(!matches_capability("content-0"));
+            assert!(!matches_capability("content-3"));
+            assert!(!matches_capability("popup-1"));
+            assert!(!matches_capability("main"));
+            assert!(!matches_capability("window-3"));
             assert_eq!(cap["local"], true);
 
             for perm in cap["permissions"]
@@ -356,6 +448,10 @@ mod tests {
         for expected in [
             "allow-get-shell-state",
             "allow-get-wallpaper",
+            "allow-get-wallpaper-asset",
+            "allow-wallpaper-action",
+            "allow-dismiss-qr-dialog",
+            "allow-save-qr-image",
             "allow-toggle-overlay",
             "allow-toggle-sidebar",
             "allow-set-sidebar-open",
@@ -369,9 +465,11 @@ mod tests {
             "allow-dismiss-popup-outside",
             "allow-dismiss-tools-outside",
             "allow-navigate-address",
+            "allow-query-address-suggestions",
             "allow-navigate-back",
             "allow-navigate-forward",
             "allow-reload-or-stop",
+            "allow-reload-tab",
             "allow-focus-content",
             "allow-cancel-download",
             "allow-clear-finished-downloads",

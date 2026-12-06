@@ -1,6 +1,6 @@
 // Use layout offsets so the sampled page backdrop stays aligned while chrome animates.
 const surfaces = document.querySelectorAll<HTMLElement>(
-  ".floating-glass, .sidebar-drawer, .popup-panel",
+  ".floating-glass, .sidebar-drawer, .popup-panel, .address-suggestions",
 );
 
 export function alignBackdrop(): void {

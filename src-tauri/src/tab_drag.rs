@@ -140,7 +140,7 @@ pub mod linux {
         NIMBLE_TAB_MIME, TAB_DRAG_INFO, TabDragPayload, TabDropTargetEvent, TabTearPreviewEvent,
         compute_drop_tab_index,
     };
-    use crate::security::{peer_window_label, topbar_label_for_window};
+    use crate::security::topbar_label_for_window;
     use crate::{DetachSide, ShellState};
 
     const PREVIEW_W: i32 = 296;
@@ -736,7 +736,7 @@ pub mod linux {
                 });
                 if is_source_window && y > TAB_STRIP_DROP_MAX_Y {
                     emit_drop_target(&app_h, &w, false, None);
-                    let has_peer = app_h.get_window(peer_window_label(&w)).is_some();
+                    let has_peer = crate::has_other_browser_window(&app_h, &w);
                     if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
                         && (snap.tabs.len() > 1 || has_peer)
                     {
@@ -894,7 +894,7 @@ pub mod linux {
                 });
                 if is_source_window {
                     emit_drop_target(&app_h, &w, false, None);
-                    let has_peer = app_h.get_window(peer_window_label(&w)).is_some();
+                    let has_peer = crate::has_other_browser_window(&app_h, &w);
                     if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
                         && (snap.tabs.len() > 1 || has_peer)
                     {

@@ -10,7 +10,7 @@
   <body class="surface-topbar" hidden>
     <!-- Instant New Tab Stage (rendered directly in trusted shell; zero extra WebView/process) -->
     <section id="new-tab-stage" class="new-tab-stage" aria-label="New tab" hidden>
-      <img id="new-tab-wallpaper" class="new-tab-wallpaper" alt="" hidden />
+      <div id="new-tab-wallpaper" class="new-tab-wallpaper" aria-hidden="true"></div>
       <main class="new-tab-center">
         <div>
           <picture class="new-tab-mark">
@@ -21,11 +21,10 @@
           <p class="new-tab-hint">Double-press / or Super to toggle browser tools</p>
         </div>
       </main>
-      <div class="wallpaper-picker" id="wallpaper-picker" role="group" aria-label="Placeholder wallpapers" hidden>
-        <button type="button" id="previous-wallpaper" aria-label="Previous wallpaper" title="Previous wallpaper">‹</button>
-        <output id="wallpaper-number" aria-live="polite"></output>
-        <button type="button" id="next-wallpaper" aria-label="Next wallpaper" title="Next wallpaper">›</button>
-      </div>
+      <button class="wallpaper-trigger" id="btn-choose-wallpaper" type="button" aria-haspopup="dialog" aria-controls="wallpaper-dialog" aria-expanded="false" aria-label="Choose wallpaper" hidden>
+        <span class="wallpaper-trigger-icon" aria-hidden="true"></span>
+        Wallpaper
+      </button>
     </section>
 
     <!-- Full Download History Stage (blank dark page with NO wallpaper; past 31 days) -->
@@ -421,6 +420,7 @@
         id="btn-reload"
         class="nav-icon-btn" data-chrome-control
         type="button"
+        disabled
         aria-label="Reload"
         title="Reload"
       >
@@ -434,39 +434,46 @@
         />
       </button>
       <span class="control-divider" aria-hidden="true"></span>
-      <div id="omnibox-pill" class="glass-pill omnibox-pill floating-glass" data-chrome-control data-security="neutral">
-        <form id="address-form" class="address-field" novalidate>
-          <img
-            id="icon-search"
-            class="icon-img search-icon"
-            width="16"
-            height="16"
-            alt=""
-            aria-hidden="true"
-          />
-          <span
-            id="connection-badge"
-            class="connection-badge"
-            hidden
-            role="status"
-            aria-live="polite"
-          ></span>
-          <input
-            id="address-input"
-            class="address-input"
-            type="text"
-            inputmode="url"
-            autocomplete="off"
-            autocapitalize="off"
-            spellcheck="false"
-            placeholder="Search or enter a URL"
-            aria-label="Search or enter a URL"
-          />
-        </form>
+      <div id="omnibox" class="omnibox">
+        <div id="omnibox-pill" class="glass-pill omnibox-pill floating-glass" data-chrome-control data-security="neutral">
+          <form id="address-form" class="address-field" novalidate>
+            <img
+              id="icon-search"
+              class="icon-img search-icon"
+              width="16"
+              height="16"
+              alt=""
+              aria-hidden="true"
+            />
+            <span
+              id="connection-badge"
+              class="connection-badge"
+              hidden
+              role="status"
+              aria-live="polite"
+            ></span>
+            <input
+              id="address-input"
+              class="address-input"
+              type="text"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="Search or enter a URL"
+              role="combobox"
+              aria-label="Search or enter a URL"
+              aria-autocomplete="list"
+              aria-controls="address-suggestions"
+              aria-expanded="false"
+            />
+          </form>
 
-        <div class="load-progress-track" aria-hidden="true">
-          <div id="load-progress-bar" class="load-progress-bar"></div>
+          <div class="load-progress-track" aria-hidden="true">
+            <div id="load-progress-bar" class="load-progress-bar"></div>
+          </div>
         </div>
+        <div id="address-suggestions" class="address-suggestions" role="listbox" aria-label="Address suggestions" hidden></div>
       </div>
 
       <button
@@ -836,6 +843,40 @@
         <button id="btn-detail-open" class="popup-text-btn" type="button" hidden>Open file</button>
       </footer>
     </section>
+
+    <dialog id="wallpaper-dialog" class="nimble-dialog wallpaper-dialog" aria-labelledby="wallpaper-title">
+      <header class="nimble-dialog-heading">
+        <h2 id="wallpaper-title">New Tab wallpaper</h2>
+        <button id="btn-close-wallpaper" class="nimble-dialog-close" type="button" aria-label="Close wallpaper picker" autofocus>×</button>
+      </header>
+      <div class="wallpaper-preview"><img id="wallpaper-preview-img" alt="" hidden /></div>
+      <button id="btn-wallpaper-defaults" class="wallpaper-defaults-choice" type="button" aria-pressed="false">
+        <span>Nimble defaults</span>
+        <small>Shuffle on new tabs</small>
+      </button>
+      <section class="wallpaper-uploads" aria-labelledby="wallpaper-uploads-title">
+        <div class="wallpaper-uploads-heading">
+          <h3 id="wallpaper-uploads-title">Your wallpapers</h3>
+          <button id="btn-wallpaper-upload" class="nimble-dialog-action" type="button">Upload image</button>
+        </div>
+        <ul class="wallpaper-recent" id="wallpaper-recent" aria-label="Recent wallpaper uploads" hidden></ul>
+        <button id="btn-wallpaper-clear" class="wallpaper-clear" type="button" hidden>Clear saved uploads</button>
+      </section>
+      <p id="wallpaper-status" class="nimble-dialog-status" role="status" hidden></p>
+    </dialog>
+
+    <dialog id="qr-dialog" class="nimble-dialog qr-dialog" aria-labelledby="qr-dialog-title" aria-describedby="qr-dialog-destination">
+      <header class="nimble-dialog-heading">
+        <h2 id="qr-dialog-title">QR code for this link</h2>
+        <button id="btn-close-qr" class="nimble-dialog-close" type="button" aria-label="Close QR code" autofocus>×</button>
+      </header>
+      <div class="qr-dialog-preview"><img id="qr-dialog-image" alt="QR code for this link" hidden /></div>
+      <p class="qr-dialog-destination" id="qr-dialog-destination" dir="auto"></p>
+      <p id="qr-dialog-status" class="nimble-dialog-status" role="status" hidden></p>
+      <div class="qr-dialog-actions">
+        <button id="btn-save-qr" class="nimble-dialog-action" type="button" disabled>Save PNG</button>
+      </div>
+    </dialog>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

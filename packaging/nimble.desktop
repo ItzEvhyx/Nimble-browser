@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Nimble
+GenericName=Web Browser
+Comment=Lightweight standalone personal desktop browser
+Exec=__NIMBLE_BIN__ %u
+Icon=nimble
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=browser;web;internet;development;localhost;
+StartupNotify=true
+StartupWMClass=nimble

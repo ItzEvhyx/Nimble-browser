@@ -358,7 +358,8 @@ fn crop_image(snapshot: &ImageSurface, content: LogicalRect, shell: LogicalRect)
 }
 
 fn set_image(app: &AppHandle, win: &str, image: Option<(&str, LogicalRect)>) {
-    let Some(shell) = app.get_webview(topbar_label_for_window(win)) else {
+    let topbar_label = topbar_label_for_window(win);
+    let Some(shell) = app.get_webview(&topbar_label) else {
         return;
     };
     let css = match image {

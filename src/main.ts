@@ -1,7 +1,10 @@
 import "@fontsource/dm-sans/latin-400.css";
 import "@fontsource/rubik/latin-700.css";
 import "./styles.css";
+import { binaryPayloadLength, imageSrcFromBytes } from "./binaryImage";
 import { alignBackdrop } from "./glassBackdrop";
+import { createQrDialog } from "./qrDialog";
+import { createWallpaperControls } from "./wallpaper";
 
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -42,6 +45,8 @@ import {
 } from "./overlayCoordinator";
 import type {
   ActiveOverlay,
+  AddressSuggestion,
+  AddressSuggestionsResult,
   AppearanceMode,
   BrowserTab,
   ConnectionSecurity,
@@ -71,6 +76,7 @@ const downloadsBtn = document.getElementById("btn-downloads") as HTMLButtonEleme
 const downloadsProgressFill = document.getElementById("downloads-progress-fill") as HTMLElement;
 const extensionsBtn = document.getElementById("btn-extensions") as HTMLButtonElement;
 const menuBtn = document.getElementById("btn-menu") as HTMLButtonElement;
+const omnibox = document.getElementById("omnibox") as HTMLElement;
 const omniboxPill = document.getElementById("omnibox-pill") as HTMLElement;
 const backBtn = document.getElementById("btn-back") as HTMLButtonElement;
 const forwardBtn = document.getElementById("btn-forward") as HTMLButtonElement;
@@ -78,6 +84,8 @@ const reloadBtn = document.getElementById("btn-reload") as HTMLButtonElement;
 const reloadIcon = document.getElementById("icon-reload") as HTMLImageElement;
 const addressForm = document.getElementById("address-form") as HTMLFormElement;
 const addressInput = document.getElementById("address-input") as HTMLInputElement;
+const addressLeadingIcon = document.getElementById("icon-search") as HTMLImageElement;
+const addressSuggestions = document.getElementById("address-suggestions") as HTMLElement;
 const connectionBadge = document.getElementById("connection-badge") as HTMLElement;
 const loadProgressBar = document.getElementById("load-progress-bar") as HTMLElement;
 
@@ -92,11 +100,6 @@ const workspaceStatus = document.getElementById("workspace-status") as HTMLEleme
 const workspaceStatusMessage = document.getElementById("workspace-status-message") as HTMLElement;
 
 const newTabStage = document.getElementById("new-tab-stage") as HTMLElement;
-const newTabWallpaper = document.getElementById("new-tab-wallpaper") as HTMLImageElement;
-const wallpaperPicker = document.getElementById("wallpaper-picker") as HTMLElement;
-const prevWallpaperBtn = document.getElementById("previous-wallpaper") as HTMLButtonElement;
-const nextWallpaperBtn = document.getElementById("next-wallpaper") as HTMLButtonElement;
-const wallpaperNumber = document.getElementById("wallpaper-number") as HTMLOutputElement;
 
 const downloadsPageStage = document.getElementById("downloads-page-stage") as HTMLElement;
 const downloadsSearchInput = document.getElementById("downloads-search-input") as HTMLInputElement;
@@ -219,13 +222,21 @@ const tabItems = new Map<number, HTMLElement>();
 let latestSnapshot: ShellSnapshot | null = null;
 let isEditingAddress = false;
 let inlineInputError: string | null = null;
+let addressCompositionStartValue: string | null = null;
+let addressQueryGeneration = 0;
+let currentAddressQuery: string | null = null;
+let addressSuggestionItems: AddressSuggestion[] = [];
+let activeAddressSuggestion = -1;
 let lastRenderedPopupKind: ActiveOverlay | null = null;
 let previousInputRegion = "";
+let chromeInputUpdate = Promise.resolve();
 
-let wallpaperCount = 0;
-let wallpaperIndex = 0;
-let wallpaperObjectUrl: string | null = null;
-let wallpaperLoadSeq = 0;
+const wallpaperControls = createWallpaperControls(reducedMotionQuery, async () => {
+  if (latestSnapshot?.toolsVisible || latestSnapshot?.activeOverlay) {
+    render(await invoke<ShellSnapshot>("dismiss_tools_outside"));
+  }
+}, render);
+const qrDialog = createQrDialog(render);
 let lastShellSlashTapMs = 0;
 
 // Tab drag state
@@ -290,49 +301,40 @@ function layoutRectOf(el: HTMLElement): LogicalRect | null {
 }
 
 function syncChromeInput(force = false): void {
-  if (!latestSnapshot || isInternalPage(latestSnapshot.activePage)) {
-    previousInputRegion = "";
-    return;
-  }
+  if (!latestSnapshot) return;
   const rects: LogicalRect[] = [];
-  if (!topRowEl.hidden && toolsController.isOpen()) {
-    const bar = layoutRectOf(topRowEl);
-    if (bar) rects.push(bar);
-  }
-  if (!sidebarDrawerEl.hidden && sidebarController.isOpen()) {
-    const sidebar = layoutRectOf(sidebarDrawerEl);
-    if (sidebar) rects.push(sidebar);
-  }
-  if (!popupPanelEl.hidden && popupController.isOpen()) {
-    const popup = layoutRectOf(popupPanelEl);
-    if (popup) rects.push(popup);
-  }
-  if (!downloadDetailsPopup.hidden) {
-    const details = downloadDetailsPopup.getBoundingClientRect();
-    if (details.width > 0 && details.height > 0) {
-      rects.push({
-        x: details.left,
-        y: details.top,
-        width: details.width,
-        height: details.height,
-      });
+  const suggestionsOpen = !addressSuggestions.hidden;
+  if (!isInternalPage(latestSnapshot.activePage)) {
+    if (!topRowEl.hidden && toolsController.isOpen()) {
+      const bar = layoutRectOf(topRowEl);
+      if (bar) rects.push(bar);
+      const suggestions = layoutRectOf(addressSuggestions);
+      if (suggestions) rects.push(suggestions);
+    }
+    if (!sidebarDrawerEl.hidden && sidebarController.isOpen()) {
+      const sidebar = layoutRectOf(sidebarDrawerEl);
+      if (sidebar) rects.push(sidebar);
+    }
+    if (!popupPanelEl.hidden && popupController.isOpen()) {
+      const popup = layoutRectOf(popupPanelEl);
+      if (popup) rects.push(popup);
+    }
+    for (const popover of [downloadDetailsPopup, findBarEl]) {
+      if (popover.hidden) continue;
+      const { left: x, top: y, width, height } = popover.getBoundingClientRect();
+      if (width > 0 && height > 0) rects.push({ x, y, width, height });
     }
   }
-  if (!findBarEl.hidden) {
-    const fb = findBarEl.getBoundingClientRect();
-    if (fb.width > 0 && fb.height > 0) {
-      rects.push({
-        x: fb.left,
-        y: fb.top,
-        width: fb.width,
-        height: fb.height,
-      });
-    }
-  }
-  const key = JSON.stringify(rects);
+  const region = { rects, suggestionsOpen };
+  const key = JSON.stringify(region);
   if (!force && key === previousInputRegion) return;
   previousInputRegion = key;
-  void invoke("set_chrome_input_region", { rects });
+  // Keep native Escape handling in sync when the list opens and closes rapidly.
+  chromeInputUpdate = chromeInputUpdate
+    .then(() => invoke<void>("set_chrome_input_region", region))
+    .catch(() => {
+      if (previousInputRegion === key) previousInputRegion = "";
+    });
 }
 
 const toolsController = new DrawerController({
@@ -400,53 +402,6 @@ const popupController = new DrawerController({
     void invoke("popup_transition_finished");
   },
 });
-
-async function loadWallpaper(nextIndex: number): Promise<void> {
-  if (wallpaperCount <= 0) {
-    newTabWallpaper.hidden = true;
-    delete newTabStage.dataset.wallpaperOpen;
-    wallpaperPicker.hidden = true;
-    return;
-  }
-
-  wallpaperIndex = ((nextIndex % wallpaperCount) + wallpaperCount) % wallpaperCount;
-  wallpaperNumber.textContent = `${wallpaperIndex + 1} / ${wallpaperCount}`;
-  wallpaperPicker.hidden = wallpaperCount < 2;
-
-  const seq = ++wallpaperLoadSeq;
-  try {
-    const bytes = await invoke<ArrayBuffer>("get_wallpaper", { index: wallpaperIndex });
-    if (seq !== wallpaperLoadSeq) return;
-    if (!(bytes instanceof ArrayBuffer) || bytes.byteLength === 0) {
-      newTabWallpaper.hidden = true;
-      delete newTabStage.dataset.wallpaperOpen;
-      return;
-    }
-    const nextUrl = URL.createObjectURL(new Blob([bytes]));
-    const previousUrl = wallpaperObjectUrl;
-    wallpaperObjectUrl = nextUrl;
-    newTabWallpaper.onload = () => {
-      newTabWallpaper.hidden = false;
-      newTabStage.dataset.wallpaperOpen = "true";
-      if (previousUrl) {
-        URL.revokeObjectURL(previousUrl);
-      }
-    };
-    newTabWallpaper.onerror = () => {
-      newTabWallpaper.hidden = true;
-      delete newTabStage.dataset.wallpaperOpen;
-      if (previousUrl) {
-        URL.revokeObjectURL(previousUrl);
-      }
-    };
-    newTabWallpaper.src = nextUrl;
-  } catch {
-    if (seq === wallpaperLoadSeq) {
-      newTabWallpaper.hidden = true;
-      delete newTabStage.dataset.wallpaperOpen;
-    }
-  }
-}
 
 async function runTabAction(action: TabAction): Promise<void> {
   if (action.kind !== "select") {
@@ -1629,10 +1584,15 @@ async function renderPdfDocument(
   for (let page = 1; page <= maxPages; page += 1) {
     if (seq !== pdfRenderSeq) return;
     try {
-      const bytes = await invoke<ArrayBuffer>("render_pdf_page", { path, page, dpi });
+      const bytes = await invoke<ArrayBuffer | Uint8Array | number[]>("render_pdf_page", {
+        path,
+        page,
+        dpi,
+      });
       if (seq !== pdfRenderSeq) return;
-      const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
-      pdfObjectUrls.push(url);
+      if (binaryPayloadLength(bytes) === 0) continue;
+      const { src: url, isObjectUrl } = await imageSrcFromBytes(bytes, "image/png");
+      if (isObjectUrl) pdfObjectUrls.push(url);
 
       const frame = document.createElement("div");
       frame.className = "pdf-page-frame";
@@ -2048,7 +2008,145 @@ function renderConnectionBadge(
   }
 }
 
+function setAddressIcon(icon: HTMLImageElement, faviconDataUrl?: string | null): void {
+  const favicon = faviconDataUrl?.startsWith("data:image/png;base64,") ? faviconDataUrl : null;
+  const src = favicon ?? searchIconUrl;
+  icon.classList.toggle("icon-img", !favicon);
+  if (icon.getAttribute("src") !== src) icon.src = src;
+}
+
+function useAddressIconFallback(icon: HTMLImageElement): void {
+  icon.addEventListener("error", () => setAddressIcon(icon));
+}
+
+function selectAddressSuggestion(index: number): void {
+  addressSuggestions.children[activeAddressSuggestion]?.setAttribute("aria-selected", "false");
+  activeAddressSuggestion = index;
+  const option = addressSuggestions.children[index];
+  if (option) {
+    option.setAttribute("aria-selected", "true");
+    addressInput.setAttribute("aria-activedescendant", option.id);
+    option.scrollIntoView({ block: "nearest" });
+  } else {
+    addressInput.removeAttribute("aria-activedescendant");
+  }
+  const suggestion = addressSuggestionItems[index] ?? addressSuggestionItems[0];
+  setAddressIcon(addressLeadingIcon, suggestion?.faviconDataUrl);
+}
+
+function renderAddressSuggestions(items: AddressSuggestion[]): void {
+  addressSuggestionItems = items;
+  addressSuggestions.replaceChildren(
+    ...items.map((item, index) => {
+      const option = document.createElement("div");
+      option.id = `address-suggestion-${index}`;
+      option.className = "address-suggestion";
+      option.dataset.kind = item.kind;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", "false");
+      option.title = item.displayUrl || item.title;
+
+      const icon = document.createElement("img");
+      icon.className = "address-suggestion-icon";
+      icon.width = 16;
+      icon.height = 16;
+      icon.alt = "";
+      useAddressIconFallback(icon);
+      setAddressIcon(icon, item.faviconDataUrl);
+
+      const copy = document.createElement("span");
+      copy.className = "address-suggestion-copy";
+      const title = document.createElement("span");
+      title.className = "address-suggestion-title";
+      title.textContent = item.title;
+      copy.append(title);
+
+      if (item.displayUrl && item.displayUrl !== item.title) {
+        const destination = document.createElement("span");
+        destination.className = "address-suggestion-destination";
+        destination.textContent = item.displayUrl;
+        copy.append(destination);
+      }
+
+      option.append(icon, copy);
+      if (item.kind === "open-tab") {
+        const action = document.createElement("span");
+        action.className = "address-suggestion-action";
+        action.textContent = "Switch to tab";
+        option.append(action);
+      }
+      option.addEventListener("click", () => void submitAddress(item));
+      return option;
+    }),
+  );
+  addressSuggestions.hidden = items.length === 0;
+  addressInput.setAttribute("aria-expanded", String(!addressSuggestions.hidden));
+  selectAddressSuggestion(-1);
+  alignBackdrop();
+  syncChromeInput();
+}
+
+function closeAddressSuggestions(): void {
+  addressQueryGeneration += 1;
+  currentAddressQuery = null;
+  if (!addressSuggestions.hidden) renderAddressSuggestions([]);
+}
+
+async function queryAddressSuggestions(): Promise<void> {
+  const draft = addressInput.value;
+  if (draft === currentAddressQuery) return;
+  closeAddressSuggestions();
+  const query = draft.trim();
+  if (!query || !latestSnapshot?.toolsVisible || document.activeElement !== addressInput) return;
+
+  currentAddressQuery = draft;
+  const generation = addressQueryGeneration;
+  try {
+    const result = await invoke<AddressSuggestionsResult>("query_address_suggestions", {
+      query,
+      generation,
+    });
+    if (result.generation === generation
+      && generation === addressQueryGeneration
+      && draft === addressInput.value
+      && document.activeElement === addressInput
+      && latestSnapshot?.toolsVisible
+      && latestSnapshot.activeTab === result.tabId
+      && latestSnapshot.activeWorkspaceId === result.workspaceId) {
+      renderAddressSuggestions(result.items);
+    }
+  } catch {
+    // Address navigation remains available if local suggestions could not be loaded.
+  }
+}
+
+async function submitAddress(suggestion?: AddressSuggestion): Promise<void> {
+  const input = suggestion?.url ?? suggestion?.searchQuery ?? addressInput.value;
+  closeAddressSuggestions();
+  const generation = addressQueryGeneration;
+  try {
+    inlineInputError = null;
+    if (suggestion?.kind === "open-tab" && suggestion.tabId !== null) {
+      await runTabAction({ kind: "select", id: suggestion.tabId });
+      return;
+    }
+    const next = await invoke<ShellSnapshot>("navigate_address", { input });
+    if (generation === addressQueryGeneration) {
+      isEditingAddress = false;
+      addressInput.blur();
+    }
+    render(next);
+  } catch (err) {
+    if (generation !== addressQueryGeneration) return;
+    inlineInputError = String(err);
+    if (latestSnapshot) render(latestSnapshot);
+    addressInput.focus();
+  }
+}
+
 function resetAddressEditing(state: ShellSnapshot | null): void {
+  closeAddressSuggestions();
+  addressCompositionStartValue = null;
   isEditingAddress = false;
   inlineInputError = null;
   omniboxPill.classList.remove("is-focused");
@@ -2063,6 +2161,8 @@ function resetAddressEditing(state: ShellSnapshot | null): void {
 function render(state: ShellSnapshot): void {
   if (latestSnapshot && state.revision < latestSnapshot.revision) return;
   const changedTab = latestSnapshot !== null && latestSnapshot.activeTab !== state.activeTab;
+  const changedWorkspace = latestSnapshot !== null
+    && latestSnapshot.activeWorkspaceId !== state.activeWorkspaceId;
   const prevInternal = latestSnapshot ? isInternalPage(latestSnapshot.activePage) : null;
   const nextInternal = isInternalPage(state.activePage);
   const changedInternal = prevInternal === null || prevInternal !== nextInternal;
@@ -2078,7 +2178,9 @@ function render(state: ShellSnapshot): void {
   if (state.sidebarOpen || latestSnapshot?.sidebarOpen) renderWorkspaces(state);
   latestSnapshot = state;
   const nav = state.navigation;
-  if (changedTab) {
+  if (changedTab || changedWorkspace) {
+    closeAddressSuggestions();
+    addressCompositionStartValue = null;
     inlineInputError = null;
     closeDownloadDetails();
   }
@@ -2093,6 +2195,7 @@ function render(state: ShellSnapshot): void {
   document.body.dataset.newTab = String(state.isNewTab);
   document.body.dataset.internalPage = String(nextInternal);
   document.body.dataset.pageKind = state.activePage.kind;
+  document.body.dataset.toolsVisible = String(state.toolsVisible);
 
   addressInput.placeholder =
     state.preferences.searchProvider === "brave"
@@ -2121,14 +2224,11 @@ function render(state: ShellSnapshot): void {
     pdfPagesContainer.replaceChildren();
   }
 
-  if (state.wallpaperCount !== wallpaperCount) {
-    wallpaperCount = state.wallpaperCount;
-    if (wallpaperCount > 0 && !wallpaperObjectUrl) {
-      void loadWallpaper(0);
-    } else if (wallpaperCount === 0) {
-      wallpaperPicker.hidden = true;
-    }
-  }
+  wallpaperControls.render(
+    newTabStage.hidden ? null : state.wallpaper ?? null,
+    newTabStage.hidden ? null : state.activeTab,
+  );
+  qrDialog.render(state.qrDialog ?? null);
 
   const toolsVisibilityChanged = toolsController.isOpen() !== state.toolsVisible;
   toolsController.setOpen(state.toolsVisible);
@@ -2179,8 +2279,16 @@ function render(state: ShellSnapshot): void {
 
   const isLoading = !nextInternal && nav.isLoading;
   reloadIcon.src = isLoading ? stopIconUrl : reloadIconUrl;
+  reloadBtn.disabled = nextInternal;
   reloadBtn.setAttribute("aria-label", isLoading ? "Stop loading" : "Reload");
-  reloadBtn.title = isLoading ? "Stop loading" : "Reload";
+  reloadBtn.title = nextInternal
+    ? "Reload"
+    : `${isLoading ? "Stop loading\n" : ""}Reload (Ctrl+R)\nForce Reload (Ctrl+Shift+R)`;
+  if (nextInternal || isLoading) {
+    reloadBtn.removeAttribute("aria-keyshortcuts");
+  } else {
+    reloadBtn.setAttribute("aria-keyshortcuts", "Control+R");
+  }
 
   omniboxPill.dataset.security = inlineInputError
     ? "input-error"
@@ -2190,7 +2298,7 @@ function render(state: ShellSnapshot): void {
   omniboxPill.dataset.loading = String(isLoading);
 
   const address = addressDisplayFor(state);
-  if ((changedTab || !isEditingAddress) && addressInput.value !== address) {
+  if ((changedTab || changedWorkspace || !isEditingAddress) && addressInput.value !== address) {
     addressInput.value = address;
   }
 
@@ -2217,6 +2325,7 @@ function render(state: ShellSnapshot): void {
 }
 
 function focusAndSelectAddress(): void {
+  closeAddressSuggestions();
   if (latestSnapshot && !isEditingAddress) {
     addressInput.value = addressDisplayFor(latestSnapshot);
   }
@@ -2238,6 +2347,7 @@ async function triggerOverlay(overlay: ActiveOverlay): Promise<void> {
 
 async function init(): Promise<void> {
   mountIcons();
+  useAddressIconFallback(addressLeadingIcon);
   newTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
   newWorkspaceBtn.addEventListener("click", () => setCreatingWorkspace(true));
   newWorkspaceInput.addEventListener("input", () => {
@@ -2276,9 +2386,6 @@ async function init(): Promise<void> {
     closeWorkspaceDeleteConfirm();
     void runWorkspaceAction({ kind: "remove", id, moveTabsTo });
   });
-  prevWallpaperBtn.addEventListener("click", () => void loadWallpaper(wallpaperIndex - 1));
-  nextWallpaperBtn.addEventListener("click", () => void loadWallpaper(wallpaperIndex + 1));
-
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-window-action]")) {
     button.addEventListener("click", () => {
       void invoke("window_action", { action: button.dataset.windowAction });
@@ -2420,9 +2527,11 @@ async function init(): Promise<void> {
 
   // Outside-click handling inside the unified shell:
   document.addEventListener("pointerdown", (event) => {
-    if (!latestSnapshot) return;
+    if (!latestSnapshot || wallpaperControls.isOpen() || qrDialog.isOpen()) return;
     const target = event.target as HTMLElement | null;
     if (!target) return;
+
+    if (!omnibox.contains(target)) closeAddressSuggestions();
 
     const inDetails = Boolean(target.closest("#download-details-popup"));
     if (!downloadDetailsPopup.hidden && !inDetails) {
@@ -2433,7 +2542,7 @@ async function init(): Promise<void> {
     const inSidebar = Boolean(target.closest("#nimble-sidebar-drawer"));
     const inTopRow = Boolean(target.closest("#top-row"));
     const inTabBar = Boolean(target.closest(".tab-bar"));
-    const inPicker = Boolean(target.closest("#wallpaper-picker"));
+    const onWallpaperTrigger = Boolean(target.closest("#btn-choose-wallpaper"));
     const inOverlayTrigger = Boolean(
       target.closest("#btn-downloads") ||
         target.closest("#btn-extensions") ||
@@ -2442,7 +2551,7 @@ async function init(): Promise<void> {
     );
 
     if (isInternalPage(latestSnapshot.activePage)) {
-      if (!inTopRow && !inTabBar && !inSidebar && !inPopup && !inDetails && !inPicker) {
+      if (!inTopRow && !inTabBar && !inSidebar && !inPopup && !inDetails && !onWallpaperTrigger) {
         if (latestSnapshot.toolsVisible || latestSnapshot.activeOverlay !== null) {
           resetAddressEditing(latestSnapshot);
           void invoke<ShellSnapshot>("dismiss_tools_outside").then(render);
@@ -2735,16 +2844,55 @@ async function init(): Promise<void> {
     addressInput.select();
   });
 
-  addressInput.addEventListener("input", () => {
+  addressInput.addEventListener("input", (event) => {
     if (inlineInputError) {
       inlineInputError = null;
       if (latestSnapshot) {
         render(latestSnapshot);
       }
     }
+    if (!(event instanceof InputEvent && event.isComposing) && addressCompositionStartValue === null) {
+      void queryAddressSuggestions();
+    }
+  });
+
+  addressInput.addEventListener("compositionstart", () => {
+    addressCompositionStartValue = addressInput.value;
+    closeAddressSuggestions();
+  });
+
+  addressInput.addEventListener("compositionend", () => {
+    const startValue = addressCompositionStartValue;
+    addressCompositionStartValue = null;
+    if (startValue !== null && addressInput.value !== startValue) void queryAddressSuggestions();
+  });
+
+  addressInput.addEventListener("keydown", (event) => {
+    if (event.isComposing || addressCompositionStartValue !== null) {
+      if (event.key === "Escape") event.stopPropagation();
+      return;
+    }
+    if (addressSuggestions.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAddressSuggestions();
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      const count = addressSuggestionItems.length;
+      const next = event.key === "ArrowDown"
+        ? (activeAddressSuggestion + 1) % count
+        : activeAddressSuggestion <= 0 ? count - 1 : activeAddressSuggestion - 1;
+      selectAddressSuggestion(next);
+    }
   });
 
   addressInput.addEventListener("blur", () => {
+    closeAddressSuggestions();
+    addressCompositionStartValue = null;
     isEditingAddress = false;
     inlineInputError = null;
     omniboxPill.classList.remove("is-focused");
@@ -2754,25 +2902,22 @@ async function init(): Promise<void> {
     }
   });
 
-  addressForm.addEventListener("submit", async (event) => {
+  addressSuggestions.addEventListener("mousedown", (event) => {
+    if (event.button === 0 && (event.target as Element).closest(".address-suggestion")) {
+      // Keep the combobox focused until the click can activate the option.
+      event.preventDefault();
+    }
+  });
+
+  addressForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const raw = addressInput.value;
-    try {
-      inlineInputError = null;
-      const next = await invoke<ShellSnapshot>("navigate_address", { input: raw });
-      isEditingAddress = false;
-      addressInput.blur();
-      render(next);
-    } catch (err) {
-      inlineInputError = String(err);
-      if (latestSnapshot) {
-        render(latestSnapshot);
-      }
-      addressInput.focus();
+    if (addressCompositionStartValue === null) {
+      void submitAddress(addressSuggestionItems[activeAddressSuggestion]);
     }
   });
 
   window.addEventListener("keydown", async (event) => {
+    if (wallpaperControls.isOpen() || qrDialog.isOpen()) return;
     const activeTag = document.activeElement?.tagName;
     const isTypingInInput = activeTag === "INPUT" || activeTag === "TEXTAREA";
 
@@ -2910,6 +3055,7 @@ async function init(): Promise<void> {
   });
   observer.observe(document.body);
   observer.observe(topRowEl);
+  observer.observe(addressSuggestions);
   observer.observe(sidebarDrawerEl);
   observer.observe(popupPanelEl);
   syncChromeInput(true);

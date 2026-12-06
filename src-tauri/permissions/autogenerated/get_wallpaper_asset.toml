@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-wallpaper-asset"
+description = "Enables the get_wallpaper_asset command without any pre-configured scope."
+commands.allow = ["get_wallpaper_asset"]
+
+[[permission]]
+identifier = "deny-get-wallpaper-asset"
+description = "Denies the get_wallpaper_asset command without any pre-configured scope."
+commands.deny = ["get_wallpaper_asset"]

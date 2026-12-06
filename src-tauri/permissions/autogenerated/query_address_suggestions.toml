@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-query-address-suggestions"
+description = "Enables the query_address_suggestions command without any pre-configured scope."
+commands.allow = ["query_address_suggestions"]
+
+[[permission]]
+identifier = "deny-query-address-suggestions"
+description = "Denies the query_address_suggestions command without any pre-configured scope."
+commands.deny = ["query_address_suggestions"]

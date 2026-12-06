@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-qr-dialog"
+description = "Enables the dismiss_qr_dialog command without any pre-configured scope."
+commands.allow = ["dismiss_qr_dialog"]
+
+[[permission]]
+identifier = "deny-dismiss-qr-dialog"
+description = "Denies the dismiss_qr_dialog command without any pre-configured scope."
+commands.deny = ["dismiss_qr_dialog"]

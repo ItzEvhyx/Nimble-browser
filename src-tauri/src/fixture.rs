@@ -1,8 +1,5 @@
-use std::env;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -10,12 +7,11 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-const PREFERRED_WALLPAPER_NAME: &str = "wallpaper_imagepack2_1.png";
+use crate::wallpapers::{DEFAULT_WALLPAPERS, bundled_wallpaper_by_index};
 
 pub struct LoopbackFixtureServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    wallpapers: Arc<Vec<PathBuf>>,
 }
 
 impl LoopbackFixtureServer {
@@ -26,11 +22,8 @@ impl LoopbackFixtureServer {
             .local_addr()
             .map_err(|err| format!("failed to inspect local fixture address: {err}"))?;
 
-        let wallpapers = Arc::new(discover_wallpapers());
         let stop = Arc::new(AtomicBool::new(false));
-
         let stop_flag = Arc::clone(&stop);
-        let wp_for_thread = Arc::clone(&wallpapers);
 
         thread::Builder::new()
             .name("nimble-local-fixture".to_string())
@@ -42,32 +35,28 @@ impl LoopbackFixtureServer {
                     let Ok(stream) = incoming else {
                         break;
                     };
-                    let wp = Arc::clone(&wp_for_thread);
                     let _ = thread::spawn(move || {
-                        let _ = handle_connection(stream, addr, &wp);
+                        let _ = handle_connection(stream, addr);
                     });
                 }
             })
             .map_err(|err| format!("failed to spawn local fixture thread: {err}"))?;
 
-        Ok(Self {
-            addr,
-            stop,
-            wallpapers,
-        })
+        Ok(Self { addr, stop })
     }
 
     pub fn url(&self) -> String {
         format!("http://{}/", self.addr)
     }
 
+    #[cfg(test)]
     pub fn wallpaper_count(&self) -> usize {
-        self.wallpapers.len()
+        DEFAULT_WALLPAPERS.len()
     }
 
+    #[cfg(test)]
     pub fn read_wallpaper(&self, index: usize) -> Option<Vec<u8>> {
-        let file_path = self.wallpapers.get(index)?;
-        fs::read(file_path).ok()
+        bundled_wallpaper_by_index(index).map(|entry| entry.bytes.to_vec())
     }
 }
 
@@ -76,66 +65,6 @@ impl Drop for LoopbackFixtureServer {
         self.stop.store(true, Ordering::Relaxed);
         // Unblock listener.incoming() cleanly without busy polling.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
-    }
-}
-
-fn discover_wallpapers() -> Vec<PathBuf> {
-    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
-    };
-
-    let candidates = [
-        home.join("Pictures").join("Wallpapers").join("Pictures"),
-        home.join("pictures").join("wallpapers").join("pictures"),
-        home.join("Pictures").join("wallpapers").join("pictures"),
-    ];
-
-    let Some(dir) = candidates.into_iter().find(|p| p.is_dir()) else {
-        return Vec::new();
-    };
-
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| is_supported_image(path))
-        .collect();
-
-    files.sort();
-
-    if let Some(pos) = files.iter().position(|p| {
-        p.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == PREFERRED_WALLPAPER_NAME)
-    }) {
-        files.rotate_left(pos);
-    }
-
-    files
-}
-
-fn is_supported_image(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp"
-    )
-}
-
-fn content_type_for_image(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        _ => "image/png",
     }
 }
 
@@ -152,11 +81,7 @@ fn parse_wallpaper_index(path: &str) -> Option<usize> {
     rest.split('?').next()?.parse::<usize>().ok()
 }
 
-fn handle_connection(
-    mut stream: TcpStream,
-    addr: SocketAddr,
-    wallpapers: &[PathBuf],
-) -> std::io::Result<()> {
+fn handle_connection(mut stream: TcpStream, addr: SocketAddr) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let mut request_buf = [0u8; 2048];
     let bytes_read = stream.read(&mut request_buf).unwrap_or(0);
@@ -207,16 +132,13 @@ fn handle_connection(
     }
 
     if let Some(index) = parse_wallpaper_index(req_path) {
-        if let Some(file_path) = wallpapers.get(index)
-            && let Ok(bytes) = fs::read(file_path)
-        {
-            let mime = content_type_for_image(file_path);
+        if let Some(entry) = bundled_wallpaper_by_index(index) {
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: public, max-age=3600, immutable\r\nConnection: close\r\n\r\n",
-                bytes.len()
+                "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nCache-Control: public, max-age=3600, immutable\r\nConnection: close\r\n\r\n",
+                entry.bytes.len()
             );
             stream.write_all(header.as_bytes())?;
-            stream.write_all(&bytes)?;
+            stream.write_all(entry.bytes)?;
             return stream.flush();
         }
 
@@ -226,11 +148,12 @@ fn handle_connection(
     }
 
     let body = if req_path.trim_end_matches('/') == "/new-tab" {
-        include_str!("new-tab.html").replace("__WALLPAPER_COUNT__", &wallpapers.len().to_string())
+        include_str!("new-tab.html")
+            .replace("__WALLPAPER_COUNT__", &DEFAULT_WALLPAPERS.len().to_string())
     } else {
-        let names: Vec<String> = wallpapers
+        let names: Vec<String> = DEFAULT_WALLPAPERS
             .iter()
-            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .map(|entry| entry.filename.to_string())
             .collect();
         render_fixture_html(addr, &names)
     };
@@ -607,5 +530,28 @@ mod tests {
         assert!(response.contains("Nimble Placeholder Surface"));
         assert!(response.contains("Wallpaper"));
         assert!(response.contains("Bright"));
+
+        // Fixture serves only the 10 bundled offline WebP defaults and 404s anything out of range.
+        assert_eq!(server.wallpaper_count(), 10);
+        assert!(server.read_wallpaper(0).is_some());
+        assert!(server.read_wallpaper(10).is_none());
+
+        let mut wp_stream = TcpStream::connect(host_port).expect("connects for wallpaper 0");
+        wp_stream
+            .write_all(b"GET /wallpaper/0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut wp_resp = Vec::new();
+        wp_stream.read_to_end(&mut wp_resp).unwrap();
+        assert!(wp_resp.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\n"));
+
+        let mut missing_stream = TcpStream::connect(host_port).expect("connects for wallpaper 10");
+        missing_stream
+            .write_all(
+                b"GET /wallpaper/10 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut missing_resp = String::new();
+        missing_stream.read_to_string(&mut missing_resp).unwrap();
+        assert!(missing_resp.starts_with("HTTP/1.1 404 Not Found"));
     }
 }

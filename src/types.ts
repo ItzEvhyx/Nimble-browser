@@ -1,5 +1,48 @@
 export type SearchProvider = "google" | "brave";
 
+export interface AddressSuggestion {
+  id: string;
+  kind: "open-tab" | "history" | "quick-site" | "pinned-project" | "search";
+  title: string;
+  url: string | null;
+  displayUrl: string;
+  faviconDataUrl: string | null;
+  tabId: number | null;
+  searchQuery: string | null;
+}
+
+export interface AddressSuggestionsResult {
+  generation: number;
+  tabId: number;
+  workspaceId: string | null;
+  items: AddressSuggestion[];
+}
+
+export interface WallpaperState {
+  mode: "defaults" | "custom";
+  activeAsset: { id: string; source: "default" | "custom"; label: string } | null;
+  defaultsCount: number;
+  recentUploads: WallpaperUpload[];
+  selectedCustomId: string | null;
+  drawGeneration: number;
+}
+
+export interface WallpaperUpload {
+  id: string;
+  filename: string;
+  addedAtMs: number;
+}
+
+export type WallpaperAction =
+  | { kind: "use-defaults" | "upload-custom" | "clear-custom-cache" }
+  | { kind: "select-custom" | "remove-custom"; id: string };
+
+export interface LinkQrDialogState {
+  url: string;
+  pngDataUrl: string;
+  originatingTabId: number;
+}
+
 export type AppearanceMode = "dark" | "light";
 
 export type StartupPreference = "restore-session" | "new-tab";
@@ -170,7 +213,8 @@ export interface ShellSnapshot {
   downloads: DownloadRecord[];
   hasActiveDownload: boolean;
   aggregateDownloadProgress: number;
-  wallpaperCount: number;
+  wallpaper: WallpaperState;
+  qrDialog: LinkQrDialogState | null;
 }
 
 export interface FocusDirective {

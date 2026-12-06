@@ -13,12 +13,15 @@
     "withGlobalTauri": false,
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["deb"],
+    "category": "Utility",
+    "shortDescription": "Lightweight standalone Linux desktop browser",
+    "longDescription": "Nimble is a lightweight standalone personal desktop browser built with Tauri 2, Rust, and WebKitGTK 4.1.",
     "icon": [
       "icons/32x32.png",
       "icons/64x64.png",

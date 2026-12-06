@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallpaper-action"
+description = "Enables the wallpaper_action command without any pre-configured scope."
+commands.allow = ["wallpaper_action"]
+
+[[permission]]
+identifier = "deny-wallpaper-action"
+description = "Denies the wallpaper_action command without any pre-configured scope."
+commands.deny = ["wallpaper_action"]
