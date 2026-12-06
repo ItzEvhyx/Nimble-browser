@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-pinned-project"
+description = "Enables the remove_pinned_project command without any pre-configured scope."
+commands.allow = ["remove_pinned_project"]
+
+[[permission]]
+identifier = "deny-remove-pinned-project"
+description = "Denies the remove_pinned_project command without any pre-configured scope."
+commands.deny = ["remove_pinned_project"]

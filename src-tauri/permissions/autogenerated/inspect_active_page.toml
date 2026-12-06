@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-inspect-active-page"
+description = "Enables the inspect_active_page command without any pre-configured scope."
+commands.allow = ["inspect_active_page"]
+
+[[permission]]
+identifier = "deny-inspect-active-page"
+description = "Denies the inspect_active_page command without any pre-configured scope."
+commands.deny = ["inspect_active_page"]

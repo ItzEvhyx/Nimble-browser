@@ -11,11 +11,13 @@ import {
   formatBytes,
   formatDateHeading,
   formatEta,
+  formatFindMatchLabel,
   formatRelativeTime,
   formatSpeed,
   groupDownloadsByDate,
   groupHistoryByDate,
   inferWorkspaceIcon,
+  isLocalDevUrl,
   resolveEscapeDismiss,
   resolveOutsideClickDismiss,
   resolveOverlayToggle,
@@ -259,4 +261,18 @@ test("groups browsing history entries by Today, Yesterday, and older dates", () 
   assert.equal(groups[0].label, "Today");
   assert.equal(groups[1].label, "Yesterday");
   assert.equal(groups[2].items[0].id, 3);
+});
+
+test("formats find-in-page match counters and detects local development URLs", () => {
+  assert.equal(formatFindMatchLabel(0, 0, "", false), "");
+  assert.equal(formatFindMatchLabel(0, 0, "nimble", true), "0 / 0");
+  assert.equal(formatFindMatchLabel(2, 7, "nimble", false), "2 / 7");
+  assert.equal(formatFindMatchLabel(1, 1000, "a", false), "1 / 1000+");
+
+  assert.equal(isLocalDevUrl("http://localhost:5173/"), true);
+  assert.equal(isLocalDevUrl("https://127.0.0.1:8443/app"), true);
+  assert.equal(isLocalDevUrl("http://[::1]:3000/"), true);
+  assert.equal(isLocalDevUrl("https://myapp.local/"), true);
+  assert.equal(isLocalDevUrl("https://example.com/"), false);
+  assert.equal(isLocalDevUrl("nimble://settings"), false);
 });

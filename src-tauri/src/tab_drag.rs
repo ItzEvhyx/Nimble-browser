@@ -110,11 +110,14 @@ impl TabDragPayload {
 
 /// Maps a drop X coordinate over a window's tab bar into an insertion index in `0..=tab_count`.
 pub fn compute_drop_tab_index(drop_x: f64, tab_count: usize) -> usize {
-    if tab_count == 0 || !drop_x.is_finite() || drop_x <= 0.0 {
+    // Matches the tab bar's 10px inset, 26px logo, and 6px gap in styles.css.
+    const TAB_STRIP_LEFT_OFFSET_PX: f64 = 42.0;
+    const ESTIMATED_TAB_SLOT_PX: f64 = 196.0;
+    if tab_count == 0 || !drop_x.is_finite() || drop_x <= TAB_STRIP_LEFT_OFFSET_PX {
         return 0;
     }
-    const ESTIMATED_TAB_SLOT_PX: f64 = 196.0;
-    let idx = ((drop_x + ESTIMATED_TAB_SLOT_PX * 0.45) / ESTIMATED_TAB_SLOT_PX).floor() as usize;
+    let strip_x = drop_x - TAB_STRIP_LEFT_OFFSET_PX;
+    let idx = ((strip_x + ESTIMATED_TAB_SLOT_PX * 0.45) / ESTIMATED_TAB_SLOT_PX).floor() as usize;
     idx.min(tab_count)
 }
 
@@ -1004,8 +1007,9 @@ mod tests {
     fn computes_target_drop_index_clamped_to_tab_count() {
         assert_eq!(compute_drop_tab_index(0.0, 0), 0);
         assert_eq!(compute_drop_tab_index(30.0, 3), 0);
-        assert_eq!(compute_drop_tab_index(140.0, 3), 1);
-        assert_eq!(compute_drop_tab_index(340.0, 3), 2);
+        assert_eq!(compute_drop_tab_index(140.0, 3), 0);
+        assert_eq!(compute_drop_tab_index(182.0, 3), 1);
+        assert_eq!(compute_drop_tab_index(382.0, 3), 2);
         assert_eq!(compute_drop_tab_index(900.0, 3), 3);
     }
 }

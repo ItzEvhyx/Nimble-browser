@@ -5,6 +5,7 @@ mod fixture;
 mod history;
 mod layout;
 mod navigation;
+mod pinned_projects;
 mod preferences;
 mod quick_sites;
 mod security;
@@ -38,15 +39,16 @@ use crate::fixture::LoopbackFixtureServer;
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::layout::{
     ActiveOverlay, INITIAL_WINDOW_HEIGHT, INITIAL_WINDOW_WIDTH, LogicalRect, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH, ViewportMetrics, compute_content_rect, compute_panel_input_rect,
-    compute_popup_rect, compute_sidebar_rect, compute_toolbar_input_rect, compute_topbar_rect,
-    physical_to_logical, toggle_overlay as compute_toggled_overlay,
+    MIN_WINDOW_WIDTH, ViewportMetrics, compute_content_rect, compute_find_bar_rect,
+    compute_panel_input_rect, compute_popup_rect, compute_sidebar_rect, compute_toolbar_input_rect,
+    compute_topbar_rect, physical_to_logical, toggle_overlay as compute_toggled_overlay,
 };
 use crate::navigation::{
     ConnectionSecurity, SearchProvider, classify_url_security, parse_address_bar_input,
 };
 #[cfg(target_os = "linux")]
 use crate::navigation::{render_load_error_html, render_tls_error_html};
+use crate::pinned_projects::{PinnedProject, PinnedProjectStore};
 use crate::preferences::{
     AppearanceMode, DEFAULT_ZOOM_PERCENT, DownloadBehavior, StartupPreference, UserPreferences,
     UserPreferencesUpdate, ZoomAction, step_zoom, unique_download_path, zoom_level_from_percent,
@@ -91,6 +93,8 @@ thread_local! {
     static CONTENT_LAYERS: RefCell<HashMap<String, ContentLayer>> =
         RefCell::new(HashMap::new());
     static CONFIGURED_CONTEXTS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static INSPECTOR_OPEN_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static INSPECTOR_HOOKED_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,6 +144,26 @@ impl ShellPage {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindInPageState {
+    pub visible: bool,
+    pub query: String,
+    pub match_count: u32,
+    pub active_match: u32,
+    pub failed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum FindAction {
+    Open,
+    Search { query: String },
+    Next,
+    Previous,
+    Close,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellSnapshot {
@@ -161,6 +185,7 @@ pub struct ShellSnapshot {
     pub sidebar_rect: LogicalRect,
     pub popup_rect: LogicalRect,
     pub navigation: NavigationSnapshot,
+    pub find_in_page: FindInPageState,
     pub active_zoom_percent: u32,
     pub preferences: UserPreferences,
     pub history: Vec<HistoryEntry>,
@@ -171,6 +196,7 @@ pub struct ShellSnapshot {
     pub workspaces: Vec<WorkspaceSummary>,
     pub active_workspace_id: Option<String>,
     pub quick_sites: Vec<QuickSiteRecord>,
+    pub pinned_projects: Vec<PinnedProject>,
     pub wallpaper_count: usize,
 }
 
@@ -262,6 +288,7 @@ enum WindowAction {
 struct ShellInner {
     snapshot: ShellSnapshot,
     tools_requested: bool,
+    find_requested: bool,
     navigated_tabs: HashSet<u64>,
     tab_pages: HashMap<u64, ShellPage>,
     tab_favicons: HashMap<u64, String>,
@@ -278,6 +305,7 @@ struct BrowserState {
     next_tab_id: u64,
     workspace_store: WorkspaceStore,
     quick_sites_store: QuickSiteStore,
+    pinned_projects: PinnedProjectStore,
     downloads: DownloadStore,
     history: HistoryStore,
     preferences: UserPreferences,
@@ -291,6 +319,7 @@ struct ShellState {
     downloads_path: PathBuf,
     session_path: PathBuf,
     quick_sites_path: PathBuf,
+    pinned_projects_path: PathBuf,
     history_path: PathBuf,
     preferences_path: PathBuf,
     persist_session: bool,
@@ -412,7 +441,8 @@ fn chrome_surface_bounds(snapshot: &ShellSnapshot) -> LogicalRect {
     let needs_full_viewport = snapshot.active_page.is_internal()
         || snapshot.tools_surface_visible
         || snapshot.sidebar_surface_visible
-        || snapshot.popup_surface_visible;
+        || snapshot.popup_surface_visible
+        || snapshot.find_in_page.visible;
     if cfg!(target_os = "linux") && needs_full_viewport {
         LogicalRect {
             x: 0.0,
@@ -908,6 +938,7 @@ fn recompute_layout_and_visibility(
     inner: &mut ShellInner,
     workspace_store: &mut WorkspaceStore,
     quick_sites_store: &QuickSiteStore,
+    pinned_projects: &PinnedProjectStore,
     downloads: &DownloadStore,
     history: &HistoryStore,
     preferences: &UserPreferences,
@@ -938,6 +969,15 @@ fn recompute_layout_and_visibility(
     let prev_tools = inner.snapshot.tools_visible;
     let prev_sidebar_surface = inner.snapshot.sidebar_surface_visible;
     let prev_popup_surface = inner.snapshot.popup_surface_visible;
+    let prev_find_visible = inner.snapshot.find_in_page.visible;
+
+    let next_find_visible = inner.find_requested && !next_is_internal;
+    if !next_find_visible {
+        inner.find_requested = false;
+        inner.snapshot.find_in_page = FindInPageState::default();
+    } else {
+        inner.snapshot.find_in_page.visible = true;
+    }
 
     inner.snapshot.revision += 1;
     inner.snapshot.tools_visible = tools_visible;
@@ -1033,6 +1073,7 @@ fn recompute_layout_and_visibility(
     inner.snapshot.workspaces = workspace_store.summaries();
     inner.snapshot.active_workspace_id = workspace_store.active_workspace_id.clone();
     inner.snapshot.quick_sites = quick_sites_store.top_sites();
+    inner.snapshot.pinned_projects = pinned_projects.list();
 
     if sidebar_open {
         inner.snapshot.sidebar_surface_visible = true;
@@ -1048,12 +1089,14 @@ fn recompute_layout_and_visibility(
         || prev_is_internal != next_is_internal
         || prev_sidebar_surface != inner.snapshot.sidebar_surface_visible
         || prev_popup_surface != inner.snapshot.popup_surface_visible
+        || prev_find_visible != inner.snapshot.find_in_page.visible
         || chrome_bounds_changed;
 
     let backdrop_relevant_changed = prev_tools != tools_visible
         || prev_is_internal != next_is_internal
         || prev_sidebar_surface != inner.snapshot.sidebar_surface_visible
         || prev_popup_surface != inner.snapshot.popup_surface_visible
+        || prev_find_visible != inner.snapshot.find_in_page.visible
         || content_bounds_changed;
 
     SurfaceSyncPlan {
@@ -1072,6 +1115,7 @@ fn recompute_window_in_browser(
     let BrowserState {
         workspace_store,
         quick_sites_store,
+        pinned_projects,
         downloads,
         history,
         preferences,
@@ -1083,6 +1127,7 @@ fn recompute_window_in_browser(
         inner,
         workspace_store,
         quick_sites_store,
+        pinned_projects,
         downloads,
         history,
         preferences,
@@ -1584,6 +1629,9 @@ fn configure_content_webview_settings(wv: &webkit2gtk::WebView) {
         settings.set_enable_page_cache(false);
         settings.set_enable_smooth_scrolling(true);
         settings.set_enable_site_specific_quirks(true);
+        // Enable Web Inspector in both dev and personal release builds for local development workflows.
+        settings.set_enable_developer_extras(true);
+        settings.set_javascript_can_access_clipboard(true);
         // Required so async OAuth flows (e.g. `await fetch()` -> `window.open()` for Facebook/Google login)
         // are not silently dropped after the initial click gesture expires.
         settings.set_javascript_can_open_windows_automatically(true);
@@ -1915,6 +1963,203 @@ fn open_related_tab(app: &AppHandle, win: &str, child_wv: &webkit2gtk::WebView, 
 }
 
 #[cfg(target_os = "linux")]
+fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webkit2gtk::WebView) {
+    use gtk::prelude::{FileChooserExt, NativeDialogExt};
+    use webkit2gtk::{
+        ContextMenuAction, ContextMenuExt, ContextMenuItem, ContextMenuItemExt,
+        FileChooserRequestExt, FindControllerExt, HitTestResultExt, WebInspectorExt, WebViewExt,
+    };
+
+    // 1. Track Web Inspector lifecycle so F12 / Ctrl+Shift+I toggles cleanly.
+    if let Some(inspector) = wv.inspector() {
+        let should_hook = INSPECTOR_HOOKED_TABS.with(|cell| cell.borrow_mut().insert(tab_id));
+        if should_hook {
+            inspector.connect_closed(move |_| {
+                INSPECTOR_OPEN_TABS.with(|cell| {
+                    cell.borrow_mut().remove(&tab_id);
+                });
+            });
+        }
+    }
+
+    // 2. Link context menu: Open Link in New Tab, Copy Link Address, standard edit actions, Inspect Element.
+    {
+        let app_for_menu = app.clone();
+        let win_for_menu = win.to_string();
+        wv.connect_context_menu(move |_view, menu, _event, hit_test| {
+            let existing_items = menu.items();
+            let has_copy_link = existing_items
+                .iter()
+                .any(|item| item.stock_action() == ContextMenuAction::CopyLinkToClipboard);
+            let has_inspect = existing_items
+                .iter()
+                .any(|item| item.stock_action() == ContextMenuAction::InspectElement);
+
+            if hit_test.context_is_link()
+                && let Some(raw_uri) = hit_test.link_uri()
+                && let Ok(parsed_url) = Url::parse(raw_uri.as_str())
+                && is_allowed_content_navigation(&parsed_url)
+            {
+                for item in &existing_items {
+                    if item.stock_action() == ContextMenuAction::OpenLinkInNewWindow {
+                        menu.remove(item);
+                    }
+                }
+
+                let open_tab_action = gio::SimpleAction::new("nimble-open-link-new-tab", None);
+                let app_open = app_for_menu.clone();
+                let win_open = win_for_menu.clone();
+                let url_open = parsed_url.clone();
+                open_tab_action.connect_activate(move |_, _| {
+                    let state = app_open.state::<ShellState>();
+                    let _ = open_url_in_window_tab(&app_open, &state, &win_open, url_open.clone());
+                });
+                let open_tab_item =
+                    ContextMenuItem::from_gaction(&open_tab_action, "Open Link in New Tab", None);
+                menu.prepend(&open_tab_item);
+
+                if !has_copy_link {
+                    let copy_link_item = ContextMenuItem::from_stock_action_with_label(
+                        ContextMenuAction::CopyLinkToClipboard,
+                        "Copy Link Address",
+                    );
+                    menu.insert(&copy_link_item, 1);
+                }
+            }
+
+            if !has_inspect {
+                if !menu.items().is_empty() {
+                    menu.append(&ContextMenuItem::new_separator());
+                }
+                menu.append(&ContextMenuItem::from_stock_action(
+                    ContextMenuAction::InspectElement,
+                ));
+            }
+            false
+        });
+    }
+
+    // 3. File-picker uploads (<input type="file"> single & multiple with MIME filters).
+    {
+        let app_for_upload = app.clone();
+        let win_for_upload = win.to_string();
+        wv.connect_run_file_chooser(move |_view, request| {
+            let parent_gtk_window = app_for_upload
+                .get_window(&win_for_upload)
+                .and_then(|w| w.gtk_window().ok());
+            let title = if request.selects_multiple() {
+                "Choose files to upload"
+            } else {
+                "Choose file to upload"
+            };
+            let chooser = gtk::FileChooserNative::new(
+                Some(title),
+                parent_gtk_window.as_ref(),
+                gtk::FileChooserAction::Open,
+                Some("Open"),
+                Some("Cancel"),
+            );
+            chooser.set_select_multiple(request.selects_multiple());
+            if let Some(filter) = request.mime_types_filter() {
+                chooser.add_filter(filter);
+                let all_files = gtk::FileFilter::new();
+                all_files.set_name(Some("All files"));
+                all_files.add_pattern("*");
+                chooser.add_filter(all_files);
+            }
+
+            let response = chooser.run();
+            if response == gtk::ResponseType::Accept {
+                let paths: Vec<String> = chooser
+                    .filenames()
+                    .into_iter()
+                    .filter_map(|p| p.to_str().map(str::to_string))
+                    .collect();
+                if paths.is_empty() {
+                    request.cancel();
+                } else {
+                    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                    request.select_files(&refs);
+                }
+            } else {
+                request.cancel();
+            }
+            true
+        });
+    }
+
+    // 4. Find-in-Page match counter signals.
+    if let Some(find_controller) = wv.find_controller() {
+        {
+            let app_h = app.clone();
+            let w = win.to_string();
+            find_controller.connect_counted_matches(move |_fc, count| {
+                let state = app_h.state::<ShellState>();
+                let clamped_count = if count == u32::MAX { 1000 } else { count };
+                sync_shell_after_mutation(&app_h, &state, &w, |inner| {
+                    if inner.snapshot.active_tab != tab_id || !inner.snapshot.find_in_page.visible {
+                        return;
+                    }
+                    inner.snapshot.find_in_page.match_count = clamped_count;
+                    if clamped_count == 0 {
+                        inner.snapshot.find_in_page.active_match = 0;
+                        inner.snapshot.find_in_page.failed =
+                            !inner.snapshot.find_in_page.query.is_empty();
+                    } else {
+                        if inner.snapshot.find_in_page.active_match == 0
+                            || inner.snapshot.find_in_page.active_match > clamped_count
+                        {
+                            inner.snapshot.find_in_page.active_match = 1;
+                        }
+                        inner.snapshot.find_in_page.failed = false;
+                    }
+                });
+            });
+        }
+        {
+            let app_h = app.clone();
+            let w = win.to_string();
+            find_controller.connect_found_text(move |_fc, count| {
+                let state = app_h.state::<ShellState>();
+                let reported = if count == u32::MAX { 1000 } else { count };
+                sync_shell_after_mutation(&app_h, &state, &w, |inner| {
+                    if inner.snapshot.active_tab != tab_id || !inner.snapshot.find_in_page.visible {
+                        return;
+                    }
+                    if reported > 0 {
+                        inner.snapshot.find_in_page.match_count = reported;
+                        if inner.snapshot.find_in_page.active_match == 0
+                            || inner.snapshot.find_in_page.active_match > reported
+                        {
+                            inner.snapshot.find_in_page.active_match = 1;
+                        }
+                    } else if inner.snapshot.find_in_page.active_match == 0 {
+                        inner.snapshot.find_in_page.active_match = 1;
+                    }
+                    inner.snapshot.find_in_page.failed = false;
+                });
+            });
+        }
+        {
+            let app_h = app.clone();
+            let w = win.to_string();
+            find_controller.connect_failed_to_find_text(move |_fc| {
+                let state = app_h.state::<ShellState>();
+                sync_shell_after_mutation(&app_h, &state, &w, |inner| {
+                    if inner.snapshot.active_tab != tab_id || !inner.snapshot.find_in_page.visible {
+                        return;
+                    }
+                    inner.snapshot.find_in_page.match_count = 0;
+                    inner.snapshot.find_in_page.active_match = 0;
+                    inner.snapshot.find_in_page.failed =
+                        !inner.snapshot.find_in_page.query.is_empty();
+                });
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn attach_webkit_navigation_signals(app: &AppHandle, win: &str, content: &Webview, id: u64) {
     let app_handle = app.clone();
     let win_label = win.to_string();
@@ -1950,6 +2195,7 @@ fn attach_webkit_content_signals_on_view(
     if attach_policy_and_popup {
         attach_webkit_policy_and_new_window(&app_handle, &win_label, wv, false);
     }
+    attach_webkit_interactions(&app_handle, &win_label, id, wv);
     tab_drag::linux::attach_content_dnd(&app_handle, &win_label, wv);
 
     // Outside click on website dismisses browser controls and any open overlay cleanly.
@@ -2839,6 +3085,7 @@ fn open_peer_window_with_payload(
                 workspaces: browser.workspace_store.summaries(),
                 active_workspace_id: browser.workspace_store.active_workspace_id.clone(),
                 quick_sites: browser.quick_sites_store.top_sites(),
+                pinned_projects: browser.pinned_projects.list(),
                 active_overlay: None,
                 sidebar_open: false,
                 sidebar_surface_visible: false,
@@ -2858,6 +3105,7 @@ fn open_peer_window_with_payload(
                     ActiveOverlay::Menu,
                 ),
                 navigation: nav,
+                find_in_page: FindInPageState::default(),
                 active_zoom_percent: DEFAULT_ZOOM_PERCENT,
                 preferences: browser.preferences.clone(),
                 history: browser.history.entries(),
@@ -2867,6 +3115,7 @@ fn open_peer_window_with_payload(
                 wallpaper_count: state.wallpaper_count,
             },
             tools_requested: false,
+            find_requested: false,
             navigated_tabs,
             tab_pages,
             tab_favicons,
@@ -3028,6 +3277,13 @@ fn activate_tab(
             inner.tab_last_active.insert(previous, now);
             inner.tab_last_active.insert(id, now);
             inner.snapshot.active_tab = id;
+            if inner.find_requested || inner.snapshot.find_in_page.visible {
+                inner.find_requested = false;
+                inner.snapshot.find_in_page.query.clear();
+                inner.snapshot.find_in_page.match_count = 0;
+                inner.snapshot.find_in_page.active_match = 0;
+                inner.snapshot.find_in_page.failed = false;
+            }
             let keep_sidebar = inner.snapshot.active_overlay == Some(ActiveOverlay::Sidebar);
             if !keep_sidebar {
                 inner.snapshot.active_overlay = None;
@@ -3047,6 +3303,12 @@ fn activate_tab(
 
     #[cfg(target_os = "linux")]
     {
+        with_linux_content_tab(app, win, previous, |wv| {
+            use webkit2gtk::{FindControllerExt, WebViewExt};
+            if let Some(fc) = wv.find_controller() {
+                fc.search_finish();
+            }
+        });
         let chrome_surface = chrome_surface_bounds(&snapshot);
         switch_linux_content_tab(
             app,
@@ -4147,6 +4409,7 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
         tools_visible,
         sidebar_visible,
         popup_visible,
+        find_visible,
         sidebar_rect,
         popup_rect,
         rects,
@@ -4160,6 +4423,7 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
                 inner.snapshot.tools_visible,
                 inner.snapshot.sidebar_surface_visible,
                 inner.snapshot.popup_surface_visible,
+                inner.snapshot.find_in_page.visible,
                 inner.snapshot.sidebar_rect,
                 inner.snapshot.popup_rect,
                 inner.chrome_rects.clone(),
@@ -4172,7 +4436,7 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
 
     let active_rects = if is_internal_page {
         None
-    } else if tools_visible || sidebar_visible || popup_visible {
+    } else if tools_visible || sidebar_visible || popup_visible || find_visible {
         if rects.is_empty() {
             let mut fallback = Vec::new();
             if tools_visible {
@@ -4195,6 +4459,9 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
                     width: hit.width,
                     height: hit.height,
                 });
+            }
+            if find_visible {
+                fallback.push(compute_find_bar_rect(viewport.width));
             }
             Some(fallback)
         } else {
@@ -4434,13 +4701,47 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 let _ = apply_tab_zoom(&app_handle, &shell_state, &w, ZoomAction::Reset);
                 return true;
             }
+            if (mods.is_empty() && key == keys::F12)
+                || (ctrl_shift && matches!(key, keys::i | keys::I))
+            {
+                let shell_state = app_handle.state::<ShellState>();
+                let _ = toggle_or_open_inspector(&app_handle, &shell_state, &w, true);
+                return true;
+            }
+            if ctrl && matches!(key, keys::f | keys::F) {
+                let shell_state = app_handle.state::<ShellState>();
+                let _ = apply_find_in_page(&app_handle, &shell_state, &w, FindAction::Open);
+                return true;
+            }
+            if key == keys::F3 {
+                let shell_state = app_handle.state::<ShellState>();
+                if shell_state
+                    .snapshot_for(&w)
+                    .is_some_and(|snap| snap.find_in_page.visible)
+                {
+                    let action = if mods == gdk::ModifierType::SHIFT_MASK {
+                        FindAction::Previous
+                    } else if mods.is_empty() {
+                        FindAction::Next
+                    } else {
+                        return false;
+                    };
+                    let _ = apply_find_in_page(&app_handle, &shell_state, &w, action);
+                    return true;
+                }
+            }
             if mods.is_empty() && key == keys::Escape {
                 let shell_state = app_handle.state::<ShellState>();
-                if let Some(snap) = shell_state.snapshot_for(&w)
-                    && (snap.active_overlay.is_some() || snap.tools_visible)
-                {
-                    dismiss_active_overlay_or_tools(&app_handle, &shell_state, &w);
-                    return true;
+                if let Some(snap) = shell_state.snapshot_for(&w) {
+                    if snap.find_in_page.visible {
+                        let _ =
+                            apply_find_in_page(&app_handle, &shell_state, &w, FindAction::Close);
+                        return true;
+                    }
+                    if snap.active_overlay.is_some() || snap.tools_visible {
+                        dismiss_active_overlay_or_tools(&app_handle, &shell_state, &w);
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -5299,6 +5600,331 @@ fn update_preferences(
         .ok_or_else(|| "window is unavailable".to_string())
 }
 
+fn toggle_or_open_inspector(
+    app: &AppHandle,
+    state: &ShellState,
+    win: &str,
+    toggle: bool,
+) -> Result<(), String> {
+    let active_web_tab = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let inner = browser
+            .windows
+            .get(win)
+            .ok_or_else(|| "window is unavailable".to_string())?;
+        if inner.snapshot.active_page.is_internal() {
+            None
+        } else {
+            Some(inner.snapshot.active_tab)
+        }
+    };
+
+    let Some(tab_id) = active_web_tab else {
+        return Err("Web Inspector is available on website tabs.".to_string());
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        with_linux_content_tab(app, win, tab_id, move |wv| {
+            use webkit2gtk::{SettingsExt, WebInspectorExt, WebViewExt};
+            if let Some(settings) = WebViewExt::settings(&wv) {
+                settings.set_enable_developer_extras(true);
+            }
+            if let Some(inspector) = wv.inspector() {
+                let is_open = INSPECTOR_OPEN_TABS.with(|cell| cell.borrow().contains(&tab_id))
+                    || inspector.is_attached();
+                if toggle && is_open {
+                    inspector.close();
+                    INSPECTOR_OPEN_TABS.with(|cell| {
+                        cell.borrow_mut().remove(&tab_id);
+                    });
+                } else {
+                    INSPECTOR_OPEN_TABS.with(|cell| {
+                        cell.borrow_mut().insert(tab_id);
+                    });
+                    inspector.show();
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+fn step_find_active_match(current: u32, total: u32, forward: bool) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    if current == 0 || current > total {
+        return if forward { 1 } else { total };
+    }
+    if forward {
+        if current >= total { 1 } else { current + 1 }
+    } else if current <= 1 {
+        total
+    } else {
+        current - 1
+    }
+}
+
+fn apply_find_in_page(
+    app: &AppHandle,
+    state: &ShellState,
+    win: &str,
+    action: FindAction,
+) -> Result<ShellSnapshot, String> {
+    let (active_tab, is_internal, current_query) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let inner = browser
+            .windows
+            .get(win)
+            .ok_or_else(|| "window is unavailable".to_string())?;
+        (
+            inner.snapshot.active_tab,
+            inner.snapshot.active_page.is_internal(),
+            inner.snapshot.find_in_page.query.clone(),
+        )
+    };
+
+    if is_internal && !matches!(action, FindAction::Close) {
+        return state
+            .snapshot_for(win)
+            .ok_or_else(|| "window is unavailable".to_string());
+    }
+
+    match action {
+        FindAction::Open => {
+            let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
+                inner.tools_requested = false;
+                inner.snapshot.active_overlay = None;
+                inner.snapshot.tools_surface_visible = false;
+                inner.snapshot.sidebar_surface_visible = false;
+                inner.snapshot.popup_surface_visible = false;
+                inner.find_requested = true;
+            })
+            .ok_or_else(|| "window is unavailable".to_string())?;
+
+            let topbar_label = topbar_label_for_window(win);
+            if let Some(topbar) = app.get_webview(topbar_label) {
+                let _ = topbar.set_focus();
+            }
+            let _ = app.emit_to(
+                topbar_label,
+                SHELL_FOCUS_EVENT,
+                FocusDirective {
+                    target: "find-input".to_string(),
+                },
+            );
+
+            if !current_query.is_empty() {
+                #[cfg(target_os = "linux")]
+                {
+                    let q = current_query;
+                    with_linux_content_tab(app, win, active_tab, move |wv| {
+                        use webkit2gtk::{FindControllerExt, FindOptions, WebViewExt};
+                        if let Some(fc) = wv.find_controller() {
+                            let opts =
+                                (FindOptions::CASE_INSENSITIVE | FindOptions::WRAP_AROUND).bits();
+                            fc.search(&q, opts, 1000);
+                            fc.count_matches(&q, opts, 1000);
+                        }
+                    });
+                }
+            }
+            Ok(snapshot)
+        }
+        FindAction::Search { query } => {
+            let normalized: String = query.chars().take(256).collect();
+            let is_empty = normalized.is_empty();
+            let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
+                inner.find_requested = true;
+                inner.snapshot.find_in_page.query = normalized.clone();
+                inner.snapshot.find_in_page.failed = false;
+                if is_empty {
+                    inner.snapshot.find_in_page.match_count = 0;
+                    inner.snapshot.find_in_page.active_match = 0;
+                } else {
+                    inner.snapshot.find_in_page.active_match = 1;
+                }
+            })
+            .ok_or_else(|| "window is unavailable".to_string())?;
+
+            #[cfg(target_os = "linux")]
+            {
+                with_linux_content_tab(app, win, active_tab, move |wv| {
+                    use webkit2gtk::{FindControllerExt, FindOptions, WebViewExt};
+                    if let Some(fc) = wv.find_controller() {
+                        if normalized.is_empty() {
+                            fc.search_finish();
+                        } else {
+                            let opts =
+                                (FindOptions::CASE_INSENSITIVE | FindOptions::WRAP_AROUND).bits();
+                            fc.search(&normalized, opts, 1000);
+                            fc.count_matches(&normalized, opts, 1000);
+                        }
+                    }
+                });
+            }
+            Ok(snapshot)
+        }
+        FindAction::Next => {
+            let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
+                if !inner.snapshot.find_in_page.query.is_empty() {
+                    let next = step_find_active_match(
+                        inner.snapshot.find_in_page.active_match,
+                        inner.snapshot.find_in_page.match_count,
+                        true,
+                    );
+                    inner.snapshot.find_in_page.active_match = next;
+                }
+            })
+            .ok_or_else(|| "window is unavailable".to_string())?;
+
+            if !current_query.is_empty() {
+                #[cfg(target_os = "linux")]
+                with_linux_content_tab(app, win, active_tab, move |wv| {
+                    use webkit2gtk::{FindControllerExt, WebViewExt};
+                    if let Some(fc) = wv.find_controller() {
+                        fc.search_next();
+                    }
+                });
+            }
+            Ok(snapshot)
+        }
+        FindAction::Previous => {
+            let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
+                if !inner.snapshot.find_in_page.query.is_empty() {
+                    let prev = step_find_active_match(
+                        inner.snapshot.find_in_page.active_match,
+                        inner.snapshot.find_in_page.match_count,
+                        false,
+                    );
+                    inner.snapshot.find_in_page.active_match = prev;
+                }
+            })
+            .ok_or_else(|| "window is unavailable".to_string())?;
+
+            if !current_query.is_empty() {
+                #[cfg(target_os = "linux")]
+                with_linux_content_tab(app, win, active_tab, move |wv| {
+                    use webkit2gtk::{FindControllerExt, WebViewExt};
+                    if let Some(fc) = wv.find_controller() {
+                        fc.search_previous();
+                    }
+                });
+            }
+            Ok(snapshot)
+        }
+        FindAction::Close => {
+            let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
+                inner.find_requested = false;
+            })
+            .ok_or_else(|| "window is unavailable".to_string())?;
+
+            #[cfg(target_os = "linux")]
+            with_linux_content_tab(app, win, active_tab, move |wv| {
+                use webkit2gtk::{FindControllerExt, WebViewExt};
+                if let Some(fc) = wv.find_controller() {
+                    fc.search_finish();
+                }
+            });
+
+            if let Some(content) = active_content(app, win) {
+                let _ = content.set_focus();
+            }
+            Ok(snapshot)
+        }
+    }
+}
+
+#[tauri::command]
+fn inspect_active_page(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    ensure_trusted_shell(webview.label())?;
+    let win = window_label_for_shell(webview.label());
+    let _ = dismiss_tools_and_overlays(&app, &state, win);
+    toggle_or_open_inspector(&app, &state, win, false)?;
+    state
+        .snapshot_for(win)
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+fn find_in_page(
+    action: FindAction,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    ensure_trusted_shell(webview.label())?;
+    let win = window_label_for_shell(webview.label());
+    apply_find_in_page(&app, &state, win, action)
+}
+
+#[tauri::command]
+fn pin_local_project(
+    url: String,
+    label: Option<String>,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    ensure_trusted_shell(webview.label())?;
+    let win = window_label_for_shell(webview.label());
+    {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.pinned_projects.pin(&url, label.as_deref())?;
+        browser
+            .pinned_projects
+            .save_to_path(&state.pinned_projects_path)?;
+    }
+    sync_shared_mutation_and_broadcast(&app, &state, win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+fn remove_pinned_project(
+    id: u64,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    ensure_trusted_shell(webview.label())?;
+    let win = window_label_for_shell(webview.label());
+    sync_shared_mutation_and_broadcast(&app, &state, win, |browser| {
+        if browser.pinned_projects.remove(id) {
+            let _ = browser
+                .pinned_projects
+                .save_to_path(&state.pinned_projects_path);
+        }
+    })
+    .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+fn open_pinned_project(
+    id: u64,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    ensure_trusted_shell(webview.label())?;
+    let win = window_label_for_shell(webview.label());
+    let project_url = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser
+            .pinned_projects
+            .find(id)
+            .map(|p| p.url.clone())
+            .ok_or_else(|| "Pinned project not found".to_string())?
+    };
+    let parsed = Url::parse(&project_url).map_err(|err| format!("invalid project URL: {err}"))?;
+    open_url_in_window_tab(&app, &state, win, parsed)
+}
+
 #[tauri::command]
 fn open_download(
     id: u64,
@@ -5699,6 +6325,7 @@ pub fn run() {
             let downloads_path = app_data_dir.join("downloads.json");
             let session_path = app_data_dir.join("session.json");
             let quick_sites_path = app_data_dir.join("quick_sites.json");
+            let pinned_projects_path = app_data_dir.join("pinned_projects.json");
             let history_path = app_data_dir.join("history.json");
             let preferences_path = app_data_dir.join("preferences.json");
             let loaded_downloads = DownloadStore::load_from_path(&downloads_path);
@@ -5709,11 +6336,13 @@ pub fn run() {
             let loaded_workspace_store =
                 WorkspaceStore::load_from_path(&session_path).unwrap_or_default();
             let loaded_quick_sites = QuickSiteStore::load_from_path(&quick_sites_path);
+            let loaded_pinned_projects = PinnedProjectStore::load_from_path(&pinned_projects_path);
             let loaded_history = HistoryStore::load_from_path(&history_path);
             let loaded_preferences = UserPreferences::load_from_path(&preferences_path);
             let initial_workspaces = loaded_workspace_store.summaries();
             let initial_active_workspace_id = loaded_workspace_store.active_workspace_id.clone();
             let initial_quick_sites = loaded_quick_sites.top_sites();
+            let initial_pinned_projects = loaded_pinned_projects.list();
             let initial_history = loaded_history.entries();
             let initial_preferences = loaded_preferences.clone();
 
@@ -5877,6 +6506,7 @@ pub fn run() {
                         workspaces: initial_workspaces,
                         active_workspace_id: initial_active_workspace_id,
                         quick_sites: initial_quick_sites,
+                        pinned_projects: initial_pinned_projects,
                         active_overlay: None,
                         sidebar_open: false,
                         sidebar_surface_visible: false,
@@ -5888,6 +6518,7 @@ pub fn run() {
                         sidebar_rect: initial_sidebar,
                         popup_rect: initial_popup,
                         navigation: initial_navigation,
+                        find_in_page: FindInPageState::default(),
                         active_zoom_percent: DEFAULT_ZOOM_PERCENT,
                         preferences: initial_preferences.clone(),
                         history: initial_history,
@@ -5897,6 +6528,7 @@ pub fn run() {
                         wallpaper_count,
                     },
                     tools_requested: false,
+                    find_requested: false,
                     navigated_tabs: initial_navigated_tabs,
                     tab_pages: initial_tab_pages,
                     tab_favicons: initial_tab_favicons,
@@ -5917,6 +6549,7 @@ pub fn run() {
                 downloads_path,
                 session_path,
                 quick_sites_path,
+                pinned_projects_path,
                 history_path,
                 preferences_path,
                 persist_session,
@@ -5925,6 +6558,7 @@ pub fn run() {
                     next_tab_id: initial_next_tab_id,
                     workspace_store: loaded_workspace_store,
                     quick_sites_store: loaded_quick_sites,
+                    pinned_projects: loaded_pinned_projects,
                     downloads: loaded_downloads,
                     history: loaded_history,
                     preferences: loaded_preferences,
@@ -6035,6 +6669,11 @@ pub fn run() {
             clear_history,
             set_page_zoom,
             update_preferences,
+            inspect_active_page,
+            find_in_page,
+            pin_local_project,
+            remove_pinned_project,
+            open_pinned_project,
             render_pdf_page
         ])
         .run(tauri::generate_context!())
@@ -6074,6 +6713,7 @@ mod tests {
                 workspaces: WorkspaceStore::default().summaries(),
                 active_workspace_id: WorkspaceStore::default().active_workspace_id,
                 quick_sites: Vec::new(),
+                pinned_projects: Vec::new(),
                 active_overlay: None,
                 sidebar_open: false,
                 sidebar_surface_visible: false,
@@ -6089,6 +6729,7 @@ mod tests {
                     ActiveOverlay::Menu,
                 ),
                 navigation: new_tab_navigation(),
+                find_in_page: FindInPageState::default(),
                 active_zoom_percent: DEFAULT_ZOOM_PERCENT,
                 preferences: UserPreferences::default(),
                 history: Vec::new(),
@@ -6098,6 +6739,7 @@ mod tests {
                 wallpaper_count: 0,
             },
             tools_requested: false,
+            find_requested: false,
             navigated_tabs: HashSet::new(),
             tab_pages,
             tab_favicons: HashMap::new(),
@@ -6114,10 +6756,11 @@ mod tests {
     fn test_recompute(inner: &mut ShellInner, home: &str) -> SurfaceSyncPlan {
         let mut ws = WorkspaceStore::default();
         let qs = QuickSiteStore::default();
+        let pp = PinnedProjectStore::default();
         let dl = DownloadStore::default();
         let hist = HistoryStore::default();
         let prefs = UserPreferences::default();
-        recompute_layout_and_visibility(inner, &mut ws, &qs, &dl, &hist, &prefs, home)
+        recompute_layout_and_visibility(inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, home)
     }
 
     #[test]
@@ -6484,6 +7127,8 @@ mod tests {
         let home = "http://127.0.0.1:41234/new-tab";
         let mut ws = WorkspaceStore::default();
         let qs = QuickSiteStore::default();
+        let mut pp = PinnedProjectStore::default();
+        pp.pin("localhost:5173", Some("Vite Dev")).unwrap();
         let dl = DownloadStore::default();
         let mut hist = HistoryStore::default();
         hist.record_visit("https://example.com/guide", "Guide", None, 50_000);
@@ -6501,7 +7146,7 @@ mod tests {
 
         inner.tab_zooms.insert(0, step_zoom(100, ZoomAction::In));
         inner.tab_pages.insert(0, ShellPage::History);
-        recompute_layout_and_visibility(&mut inner, &mut ws, &qs, &dl, &hist, &prefs, home);
+        recompute_layout_and_visibility(&mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, home);
 
         assert_eq!(inner.snapshot.active_zoom_percent, 110);
         assert_eq!(
@@ -6510,12 +7155,55 @@ mod tests {
         );
         assert_eq!(inner.snapshot.preferences.appearance, AppearanceMode::Light);
         assert_eq!(inner.snapshot.history.len(), 1);
+        assert_eq!(inner.snapshot.pinned_projects.len(), 1);
+        assert_eq!(inner.snapshot.pinned_projects[0].label, "Vite Dev");
         assert_eq!(inner.snapshot.tabs[0].title, "History");
         assert_eq!(inner.snapshot.tabs[0].url, "nimble://history");
 
         inner.tab_pages.insert(0, ShellPage::Settings);
-        recompute_layout_and_visibility(&mut inner, &mut ws, &qs, &dl, &hist, &prefs, home);
+        recompute_layout_and_visibility(&mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, home);
         assert_eq!(inner.snapshot.tabs[0].title, "Settings");
         assert_eq!(inner.snapshot.tabs[0].url, "nimble://settings");
+    }
+
+    #[test]
+    fn find_in_page_steps_wrap_and_clear_when_entering_internal_page() {
+        assert_eq!(step_find_active_match(0, 0, true), 0);
+        assert_eq!(step_find_active_match(0, 4, true), 1);
+        assert_eq!(step_find_active_match(0, 4, false), 4);
+        assert_eq!(step_find_active_match(1, 4, true), 2);
+        assert_eq!(step_find_active_match(4, 4, true), 1);
+        assert_eq!(step_find_active_match(1, 4, false), 4);
+        assert_eq!(step_find_active_match(3, 4, false), 2);
+
+        let mut inner = test_shell_inner();
+        let home = "http://127.0.0.1:41234/new-tab";
+        inner.tab_pages.insert(0, ShellPage::Web);
+        inner.navigated_tabs.insert(0);
+        inner.snapshot.navigation.url = "http://localhost:5173/".to_string();
+        test_recompute(&mut inner, home);
+
+        inner.find_requested = true;
+        inner.snapshot.find_in_page.query = "nimble".to_string();
+        inner.snapshot.find_in_page.match_count = 3;
+        inner.snapshot.find_in_page.active_match = 1;
+        let open_plan = test_recompute(&mut inner, home);
+        assert!(inner.snapshot.find_in_page.visible);
+        assert!(open_plan.input_region_changed);
+        if cfg!(target_os = "linux") {
+            assert!(open_plan.chrome_bounds_changed);
+            assert_eq!(
+                chrome_surface_bounds(&inner.snapshot).height,
+                inner.snapshot.viewport.height
+            );
+        }
+
+        // Switching the active tab to an internal page clears Find in Page automatically.
+        inner.tab_pages.insert(0, ShellPage::Settings);
+        test_recompute(&mut inner, home);
+        assert!(!inner.find_requested);
+        assert!(!inner.snapshot.find_in_page.visible);
+        assert!(inner.snapshot.find_in_page.query.is_empty());
+        assert_eq!(inner.snapshot.find_in_page.match_count, 0);
     }
 }

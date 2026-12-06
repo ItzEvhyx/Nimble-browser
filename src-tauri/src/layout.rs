@@ -153,7 +153,7 @@ pub fn compute_popup_rect(
             extensions_right - extensions_width - gap * 2.0 - 1.0 - TOOLBAR_BUTTON_SIZE / 2.0,
         ),
         ActiveOverlay::Extensions => (260.0, 170.0, extensions_right - extensions_width / 2.0),
-        ActiveOverlay::Menu => (230.0, 234.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
+        ActiveOverlay::Menu => (230.0, 268.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
         ActiveOverlay::Sidebar => return compute_sidebar_rect(viewport_width, viewport_height),
     };
     anchored_panel_rect(
@@ -210,6 +210,19 @@ pub fn compute_panel_input_rect(surface: LogicalRect) -> LogicalRect {
         y: PANEL_PADDING,
         width: (surface.width - PANEL_PADDING * 2.0).max(0.0),
         height: (surface.height - PANEL_PADDING * 2.0).max(0.0),
+    }
+}
+
+/// Floating Find-in-Page bar anchored to the top-right just below the tab bar.
+pub fn compute_find_bar_rect(viewport_width: f64) -> LogicalRect {
+    let viewport_width = viewport_width.round().max(1.0);
+    let width = 348.0_f64.min((viewport_width - 24.0).max(200.0));
+    let x = (viewport_width - width - 16.0).max(8.0);
+    LogicalRect {
+        x: x.round(),
+        y: (PAGE_TOP + 10.0).round(),
+        width: width.round(),
+        height: 46.0,
     }
 }
 
@@ -309,5 +322,12 @@ mod tests {
             assert_eq!(popup.y + popup_hit.y, PANEL_TOP);
             assert!(popup_hit.width > 0.0 && popup_hit.height > 0.0);
         }
+
+        let find_wide = compute_find_bar_rect(1280.0);
+        assert_eq!(find_wide.y, PAGE_TOP + 10.0);
+        assert!(find_wide.x + find_wide.width <= 1280.0);
+        let find_narrow = compute_find_bar_rect(640.0);
+        assert!(find_narrow.x >= 8.0);
+        assert!(find_narrow.x + find_narrow.width <= 640.0);
     }
 }

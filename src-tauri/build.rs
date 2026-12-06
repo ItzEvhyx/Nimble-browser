@@ -39,6 +39,11 @@ fn main() {
             "clear_history",
             "set_page_zoom",
             "update_preferences",
+            "inspect_active_page",
+            "find_in_page",
+            "pin_local_project",
+            "remove_pinned_project",
+            "open_pinned_project",
             "render_pdf_page",
         ]));
 

@@ -387,6 +387,11 @@ mod tests {
             "allow-clear-history",
             "allow-set-page-zoom",
             "allow-update-preferences",
+            "allow-inspect-active-page",
+            "allow-find-in-page",
+            "allow-pin-local-project",
+            "allow-remove-pinned-project",
+            "allow-open-pinned-project",
             "allow-render-pdf-page",
         ] {
             assert!(

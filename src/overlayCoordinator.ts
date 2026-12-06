@@ -258,6 +258,38 @@ export function formatClockTime(timestampMs: number): string {
   });
 }
 
+export function formatFindMatchLabel(
+  activeMatch: number,
+  matchCount: number,
+  query: string,
+  failed: boolean,
+): string {
+  if (!query) return "";
+  if (failed || matchCount === 0) return "0 / 0";
+  const clampedActive = Math.max(1, Math.min(activeMatch || 1, matchCount));
+  const suffix = matchCount >= 1000 ? "+" : "";
+  return `${clampedActive} / ${matchCount}${suffix}`;
+}
+
+export function isLocalDevUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host === "0.0.0.0"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function computeTabDropIndex(
   pointerX: number,
   slots: TabSlotRect[],

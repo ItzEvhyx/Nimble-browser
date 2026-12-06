@@ -25,6 +25,28 @@ export interface HistoryEntry {
   visitedAtMs: number;
 }
 
+export interface PinnedProject {
+  id: number;
+  label: string;
+  url: string;
+  pinnedAtMs: number;
+}
+
+export interface FindInPageState {
+  visible: boolean;
+  query: string;
+  matchCount: number;
+  activeMatch: number;
+  failed: boolean;
+}
+
+export type FindAction =
+  | { kind: "open" }
+  | { kind: "search"; query: string }
+  | { kind: "next" }
+  | { kind: "previous" }
+  | { kind: "close" };
+
 export type ActiveOverlay = "sidebar" | "downloads" | "extensions" | "menu";
 
 export type DownloadStatus = "in-progress" | "completed" | "cancelled" | "failed";
@@ -127,6 +149,7 @@ export interface ShellSnapshot {
   workspaces: WorkspaceSummary[];
   activeWorkspaceId: string | null;
   quickSites: QuickSiteRecord[];
+  pinnedProjects: PinnedProject[];
   isNewTab: boolean;
   activePage: ShellPage;
   activeOverlay: ActiveOverlay | null;
@@ -140,6 +163,7 @@ export interface ShellSnapshot {
   sidebarRect: LogicalRect;
   popupRect: LogicalRect;
   navigation: NavigationSnapshot;
+  findInPage: FindInPageState;
   activeZoomPercent: number;
   preferences: UserPreferences;
   history: HistoryEntry[];

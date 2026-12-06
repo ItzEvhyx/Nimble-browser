@@ -31,10 +31,12 @@ import {
   formatBytes,
   formatClockTime,
   formatEta,
+  formatFindMatchLabel,
   formatSpeed,
   groupDownloadsByDate,
   groupHistoryByDate,
   inferWorkspaceIcon,
+  isLocalDevUrl,
   type DownloadFileKind,
   type TabSlotRect,
 } from "./overlayCoordinator";
@@ -46,9 +48,12 @@ import type {
   DetachSide,
   DownloadBehavior,
   DownloadRecord,
+  FindAction,
+  FindInPageState,
   FocusDirective,
   HistoryEntry,
   LogicalRect,
+  PinnedProject,
   QuickSiteRecord,
   SearchProvider,
   ShellPage,
@@ -125,7 +130,22 @@ const zoomOutBtn = document.getElementById("btn-zoom-out") as HTMLButtonElement;
 const zoomResetBtn = document.getElementById("btn-zoom-reset") as HTMLButtonElement;
 const zoomValueLabel = document.getElementById("zoom-value-label") as HTMLElement;
 const zoomInBtn = document.getElementById("btn-zoom-in") as HTMLButtonElement;
+const menuInspectBtn = document.getElementById("btn-menu-inspect") as HTMLButtonElement;
 const menuSettingsBtn = document.getElementById("btn-menu-settings") as HTMLButtonElement;
+
+const findBarEl = document.getElementById("find-bar") as HTMLElement;
+const findInput = document.getElementById("find-input") as HTMLInputElement;
+const findCountEl = document.getElementById("find-count") as HTMLElement;
+const findPrevBtn = document.getElementById("btn-find-prev") as HTMLButtonElement;
+const findNextBtn = document.getElementById("btn-find-next") as HTMLButtonElement;
+const findCloseBtn = document.getElementById("btn-find-close") as HTMLButtonElement;
+
+const pinProjectBtn = document.getElementById("btn-pin-project") as HTMLButtonElement;
+const pinProjectForm = document.getElementById("pin-project-form") as HTMLFormElement;
+const pinProjectUrlInput = document.getElementById("pin-project-url") as HTMLInputElement;
+const pinProjectLabelInput = document.getElementById("pin-project-label") as HTMLInputElement;
+const pinProjectError = document.getElementById("pin-project-error") as HTMLElement;
+const pinnedProjectsListEl = document.getElementById("pinned-projects-list") as HTMLElement;
 
 const pdfViewerStage = document.getElementById("pdf-viewer-stage") as HTMLElement;
 const pdfViewerFilename = document.getElementById("pdf-viewer-filename") as HTMLElement;
@@ -298,6 +318,17 @@ function syncChromeInput(force = false): void {
       });
     }
   }
+  if (!findBarEl.hidden) {
+    const fb = findBarEl.getBoundingClientRect();
+    if (fb.width > 0 && fb.height > 0) {
+      rects.push({
+        x: fb.left,
+        y: fb.top,
+        width: fb.width,
+        height: fb.height,
+      });
+    }
+  }
   const key = JSON.stringify(rects);
   if (!force && key === previousInputRegion) return;
   previousInputRegion = key;
@@ -426,9 +457,9 @@ async function runTabAction(action: TabAction): Promise<void> {
   pendingTabSelection = action;
   try {
     for (const [id, item] of tabItems) {
-      const selected = id === action.id;
-      item.classList.toggle("is-selected", selected);
-      item.querySelector(".tab-select")?.setAttribute("aria-pressed", String(selected));
+      const active = id === action.id;
+      item.classList.toggle("is-active", active);
+      item.querySelector(".tab-select")?.setAttribute("aria-current", active ? "page" : "false");
     }
     const state = await invoke<ShellSnapshot>("tab_action", { action });
     if (pendingTabSelection === action) pendingTabSelection = null;
@@ -473,8 +504,7 @@ function setTabIcon(iconEl: SVGSVGElement, pageKind: TabPageKind): void {
     iconEl.innerHTML =
       '<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5A9.51 9.51 0 0 0 12 2.5Zm.05 4.2a1.3 1.3 0 0 1 1.3 1.3v3.52l2.46 1.48a1.3 1.3 0 1 1-1.34 2.23l-3.1-1.86a1.3 1.3 0 0 1-.62-1.11V8a1.3 1.3 0 0 1 1.3-1.3Z" clip-rule="evenodd"/>';
   } else if (pageKind === "settings") {
-    iconEl.innerHTML =
-      '<path fill-rule="evenodd" d="M10.32 2.6a2 2 0 0 1 3.36 0l.74 1.15a1.5 1.5 0 0 0 1.85.58l1.28-.5a2 2 0 0 1 2.38 2.38l-.5 1.28a1.5 1.5 0 0 0 .58 1.85l1.15.74a2 2 0 0 1 0 3.36l-1.15.74a1.5 1.5 0 0 0-.58 1.85l.5 1.28a2 2 0 0 1-2.38 2.38l-1.28-.5a1.5 1.5 0 0 0-1.85.58l-.74 1.15a2 2 0 0 1-3.36 0l-.74-1.15a1.5 1.5 0 0 0-1.85-.58l-1.28.5a2 2 0 0 1-2.38-2.38l.5-1.28a1.5 1.5 0 0 0-.58-1.85l-1.15-.74a2 2 0 0 1 0-3.36l1.15-.74a1.5 1.5 0 0 0 .58-1.85l-.5-1.28a2 2 0 0 1 2.38-2.38l1.28.5a1.5 1.5 0 0 0 1.85-.58l.74-1.15ZM12 8.75a3.25 3.25 0 1 0 0 6.5 3.25 3.25 0 0 0 0-6.5Z" clip-rule="evenodd"/>';
+    iconEl.replaceChildren();
   } else if (pageKind === "pdf-viewer") {
     iconEl.innerHTML =
       '<path fill-rule="evenodd" d="M6.2 2.5h6.8l5.8 5.8v11.2a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2Zm6.3 2.3v4h4l-4-4Z"/>';
@@ -725,14 +755,14 @@ function renderTabs(state: ShellSnapshot): void {
     }
 
     const active = tab.id === displayedActiveTab;
-    item.classList.toggle("is-selected", active);
+    item.classList.toggle("is-active", active);
     item.classList.toggle("is-unloaded", tab.isUnloaded);
     const select = item.querySelector(".tab-select") as HTMLButtonElement;
     const close = item.querySelector(".tab-close") as HTMLButtonElement;
     const favicon = item.querySelector(".tab-favicon") as HTMLImageElement;
     const icon = item.querySelector(".tab-icon") as SVGSVGElement;
     applyTabFaviconOrFallback(favicon, icon, tab);
-    select.setAttribute("aria-pressed", String(active));
+    select.setAttribute("aria-current", active ? "page" : "false");
     const tooltipBase = tab.url ? `${tab.title}\n${tab.url}` : tab.title;
     select.title = tab.isUnloaded ? `${tooltipBase}\n(Sleeping — click to wake)` : tooltipBase;
     close.setAttribute("aria-label", `Close ${tab.title}`);
@@ -1647,6 +1677,111 @@ function renderQuickSettingsMenu(state: ShellSnapshot): void {
   zoomOutBtn.disabled = !canZoom || zoomPct <= 50;
   zoomInBtn.disabled = !canZoom || zoomPct >= 300;
   zoomResetBtn.disabled = !canZoom || zoomPct === 100;
+  menuInspectBtn.disabled = !canZoom;
+}
+
+let lastPinnedProjectsKey = "";
+
+function renderPinnedProjects(projects: PinnedProject[]): void {
+  const key = JSON.stringify(projects);
+  if (key === lastPinnedProjectsKey) return;
+  lastPinnedProjectsKey = key;
+
+  pinnedProjectsListEl.replaceChildren();
+  if (projects.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "pinned-project-empty";
+    empty.textContent = "Pin localhost URLs for quick dev access.";
+    pinnedProjectsListEl.append(empty);
+    return;
+  }
+
+  for (const project of projects) {
+    const row = document.createElement("div");
+    row.className = "pinned-project-item";
+    row.setAttribute("role", "listitem");
+
+    const openBtn = document.createElement("button");
+    openBtn.className = "pinned-project-open";
+    openBtn.type = "button";
+    openBtn.title = `${project.label}\n${project.url}`;
+
+    const dot = document.createElement("span");
+    dot.className = "pinned-project-dot";
+    dot.setAttribute("aria-hidden", "true");
+
+    const meta = document.createElement("span");
+    meta.className = "pinned-project-meta";
+
+    const labelEl = document.createElement("span");
+    labelEl.className = "pinned-project-label";
+    labelEl.textContent = project.label;
+
+    const urlEl = document.createElement("span");
+    urlEl.className = "pinned-project-url";
+    urlEl.textContent = project.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+
+    meta.append(labelEl, urlEl);
+    openBtn.append(dot, meta);
+    openBtn.addEventListener("click", async () => {
+      const next = await invoke<ShellSnapshot>("open_pinned_project", { id: project.id });
+      render(next);
+    });
+
+    const removeBtn = document.createElement("button");
+    removeBtn.className = "pinned-project-remove";
+    removeBtn.type = "button";
+    removeBtn.setAttribute("aria-label", `Unpin ${project.label}`);
+    removeBtn.title = "Unpin project";
+    removeBtn.innerHTML =
+      '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>';
+    removeBtn.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const next = await invoke<ShellSnapshot>("remove_pinned_project", { id: project.id });
+      render(next);
+    });
+
+    row.append(openBtn, removeBtn);
+    pinnedProjectsListEl.append(row);
+  }
+}
+
+function renderFindBar(find: FindInPageState): boolean {
+  const visibilityChanged = findBarEl.hidden === find.visible;
+  findBarEl.hidden = !find.visible;
+  if (!find.visible) {
+    return visibilityChanged;
+  }
+  if (document.activeElement !== findInput && findInput.value !== find.query) {
+    findInput.value = find.query;
+  }
+  const label = formatFindMatchLabel(find.activeMatch, find.matchCount, find.query, find.failed);
+  findCountEl.textContent = label;
+  findCountEl.classList.toggle("is-empty", Boolean(find.query) && (find.failed || find.matchCount === 0));
+  const hasMatches = Boolean(find.query) && find.matchCount > 0 && !find.failed;
+  findPrevBtn.disabled = !hasMatches;
+  findNextBtn.disabled = !hasMatches;
+  return visibilityChanged;
+}
+
+async function runFindAction(action: FindAction): Promise<void> {
+  try {
+    const next = await invoke<ShellSnapshot>("find_in_page", { action });
+    render(next);
+  } catch (error) {
+    console.warn("find_in_page failed:", error);
+  }
+}
+
+function focusFindInput(): void {
+  findInput.focus();
+  findInput.select();
+  window.requestAnimationFrame(() => {
+    if (!findBarEl.hidden) {
+      findInput.focus();
+      findInput.select();
+    }
+  });
 }
 
 function renderHistoryPage(entries: HistoryEntry[]): void {
@@ -1936,7 +2071,10 @@ function render(state: ShellSnapshot): void {
   const sidebarMoved = latestSnapshot?.sidebarRect.x !== state.sidebarRect.x;
 
   renderTabs(state);
-  if (state.sidebarOpen) renderQuickSites(state.quickSites);
+  if (state.sidebarOpen) {
+    renderQuickSites(state.quickSites);
+    renderPinnedProjects(state.pinnedProjects);
+  }
   if (state.sidebarOpen || latestSnapshot?.sidebarOpen) renderWorkspaces(state);
   latestSnapshot = state;
   const nav = state.navigation;
@@ -2020,6 +2158,7 @@ function render(state: ShellSnapshot): void {
   }
   renderPopupKind(state.activePopup);
   renderQuickSettingsMenu(state);
+  const findVisibilityChanged = renderFindBar(state.findInPage);
   renderRecentDownloadsPopup(state.downloads);
   if (state.activePage.kind === "downloads") {
     renderDownloadsHistoryPage(state.downloads);
@@ -2065,9 +2204,15 @@ function render(state: ShellSnapshot): void {
   loadProgressBar.style.transform = `scaleX(${isLoading ? Math.max(0.08, clampedProgress) : 0})`;
   loadProgressBar.classList.toggle("is-visible", isLoading);
 
-  if (toolsVisibilityChanged || changedInternal || popupMoved || sidebarMoved) {
+  if (
+    toolsVisibilityChanged ||
+    changedInternal ||
+    popupMoved ||
+    sidebarMoved ||
+    findVisibilityChanged
+  ) {
     alignBackdrop();
-    syncChromeInput(changedInternal);
+    syncChromeInput(changedInternal || findVisibilityChanged);
   }
 }
 
@@ -2399,6 +2544,9 @@ async function init(): Promise<void> {
       case "address-bar":
         focusAndSelectAddress();
         break;
+      case "find-input":
+        focusFindInput();
+        break;
       default:
         break;
     }
@@ -2419,9 +2567,87 @@ async function init(): Promise<void> {
   zoomOutBtn.addEventListener("click", () => void runZoom("out"));
   zoomResetBtn.addEventListener("click", () => void runZoom("reset"));
   zoomInBtn.addEventListener("click", () => void runZoom("in"));
+  menuInspectBtn.addEventListener("click", async () => {
+    try {
+      const next = await invoke<ShellSnapshot>("inspect_active_page");
+      render(next);
+    } catch (error) {
+      console.warn("inspect_active_page failed:", error);
+    }
+  });
   menuSettingsBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("open_settings_tab");
     render(next);
+  });
+
+  // Find-in-Page controls (M5)
+  findInput.addEventListener("input", () => {
+    void runFindAction({ kind: "search", query: findInput.value });
+  });
+  findInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void runFindAction({ kind: event.shiftKey ? "previous" : "next" });
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      void runFindAction({ kind: "close" });
+    }
+  });
+  findPrevBtn.addEventListener("click", () => void runFindAction({ kind: "previous" }));
+  findNextBtn.addEventListener("click", () => void runFindAction({ kind: "next" }));
+  findCloseBtn.addEventListener("click", () => void runFindAction({ kind: "close" }));
+
+  // Sidebar Pinned Local Projects controls (M5)
+  pinProjectBtn.addEventListener("click", () => {
+    const opening = pinProjectForm.hidden;
+    pinProjectForm.hidden = !opening;
+    pinProjectError.hidden = true;
+    pinProjectError.textContent = "";
+    if (opening) {
+      const activeUrl = latestSnapshot?.navigation.url ?? "";
+      if (isLocalDevUrl(activeUrl)) {
+        pinProjectUrlInput.value = activeUrl;
+        pinProjectLabelInput.value =
+          latestSnapshot?.navigation.title && latestSnapshot.navigation.title !== "New tab"
+            ? latestSnapshot.navigation.title.slice(0, 48)
+            : "";
+      } else {
+        pinProjectUrlInput.value = "";
+        pinProjectLabelInput.value = "";
+      }
+      pinProjectUrlInput.focus();
+      pinProjectUrlInput.select();
+    }
+  });
+
+  pinProjectForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    pinProjectError.hidden = true;
+    pinProjectError.textContent = "";
+    const rawUrl = pinProjectUrlInput.value.trim();
+    const rawLabel = pinProjectLabelInput.value.trim();
+    try {
+      const next = await invoke<ShellSnapshot>("pin_local_project", {
+        url: rawUrl,
+        label: rawLabel || null,
+      });
+      pinProjectForm.hidden = true;
+      pinProjectUrlInput.value = "";
+      pinProjectLabelInput.value = "";
+      render(next);
+    } catch (error) {
+      pinProjectError.textContent = String(error);
+      pinProjectError.hidden = false;
+    }
+  });
+
+  pinProjectForm.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      pinProjectForm.hidden = true;
+      pinProjectError.hidden = true;
+    }
   });
 
   quickSettingsMenu.addEventListener("keydown", (event) => {
@@ -2618,6 +2844,32 @@ async function init(): Promise<void> {
     }
 
     if (
+      (!event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.key === "F12") ||
+      (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "i")
+    ) {
+      event.preventDefault();
+      try {
+        const next = await invoke<ShellSnapshot>("inspect_active_page");
+        render(next);
+      } catch {
+        // Ignore on internal pages
+      }
+      return;
+    }
+
+    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      void runFindAction({ kind: "open" });
+      return;
+    }
+
+    if (event.key === "F3" && latestSnapshot?.findInPage.visible) {
+      event.preventDefault();
+      void runFindAction({ kind: event.shiftKey ? "previous" : "next" });
+      return;
+    }
+
+    if (
       latestSnapshot?.toolsVisible &&
       event.ctrlKey &&
       !event.altKey &&
@@ -2630,6 +2882,10 @@ async function init(): Promise<void> {
 
     if (event.key === "Escape") {
       event.preventDefault();
+      if (latestSnapshot?.findInPage.visible) {
+        void runFindAction({ kind: "close" });
+        return;
+      }
       if (!downloadDetailsPopup.hidden) {
         closeDownloadDetails();
         return;
