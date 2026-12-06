@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="480" viewBox="0 0 820 480">
+  <title>Downloads · placeholder preview</title>
+  <desc>Illustration of the built-in downloads history with a filter field and recent files.</desc>
+  <defs>
+    <linearGradient id="mat" x2="1" y2="1">
+      <stop stop-color="#272931"/>
+      <stop offset="1" stop-color="#131419"/>
+    </linearGradient>
+    <linearGradient id="canvas" x2="0" y2="1">
+      <stop stop-color="#30323a"/>
+      <stop offset="1" stop-color="#18191e"/>
+    </linearGradient>
+    <linearGradient id="panel" x2="0" y2="1">
+      <stop stop-color="#565862"/>
+      <stop offset="1" stop-color="#282a31"/>
+    </linearGradient>
+    <clipPath id="viewport"><rect x="47" y="91" width="726" height="338" rx="12"/></clipPath>
+  </defs>
+  <rect width="820" height="480" rx="20" fill="url(#mat)"/>
+  <rect x="36" y="43" width="748" height="396" rx="19" fill="#15161a" opacity=".5"/>
+  <rect x="36" y="34" width="748" height="406" rx="19" fill="#292b32" stroke="#848892" stroke-opacity=".6"/>
+  <path d="M57 44h147q10 0 10 10v22H47V54q0-10 10-10Z" fill="#50525b"/>
+  <circle cx="63" cy="61" r="4" fill="#cacdd4"/>
+  <text x="76" y="65" fill="#eef0f3" font-family="system-ui, sans-serif" font-size="12">Downloads</text>
+  <path d="M229 60h12m-6-6v12m492-5h8m8-4h9v8h-9m9-8h-9m18 0 8 8m0-8-8 8" fill="none" stroke="#c0c2ca" stroke-width="1.4" stroke-linecap="round"/>
+  <g clip-path="url(#viewport)" font-family="system-ui, sans-serif">
+    <rect x="47" y="91" width="726" height="338" fill="url(#canvas)"/>
+
+    <rect x="47" y="91" width="726" height="338" fill="#212228"/>
+    <text x="100" y="151" fill="#f6f6f7" font-size="26" font-weight="700">Downloads</text>
+    <rect x="553" y="128" width="166" height="29" rx="14.5" fill="#292b32" stroke="#777a83"/>
+    <circle cx="569" cy="142" r="4" fill="none" stroke="#a7aab4"/>
+    <path d="m572 145 3 3" stroke="#a7aab4" stroke-linecap="round"/>
+    <text x="582" y="146" fill="#a7aab4" font-size="10">Search downloads</text>
+    <text x="101" y="193" fill="#c7cad2" font-size="12" font-weight="600">Today</text>
+    <g fill="#2c2e36" stroke="#43464f">
+      <rect x="100" y="205" width="620" height="52" rx="10"/>
+      <rect x="100" y="269" width="620" height="52" rx="10"/>
+      <rect x="100" y="333" width="620" height="52" rx="10"/>
+    </g>
+    <g fill="none" stroke="#b9bcc7" stroke-width="1.3" stroke-linejoin="round">
+      <path d="M119 221h11l5 5v15h-16zm11 0v5h5"/>
+      <path d="M119 285h11l5 5v15h-16zm11 0v5h5"/>
+      <path d="M119 349h11l5 5v15h-16zm11 0v5h5"/>
+    </g>
+    <g fill="#e4e6ec" font-size="12">
+      <text x="150" y="230">project-notes.pdf</text>
+      <text x="150" y="294">design-assets.zip</text>
+      <text x="150" y="358">preview.png</text>
+    </g>
+    <g fill="#a4a7b0" font-size="10">
+      <text x="150" y="244">1.2 MB</text>
+      <text x="150" y="308">8.4 MB</text>
+      <text x="150" y="372">320 KB</text>
+    </g>
+
+  </g>
+  <rect x="47" y="91" width="726" height="338" rx="12" fill="none" stroke="#c5c7ce" stroke-opacity=".18"/>
+  <text x="410" y="462" text-anchor="middle" fill="#a7aab4" font-family="system-ui, sans-serif" font-size="12">Placeholder preview</text>
+</svg>

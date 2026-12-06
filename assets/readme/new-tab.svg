@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="480" viewBox="0 0 820 480">
+  <title>New tab · placeholder preview</title>
+  <desc>Illustration of a new tab with Nimble’s squirrel mark over a monochrome wallpaper.</desc>
+  <defs>
+    <linearGradient id="mat" x2="1" y2="1">
+      <stop stop-color="#272931"/>
+      <stop offset="1" stop-color="#131419"/>
+    </linearGradient>
+    <linearGradient id="canvas" x2="0" y2="1">
+      <stop stop-color="#30323a"/>
+      <stop offset="1" stop-color="#18191e"/>
+    </linearGradient>
+    <linearGradient id="panel" x2="0" y2="1">
+      <stop stop-color="#565862"/>
+      <stop offset="1" stop-color="#282a31"/>
+    </linearGradient>
+    <clipPath id="viewport"><rect x="47" y="91" width="726" height="338" rx="12"/></clipPath>
+  </defs>
+  <rect width="820" height="480" rx="20" fill="url(#mat)"/>
+  <rect x="36" y="43" width="748" height="396" rx="19" fill="#15161a" opacity=".5"/>
+  <rect x="36" y="34" width="748" height="406" rx="19" fill="#292b32" stroke="#848892" stroke-opacity=".6"/>
+  <path d="M57 44h147q10 0 10 10v22H47V54q0-10 10-10Z" fill="#50525b"/>
+  <circle cx="63" cy="61" r="4" fill="#cacdd4"/>
+  <text x="76" y="65" fill="#eef0f3" font-family="system-ui, sans-serif" font-size="12">New tab</text>
+  <path d="M229 60h12m-6-6v12m492-5h8m8-4h9v8h-9m9-8h-9m18 0 8 8m0-8-8 8" fill="none" stroke="#c0c2ca" stroke-width="1.4" stroke-linecap="round"/>
+  <g clip-path="url(#viewport)" font-family="system-ui, sans-serif">
+    <rect x="47" y="91" width="726" height="338" fill="url(#canvas)"/>
+
+    <path d="M31 378q167-201 336-164t438-91v326H31Z" fill="#777b86" opacity=".55"/>
+    <path d="M9 456q163-173 368-127t435-118v268H9Z" fill="#444751"/>
+    <path d="M13 490q185-130 373-93t435-63v161H13Z" fill="#2b2e36"/>
+    <rect x="47" y="91" width="726" height="338" fill="#0d0e11" opacity=".18"/>
+    <rect x="386" y="201" width="48" height="48" rx="13" fill="#33353b" stroke="#8c909b"/>
+    <g transform="translate(394 209) scale(.02909)">
+      <g fill="#fff" transform="translate(0.000000,1100.000000) scale(0.100000,-0.100000)">
+        <path d="M2770 8434 c-1011 -119 -1848 -667 -2249 -1475 -475 -954 -54 -1941 913 -2140 478 -99 847 18
+          1477 467 561 400 867 571 1267 708 979 335 2055 158 3143 -519 66 -41 123 -75 125 -75 16 0 -180
+          341 -299 520 -865 1300 -2091 2214 -3292 2454 -354 71 -789 95 -1085 60z M8062 6394 c-257 -128
+          -296 -819 -68 -1196 l35 -57 -62 -30 c-195 -95 -332 -64 -760 176 -865 485 -1579 598 -2337 373
+          -771 -230 -1399 -785 -1670 -1478 -94 -238 -167 -274 -469 -232 -309 44 -395 1 -691 -340 -147
+          -170 -363 -439 -406 -506 -168 -260 -36 -541 263 -562 174 -12 275 34 503 228 432 369 496 398
+          820 384 790 -36 1018 11 1580 326 588 330 1318 358 1920 74 137 -65 235 -123 410 -244 532 -369
+          1178 -693 1500 -754 117 -23 702 -23 777 -1 191 57 259 314 123 469 -45 51 -110 82 -226 107 -240
+          52 -405 133 -508 251 -53 60 -106 159 -106 196 0 65 107 147 245 188 l90 27 460 7 c364 6 476 11
+          535 24 442 95 721 382 645 663 -65 238 -578 794 -930 1006 l-90 54 -64 114 c-190 341 -356 528
+          -483 545 -156 22 -236 -104 -264 -410 l-6 -69 -47 89 c-257 485 -505 685 -719 578z m1704 -1393
+          c90 -41 107 -95 98 -319 -6 -153 -9 -176 -28 -204 -73 -108 -243 -100 -302 13 -27 53 -16 414 13
+          455 48 67 142 90 219 55z M5708 3549 c-318 -46 -657 -270 -848 -560 -126 -191 -113 -342 37 -415
+          l58 -29 233 -3 c316 -4 364 12 472 153 230 301 524 448 1094 548 l130 23 -45 26 c-340 198 -808
+          305 -1131 257z"/>
+      </g>
+    </g>
+    <text x="410" y="286" text-anchor="middle" fill="#fbfbfc" font-size="30" font-weight="700">New tab</text>
+    <text x="410" y="310" text-anchor="middle" fill="#d7d9df" font-size="12">Double-press / or Super to toggle browser tools</text>
+
+  </g>
+  <rect x="47" y="91" width="726" height="338" rx="12" fill="none" stroke="#c5c7ce" stroke-opacity=".18"/>
+  <text x="410" y="462" text-anchor="middle" fill="#a7aab4" font-family="system-ui, sans-serif" font-size="12">Placeholder preview</text>
+</svg>
