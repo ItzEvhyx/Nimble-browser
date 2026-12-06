@@ -8,10 +8,15 @@ pub const MIN_WINDOW_HEIGHT: f64 = 420.0;
 // The tab strip is 38 logical pixels tall, followed by a 10 pixel tray edge.
 // Opening the floating controls only grows the chrome surface.
 pub const PAGE_TOP: f64 = 48.0;
-const FLOATING_CHROME_HEIGHT: f64 = 108.0;
-const PANEL_TOP: f64 = 96.0;
+// Keep the native input and backdrop bounds aligned with the toolbar sizes in styles.css.
+const TOOLBAR_TOP: f64 = 66.0;
+const TOOLBAR_BUTTON_SIZE: f64 = 46.0;
+const TOOLBAR_HOVER_PAD: f64 = 12.0;
+const TOOLBAR_MAX_WIDTH: f64 = 1264.0;
+const TOOLBAR_GUTTER: f64 = 24.0;
+const FLOATING_CHROME_HEIGHT: f64 = 132.0;
+const PANEL_TOP: f64 = 128.0;
 const PANEL_PADDING: f64 = 22.0;
-const SIDEBAR_LEFT_PADDING: f64 = 27.0;
 
 /// Shared overlay coordinator across the left drawer and anchored toolbar popups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,13 +110,26 @@ pub fn compute_content_rect(viewport_width: f64, viewport_height: f64) -> Logica
     }
 }
 
+pub fn compute_toolbar_input_rect(viewport_width: f64) -> LogicalRect {
+    let viewport_width = viewport_width.round().max(1.0);
+    let width = TOOLBAR_MAX_WIDTH.min((viewport_width - TOOLBAR_GUTTER * 2.0).max(1.0));
+    LogicalRect {
+        x: ((viewport_width - width) / 2.0 - TOOLBAR_HOVER_PAD).max(0.0),
+        y: TOOLBAR_TOP - TOOLBAR_HOVER_PAD,
+        width: (width + TOOLBAR_HOVER_PAD * 2.0).min(viewport_width),
+        height: TOOLBAR_BUTTON_SIZE + TOOLBAR_HOVER_PAD * 2.0,
+    }
+}
+
 pub fn compute_sidebar_rect(viewport_width: f64, viewport_height: f64) -> LogicalRect {
-    overlay_rect(
+    let toolbar = compute_toolbar_input_rect(viewport_width);
+    let sidebar_button_center = toolbar.x + TOOLBAR_HOVER_PAD + TOOLBAR_BUTTON_SIZE / 2.0;
+    anchored_panel_rect(
         viewport_width,
         viewport_height,
-        218.0 + PANEL_PADDING * 2.0,
-        172.0,
-        0.0,
+        252.0,
+        600.0,
+        sidebar_button_center,
     )
 }
 
@@ -120,18 +138,49 @@ pub fn compute_popup_rect(
     viewport_height: f64,
     overlay: ActiveOverlay,
 ) -> LogicalRect {
-    let (width, height, right) = match overlay {
-        ActiveOverlay::Downloads => (356.0, 344.0, 136.0),
-        ActiveOverlay::Extensions => (304.0, 214.0, 52.0),
-        ActiveOverlay::Menu => (220.0, 224.0, 0.0),
+    let viewport_width = viewport_width.round().max(1.0);
+    let toolbar = compute_toolbar_input_rect(viewport_width);
+    let toolbar_right = toolbar.x + toolbar.width - TOOLBAR_HOVER_PAD;
+    let compact = viewport_width <= 760.0;
+    let gap = if compact { 6.0 } else { 8.0 };
+    let extensions_width = if compact { TOOLBAR_BUTTON_SIZE } else { 80.0 };
+    let extensions_right = toolbar_right - TOOLBAR_BUTTON_SIZE - gap;
+    let (panel_width, panel_height, anchor_x) = match overlay {
+        // The one-pixel divider sits between Downloads and Extensions, with a gap on each side.
+        ActiveOverlay::Downloads => (
+            338.0,
+            410.0,
+            extensions_right - extensions_width - gap * 2.0 - 1.0 - TOOLBAR_BUTTON_SIZE / 2.0,
+        ),
+        ActiveOverlay::Extensions => (260.0, 170.0, extensions_right - extensions_width / 2.0),
+        ActiveOverlay::Menu => (230.0, 234.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
         ActiveOverlay::Sidebar => return compute_sidebar_rect(viewport_width, viewport_height),
     };
+    anchored_panel_rect(
+        viewport_width,
+        viewport_height,
+        panel_width,
+        panel_height,
+        anchor_x,
+    )
+}
+
+fn anchored_panel_rect(
+    viewport_width: f64,
+    viewport_height: f64,
+    panel_width: f64,
+    panel_height: f64,
+    anchor_x: f64,
+) -> LogicalRect {
+    let viewport_width = viewport_width.round().max(1.0);
+    let width = (panel_width + PANEL_PADDING * 2.0).min(viewport_width);
+    let x = (anchor_x - width / 2.0).clamp(0.0, viewport_width - width);
     overlay_rect(
         viewport_width,
         viewport_height,
         width,
-        height,
-        (viewport_width - right - width).max(0.0),
+        panel_height + PANEL_PADDING * 2.0,
+        x,
     )
 }
 
@@ -154,20 +203,8 @@ fn overlay_rect(
     }
 }
 
-/// Interactive input area inside `shell-sidebar` (excludes transparent shadow padding
-/// so the upper shadow cushion never intercepts clicks on the floating toolbar).
-pub fn compute_sidebar_input_rect(surface: LogicalRect) -> LogicalRect {
-    LogicalRect {
-        x: SIDEBAR_LEFT_PADDING,
-        y: PANEL_PADDING,
-        width: (surface.width - SIDEBAR_LEFT_PADDING - PANEL_PADDING).max(0.0),
-        height: (surface.height - PANEL_PADDING * 2.0).max(0.0),
-    }
-}
-
-/// Interactive input area inside `shell-popup` (excludes transparent shadow padding
-/// so the upper shadow cushion never intercepts clicks on toolbar triggers or the page).
-pub fn compute_popup_input_rect(surface: LogicalRect) -> LogicalRect {
+/// Interactive area of a floating panel, excluding its transparent shadow padding.
+pub fn compute_panel_input_rect(surface: LogicalRect) -> LogicalRect {
     LogicalRect {
         x: PANEL_PADDING,
         y: PANEL_PADDING,
@@ -211,20 +248,24 @@ mod tests {
 
     #[test]
     fn anchors_toolbar_popups_within_viewport_bounds() {
-        let dl = compute_popup_rect(1280.0, 800.0, ActiveOverlay::Downloads);
-        let ext = compute_popup_rect(1280.0, 800.0, ActiveOverlay::Extensions);
-        let menu = compute_popup_rect(1280.0, 800.0, ActiveOverlay::Menu);
+        let dl = compute_popup_rect(1920.0, 1080.0, ActiveOverlay::Downloads);
+        let ext = compute_popup_rect(1920.0, 1080.0, ActiveOverlay::Extensions);
+        let menu = compute_popup_rect(1920.0, 1080.0, ActiveOverlay::Menu);
 
-        assert!(dl.x < ext.x);
-        assert!(ext.x < menu.x);
-        assert_eq!(menu.x + menu.width, 1280.0);
+        assert_eq!(dl.x + dl.width / 2.0, 1418.0);
+        assert_eq!(ext.x + ext.width / 2.0, 1498.0);
+        assert_eq!(menu.x + menu.width / 2.0, 1569.0);
         assert_eq!(menu.y + PANEL_PADDING, PANEL_TOP);
-        assert_eq!(compute_sidebar_rect(1280.0, 800.0).y, menu.y);
+        let sidebar = compute_sidebar_rect(1920.0, 1080.0);
+        assert_eq!(sidebar.x + sidebar.width / 2.0, 351.0);
+        assert_eq!(sidebar.y, menu.y);
+        assert_eq!(compute_sidebar_rect(640.0, 420.0).x, 0.0);
 
-        let narrow_dl = compute_popup_rect(340.0, 420.0, ActiveOverlay::Downloads);
-        assert!(narrow_dl.x >= 0.0);
-        assert!(narrow_dl.x + narrow_dl.width <= 340.0);
-        assert!(narrow_dl.y + narrow_dl.height <= 420.0);
+        let narrow_dl = compute_popup_rect(640.0, 420.0, ActiveOverlay::Downloads);
+        assert_eq!(narrow_dl.x + narrow_dl.width, 640.0);
+        assert_eq!(narrow_dl.y + narrow_dl.height, 420.0);
+        let narrow_menu = compute_popup_rect(640.0, 420.0, ActiveOverlay::Menu);
+        assert_eq!(narrow_menu.x + narrow_menu.width, 640.0);
     }
 
     #[test]
@@ -252,8 +293,9 @@ mod tests {
     #[test]
     fn overlay_input_rects_exclude_shadow_padding_overlapping_toolbar() {
         let sidebar = compute_sidebar_rect(1280.0, 800.0);
-        let sidebar_hit = compute_sidebar_input_rect(sidebar);
-        // Floating top-row ends at y = 94; interactive card starts at y = PANEL_TOP (100).
+        let sidebar_hit = compute_panel_input_rect(sidebar);
+        let toolbar = compute_toolbar_input_rect(1280.0);
+        assert!(toolbar.y + toolbar.height < PANEL_TOP);
         assert_eq!(sidebar.y + sidebar_hit.y, PANEL_TOP);
         assert!(sidebar_hit.width > 0.0 && sidebar_hit.height > 0.0);
 
@@ -263,7 +305,7 @@ mod tests {
             ActiveOverlay::Menu,
         ] {
             let popup = compute_popup_rect(1280.0, 800.0, kind);
-            let popup_hit = compute_popup_input_rect(popup);
+            let popup_hit = compute_panel_input_rect(popup);
             assert_eq!(popup.y + popup_hit.y, PANEL_TOP);
             assert!(popup_hit.width > 0.0 && popup_hit.height > 0.0);
         }

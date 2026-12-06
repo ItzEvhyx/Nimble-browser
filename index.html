@@ -4,6 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Nimble</title>
+    <link rel="icon" type="image/svg+xml" href="/src/assets/brand/nimble-mark-black.svg" />
+    <link rel="icon" type="image/svg+xml" href="/src/assets/brand/nimble-mark-white.svg" media="(prefers-color-scheme: dark)" />
   </head>
   <body class="surface-topbar" hidden>
     <!-- Instant New Tab Stage (rendered directly in trusted shell; zero extra WebView/process) -->
@@ -11,13 +13,10 @@
       <img id="new-tab-wallpaper" class="new-tab-wallpaper" alt="" hidden />
       <main class="new-tab-center">
         <div>
-          <span class="new-tab-mark" aria-hidden="true">
-            <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-              stroke-width="1.6">
-              <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
-              <path d="M3 9.5h18" />
-            </svg>
-          </span>
+          <picture class="new-tab-mark">
+            <source srcset="/src/assets/brand/nimble-mark-black.svg" media="(prefers-color-scheme: light)" />
+            <img src="/src/assets/brand/nimble-mark-white.svg" width="32" height="32" alt="Nimble" />
+          </picture>
           <h1 class="new-tab-heading">New tab</h1>
           <p class="new-tab-hint">Double-press / or Super to toggle browser tools</p>
         </div>
@@ -34,19 +33,16 @@
       <header class="downloads-page-header">
         <div class="downloads-page-brand">
           <span class="downloads-page-brand-icon" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 3v12" />
-              <path d="m7 10 5 5 5-5" />
-              <path d="M5 20h14" />
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12 3a1.5 1.5 0 0 1 1.5 1.5v6.42l1.88-1.88a1.4 1.4 0 0 1 1.98 1.98l-4.37 4.37a1.4 1.4 0 0 1-1.98 0l-4.37-4.37a1.4 1.4 0 0 1 1.98-1.98l1.88 1.88V4.5A1.5 1.5 0 0 1 12 3ZM4.75 16.25A1.25 1.25 0 0 1 6 17.5V18a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-.5a1.25 1.25 0 1 1 2.5 0V18A3.5 3.5 0 0 1 17 21.5H7A3.5 3.5 0 0 1 3.5 18v-.5a1.25 1.25 0 0 1 1.25-1.25Z" />
             </svg>
           </span>
           <h1 class="downloads-page-title">Downloads</h1>
         </div>
 
         <label class="downloads-search-box">
-          <svg class="downloads-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="7" />
-            <path d="m20 20-3.5-3.5" />
+          <svg class="downloads-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l3.73 3.74a1.35 1.35 0 0 0 1.91-1.91l-3.74-3.73A7.5 7.5 0 0 0 10.5 3ZM5.7 10.5a4.8 4.8 0 1 1 9.6 0 4.8 4.8 0 0 1-9.6 0Z" clip-rule="evenodd" />
           </svg>
           <input
             id="downloads-search-input"
@@ -71,6 +67,226 @@
           <p id="downloads-page-empty-copy" class="downloads-page-empty-copy">
             Files you download are kept here for 31 days so you can reopen or locate them quickly.
           </p>
+        </div>
+      </main>
+    </section>
+
+    <!-- Local Browsing History Stage (clean full-page stage, NO wallpaper) -->
+    <section id="history-page-stage" class="internal-page-stage history-page-stage" aria-label="History" hidden>
+      <header class="downloads-page-header">
+        <div class="downloads-page-brand">
+          <span class="downloads-page-brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5A9.51 9.51 0 0 0 12 2.5Zm.05 4.2a1.3 1.3 0 0 1 1.3 1.3v3.52l2.46 1.48a1.3 1.3 0 1 1-1.34 2.23l-3.1-1.86a1.3 1.3 0 0 1-.62-1.11V8a1.3 1.3 0 0 1 1.3-1.3Z" clip-rule="evenodd" />
+            </svg>
+          </span>
+          <h1 class="downloads-page-title">History</h1>
+        </div>
+
+        <label class="downloads-search-box">
+          <svg class="downloads-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l3.73 3.74a1.35 1.35 0 0 0 1.91-1.91l-3.74-3.73A7.5 7.5 0 0 0 10.5 3ZM5.7 10.5a4.8 4.8 0 1 1 9.6 0 4.8 4.8 0 0 1-9.6 0Z" clip-rule="evenodd" />
+          </svg>
+          <input
+            id="history-search-input"
+            class="downloads-search-input"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Search browsing history"
+            aria-label="Search browsing history"
+          />
+        </label>
+
+        <button id="btn-clear-history" class="downloads-clear-all-btn" type="button">
+          Clear history
+        </button>
+      </header>
+
+      <main class="downloads-page-body">
+        <div id="history-page-groups" class="downloads-page-groups"></div>
+        <div id="history-page-empty" class="downloads-page-empty" hidden>
+          <p id="history-page-empty-title" class="downloads-page-empty-title">No browsing history yet</p>
+          <p id="history-page-empty-copy" class="downloads-page-empty-copy">
+            Websites you visit are saved locally on this device so you can reopen them anytime.
+          </p>
+        </div>
+      </main>
+    </section>
+
+    <!-- Local Browser Settings Stage (clean full-page stage, NO wallpaper) -->
+    <section id="settings-page-stage" class="internal-page-stage settings-page-stage" aria-label="Settings" hidden>
+      <header class="downloads-page-header">
+        <div class="downloads-page-brand">
+          <span class="downloads-page-brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <path fill-rule="evenodd" d="M10.32 2.6a2 2 0 0 1 3.36 0l.74 1.15a1.5 1.5 0 0 0 1.85.58l1.28-.5a2 2 0 0 1 2.38 2.38l-.5 1.28a1.5 1.5 0 0 0 .58 1.85l1.15.74a2 2 0 0 1 0 3.36l-1.15.74a1.5 1.5 0 0 0-.58 1.85l.5 1.28a2 2 0 0 1-2.38 2.38l-1.28-.5a1.5 1.5 0 0 0-1.85.58l-.74 1.15a2 2 0 0 1-3.36 0l-.74-1.15a1.5 1.5 0 0 0-1.85-.58l-1.28.5a2 2 0 0 1-2.38-2.38l.5-1.28a1.5 1.5 0 0 0-.58-1.85l-1.15-.74a2 2 0 0 1 0-3.36l1.15-.74a1.5 1.5 0 0 0 .58-1.85l-.5-1.28a2 2 0 0 1 2.38-2.38l1.28.5a1.5 1.5 0 0 0 1.85-.58l.74-1.15ZM12 8.75a3.25 3.25 0 1 0 0 6.5 3.25 3.25 0 0 0 0-6.5Z" clip-rule="evenodd" />
+            </svg>
+          </span>
+          <h1 class="downloads-page-title">Settings</h1>
+        </div>
+        <span id="settings-saved-pill" class="settings-saved-pill" aria-live="polite">Saved locally</span>
+      </header>
+
+      <main class="settings-page-body">
+        <div class="settings-grid">
+          <section class="settings-card" aria-labelledby="settings-appearance-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-appearance-heading" class="settings-card-title">Appearance</h2>
+              <p class="settings-card-copy">Switch Nimble&rsquo;s clear-glass chrome between Dark and Light modes.</p>
+            </div>
+            <div class="settings-segment-group" role="radiogroup" aria-label="Appearance">
+              <button
+                id="pref-appearance-dark"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="true"
+                data-pref-appearance="dark"
+              >
+                <span class="settings-swatch settings-swatch-dark" aria-hidden="true"></span>
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Clear glass / Dark</span>
+                  <span class="settings-choice-sub">Deep translucent charcoal controls</span>
+                </span>
+              </button>
+              <button
+                id="pref-appearance-light"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="false"
+                data-pref-appearance="light"
+              >
+                <span class="settings-swatch settings-swatch-light" aria-hidden="true"></span>
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Clear glass / Light</span>
+                  <span class="settings-choice-sub">Frosted daylight glass controls</span>
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-card" aria-labelledby="settings-search-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-search-heading" class="settings-card-title">Search engine</h2>
+              <p class="settings-card-copy">Queries are sent only when you press Enter in the address bar.</p>
+            </div>
+            <div class="settings-segment-group" role="radiogroup" aria-label="Search engine">
+              <button
+                id="pref-search-google"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="true"
+                data-pref-search="google"
+              >
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Google Search</span>
+                  <span class="settings-choice-sub">https://www.google.com/search?q=</span>
+                </span>
+              </button>
+              <button
+                id="pref-search-brave"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="false"
+                data-pref-search="brave"
+              >
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Brave Search</span>
+                  <span class="settings-choice-sub">https://search.brave.com/search?q=</span>
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-card" aria-labelledby="settings-startup-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-startup-heading" class="settings-card-title">On startup</h2>
+              <p class="settings-card-copy">Choose what opens when you launch Nimble.</p>
+            </div>
+            <div class="settings-segment-group" role="radiogroup" aria-label="On startup">
+              <button
+                id="pref-startup-restore"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="true"
+                data-pref-startup="restore-session"
+              >
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Restore previous session</span>
+                  <span class="settings-choice-sub">Reopen saved workspaces &amp; tabs (lazy background load)</span>
+                </span>
+              </button>
+              <button
+                id="pref-startup-newtab"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="false"
+                data-pref-startup="new-tab"
+              >
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Open a New tab</span>
+                  <span class="settings-choice-sub">Start fresh into the local new-tab page</span>
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-card" aria-labelledby="settings-downloads-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-downloads-heading" class="settings-card-title">Downloads</h2>
+              <p class="settings-card-copy">Control how Nimble saves files downloaded from websites.</p>
+            </div>
+            <div class="settings-segment-group" role="radiogroup" aria-label="Download behavior">
+              <button
+                id="pref-dl-ask"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="true"
+                data-pref-download="ask-where-to-save"
+              >
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Ask where to save each file</span>
+                  <span class="settings-choice-sub">Open the system file chooser before downloading</span>
+                </span>
+              </button>
+              <button
+                id="pref-dl-auto"
+                class="settings-choice-btn"
+                type="button"
+                role="radio"
+                aria-checked="false"
+                data-pref-download="auto-save"
+              >
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Save automatically</span>
+                  <span class="settings-choice-sub">Download straight into your chosen folder</span>
+                </span>
+              </button>
+            </div>
+            <form id="settings-dl-dir-form" class="settings-dir-row" novalidate>
+              <label class="settings-dir-label" for="settings-dl-dir-input">Default folder</label>
+              <div class="settings-dir-controls">
+                <input
+                  id="settings-dl-dir-input"
+                  class="settings-dir-input"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="~/Downloads (system default)"
+                />
+                <button id="btn-save-dl-dir" class="settings-dir-btn" type="submit">Apply</button>
+                <button id="btn-reset-dl-dir" class="settings-dir-btn is-subtle" type="button">Reset</button>
+              </div>
+              <p id="settings-dl-dir-error" class="settings-dir-error" role="alert" hidden></p>
+            </form>
+          </section>
         </div>
       </main>
     </section>
@@ -107,11 +323,20 @@
     <div class="canvas-rim" aria-hidden="true"></div>
 
     <header class="tab-bar" aria-label="Browser tabs and window controls">
-      <div id="tab-strip" class="tab-strip" role="list" aria-label="Open tabs"></div>
+      <div id="tab-strip" class="tab-strip" role="list" aria-label="Open tabs">
+        <div id="tab-drop-marker" class="tab-drop-marker" hidden aria-hidden="true"></div>
+      </div>
       <button id="btn-new-tab" class="chrome-button add-tab" type="button"
         aria-label="New tab" title="New tab (Ctrl+T)"></button>
       <div id="window-drag" class="window-drag"></div>
       <div id="tab-detach-indicator" class="tab-detach-indicator" hidden aria-live="polite"></div>
+      <div id="workspace-status" class="workspace-status" role="status">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="7" stroke="currentColor" />
+          <path d="m5 8 2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span id="workspace-status-message"></span>
+      </div>
       <div class="window-controls" role="group" aria-label="Window controls">
         <button class="chrome-button window-button" data-window-action="minimize" type="button"
           aria-label="Minimize" title="Minimize"></button>
@@ -127,10 +352,9 @@
         <span class="tab-fillet tab-fillet-left" aria-hidden="true"></span>
         <span class="tab-fillet tab-fillet-right" aria-hidden="true"></span>
         <button class="tab-select" type="button">
-          <svg class="tab-icon" width="15" height="15" viewBox="0 0 16 16" fill="none"
-            stroke="currentColor" stroke-width="1.2" aria-hidden="true">
-            <rect x="2" y="3" width="12" height="10" rx="2" />
-            <path d="M2 6.5h12" />
+          <img class="tab-favicon" width="15" height="15" alt="" aria-hidden="true" hidden />
+          <svg class="tab-icon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M5.2 4h13.6A3.2 3.2 0 0 1 22 7.2v9.6a3.2 3.2 0 0 1-3.2 3.2H5.2A3.2 3.2 0 0 1 2 16.8V7.2A3.2 3.2 0 0 1 5.2 4Zm0 5.6v7.2c0 .44.36.8.8.8h12c.44 0 .8-.36.8-.8V9.6H5.2Z" />
           </svg>
           <span class="tab-title"></span>
         </button>
@@ -146,17 +370,17 @@
         class="glass-circle-btn floating-glass"
         data-chrome-control
         type="button"
-        aria-label="Toggle workspaces"
+        aria-label="Toggle sidebar"
         aria-expanded="false"
         aria-controls="nimble-sidebar-drawer"
-        title="Toggle workspaces"
+        title="Toggle sidebar"
       >
         <span class="circle-inner-ring" aria-hidden="true"></span>
         <img
           id="icon-sidebar"
           class="icon-img"
-          width="19"
-          height="16"
+          width="20"
+          height="20"
           alt=""
           aria-hidden="true"
         />
@@ -173,8 +397,8 @@
         <img
           id="icon-back"
           class="icon-img"
-          width="6"
-          height="10"
+          width="24"
+          height="24"
           alt=""
           aria-hidden="true"
         />
@@ -190,8 +414,8 @@
         <img
           id="icon-forward"
           class="icon-img"
-          width="6"
-          height="10"
+          width="24"
+          height="24"
           alt=""
           aria-hidden="true"
         />
@@ -206,8 +430,8 @@
         <img
           id="icon-reload"
           class="icon-img"
-          width="12"
-          height="11"
+          width="23"
+          height="23"
           alt=""
           aria-hidden="true"
         />
@@ -218,8 +442,8 @@
           <img
             id="icon-search"
             class="icon-img search-icon"
-            width="12"
-            height="12"
+            width="16"
+            height="16"
             alt=""
             aria-hidden="true"
           />
@@ -255,12 +479,13 @@
         type="button"
         aria-label="Downloads"
         aria-expanded="false"
+        aria-controls="popup-panel"
         aria-haspopup="dialog"
         title="Downloads"
       >
         <span id="downloads-progress-fill" class="downloads-progress-fill" aria-hidden="true"></span>
         <span class="circle-inner-ring" aria-hidden="true"></span>
-        <img id="icon-download" class="icon-img" width="14" height="14" alt="" aria-hidden="true" />
+        <img id="icon-download" class="icon-img" width="19" height="19" alt="" aria-hidden="true" />
       </button>
       <span class="control-divider" aria-hidden="true"></span>
       <button
@@ -270,10 +495,11 @@
         type="button"
         aria-label="Extensions"
         aria-expanded="false"
+        aria-controls="popup-panel"
         aria-haspopup="dialog"
         title="Extensions"
       >
-        <img id="icon-puzzle" class="icon-img" width="14" height="13" alt="" aria-hidden="true" />
+        <img id="icon-puzzle" class="icon-img" width="18" height="18" alt="" aria-hidden="true" />
         <span class="tool-label">Ext</span>
       </button>
 
@@ -284,6 +510,7 @@
         type="button"
         aria-label="Quick settings"
         aria-expanded="false"
+        aria-controls="popup-panel"
         aria-haspopup="menu"
         title="Quick settings"
       >
@@ -291,35 +518,82 @@
         <img
           id="icon-menu"
           class="icon-img"
-          width="19"
-          height="15"
+          width="20"
+          height="20"
           alt=""
           aria-hidden="true"
         />
       </button>
     </nav>
 
-    <!-- Unified Left Sidebar Drawer (no separate WebKitWebProcess!) -->
+    <!-- Unified Left Sidebar Drawer (Quick sites 3x2 + Workspaces + Disposable mode) -->
     <aside
       id="nimble-sidebar-drawer"
       class="sidebar-drawer"
       data-phase="closed"
       tabindex="-1"
-      aria-label="Workspaces"
+      aria-label="Quick sites and workspaces"
       aria-hidden="true"
       hidden
     >
-      <h2 class="drawer-heading">Workspaces</h2>
-      <ul class="workspace-list">
-        <li class="workspace-tile" aria-current="true">
-          <svg class="workspace-icon" width="20" height="20" viewBox="0 0 20 20"
-            fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
-            <rect x="2.5" y="3" width="15" height="14" rx="3" />
-            <path d="M8 3v14" />
-          </svg>
-          <span>Personal</span>
-        </li>
-      </ul>
+      <section class="sidebar-quick-sites" aria-label="Quick sites">
+        <h2 class="drawer-heading drawer-heading-centered">Quick sites</h2>
+        <div id="quick-sites-grid" class="quick-sites-grid" role="list" aria-label="Frequently visited sites"></div>
+      </section>
+
+      <section class="sidebar-workspaces" aria-label="Workspaces">
+        <h2 class="drawer-heading drawer-heading-centered">Workspaces</h2>
+
+        <div id="new-workspace-row" class="new-workspace-row">
+          <button id="btn-new-workspace" class="new-workspace-trigger" type="button">
+            <span>+ New workspace</span>
+          </button>
+          <form id="new-workspace-form" class="new-workspace-form" hidden novalidate>
+            <input
+              id="new-workspace-input"
+              class="new-workspace-input"
+              type="text"
+              maxlength="48"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Workspace name…"
+              aria-label="New workspace name"
+            />
+            <span id="new-workspace-icon-preview" class="workspace-live-icon" aria-hidden="true"></span>
+          </form>
+        </div>
+
+        <div id="workspace-delete-confirm" class="workspace-delete-confirm" hidden>
+          <p id="workspace-delete-prompt" class="workspace-delete-prompt"></p>
+          <label id="workspace-move-wrap" class="workspace-move-wrap" hidden>
+            <span class="workspace-move-label">Move tabs to</span>
+            <select id="workspace-move-select" class="workspace-move-select"></select>
+          </label>
+          <div class="workspace-delete-actions">
+            <button id="btn-cancel-delete-ws" class="ws-confirm-btn" type="button">Cancel</button>
+            <button id="btn-confirm-delete-ws" class="ws-confirm-btn is-danger" type="button">Remove</button>
+          </div>
+        </div>
+
+        <div id="workspace-list" class="workspace-list-cards" role="list" aria-label="Saved workspaces"></div>
+
+        <div class="drawer-divider" role="separator"></div>
+
+        <button
+          id="btn-disposable-mode"
+          class="disposable-mode-btn"
+          type="button"
+          title="Browse without saving tabs into any workspace"
+        >
+          <span class="disposable-mode-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M12 2.5a8 8 0 0 0-8 8v9.2c0 .9 1 1.4 1.7.85l2.1-1.55 1.8 1.5c.45.38 1.1.38 1.55 0L12 19.7l.85.8c.45.38 1.1.38 1.55 0l1.8-1.5 2.1 1.55c.7.55 1.7.05 1.7-.85V10.5a8 8 0 0 0-8-8Zm-2.6 8.3a1.45 1.45 0 1 1 0-2.9 1.45 1.45 0 0 1 0 2.9Zm5.2 0a1.45 1.45 0 1 1 0-2.9 1.45 1.45 0 0 1 0 2.9Z" />
+            </svg>
+            <span>Disposable</span>
+          </span>
+          <span class="disposable-mode-tag">No workspace</span>
+        </button>
+      </section>
     </aside>
 
     <!-- Unified Anchored Toolbar Popups (no separate WebKitWebProcess!) -->
@@ -375,45 +649,50 @@
         <header class="popup-header">
           <h2 class="popup-title">Quick settings</h2>
         </header>
-        <div class="menu-list" role="menu" aria-label="Quick settings preview">
-          <button class="menu-item" type="button" disabled role="menuitem">
+        <div id="quick-settings-menu" class="menu-list" role="menu" aria-label="Quick settings">
+          <button id="btn-menu-new-tab" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
-              <img id="icon-menu-plus" class="icon-img" width="13" height="13" alt="" aria-hidden="true" />
+              <img id="icon-menu-plus" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>New tab</span>
             </span>
             <span class="shortcut-hint">Ctrl+T</span>
           </button>
-          <button class="menu-item" type="button" disabled role="menuitem">
+          <button id="btn-menu-downloads" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
-              <img id="icon-menu-download" class="icon-img" width="13" height="13" alt="" aria-hidden="true" />
+              <img id="icon-menu-download" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>Downloads</span>
             </span>
+            <span class="shortcut-hint">Ctrl+J</span>
           </button>
-          <button class="menu-item" type="button" disabled role="menuitem">
+          <button id="btn-menu-history" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
-              <img id="icon-menu-history" class="icon-img" width="13" height="13" alt="" aria-hidden="true" />
+              <img id="icon-menu-history" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>History</span>
             </span>
+            <span class="shortcut-hint">Ctrl+H</span>
           </button>
           <div class="menu-divider" role="separator"></div>
-          <div class="menu-zoom-row" aria-disabled="true">
+          <div id="menu-zoom-row" class="menu-zoom-row">
             <span class="menu-zoom-label">Zoom</span>
             <div class="menu-zoom-controls">
-              <button class="zoom-step-btn" type="button" disabled aria-label="Zoom out">
-                <img id="icon-menu-minus" class="icon-img" width="10" height="2" alt="" aria-hidden="true" />
+              <button id="btn-zoom-out" class="zoom-step-btn" type="button" aria-label="Zoom out" title="Zoom out (Ctrl+-)">
+                <img id="icon-menu-minus" class="icon-img" width="12" height="12" alt="" aria-hidden="true" />
               </button>
-              <span class="zoom-value">100%</span>
-              <button class="zoom-step-btn" type="button" disabled aria-label="Zoom in">
-                <img id="icon-menu-add" class="icon-img" width="10" height="10" alt="" aria-hidden="true" />
+              <button id="btn-zoom-reset" class="zoom-value-btn" type="button" aria-label="Reset zoom to 100%" title="Reset zoom (Ctrl+0)">
+                <span id="zoom-value-label" class="zoom-value">100%</span>
+              </button>
+              <button id="btn-zoom-in" class="zoom-step-btn" type="button" aria-label="Zoom in" title="Zoom in (Ctrl++)">
+                <img id="icon-menu-add" class="icon-img" width="12" height="12" alt="" aria-hidden="true" />
               </button>
             </div>
           </div>
           <div class="menu-divider" role="separator"></div>
-          <button class="menu-item" type="button" disabled role="menuitem">
+          <button id="btn-menu-settings" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
-              <img id="icon-menu-gear" class="icon-img" width="13" height="13" alt="" aria-hidden="true" />
+              <img id="icon-menu-gear" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>Settings</span>
             </span>
+            <span class="shortcut-hint">Ctrl+,</span>
           </button>
         </div>
       </div>

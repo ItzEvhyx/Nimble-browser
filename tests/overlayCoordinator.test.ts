@@ -5,6 +5,7 @@ import {
   classifyDownloadFileKind,
   computeDetachSide,
   computeTabDropIndex,
+  computeVerticalTabDropIndex,
   describeDownloadStatus,
   extractOriginLabel,
   formatBytes,
@@ -13,6 +14,8 @@ import {
   formatRelativeTime,
   formatSpeed,
   groupDownloadsByDate,
+  groupHistoryByDate,
+  inferWorkspaceIcon,
   resolveEscapeDismiss,
   resolveOutsideClickDismiss,
   resolveOverlayToggle,
@@ -216,4 +219,44 @@ test("computes tab drag reorder drop indices and tear-out side", () => {
   assert.equal(computeDetachSide(639, 1280), "left");
   assert.equal(computeDetachSide(640, 1280), "right");
   assert.equal(computeDetachSide(1180, 1280), "right");
+});
+
+test("computes vertical sidebar tab drag drop indices", () => {
+  const slots = [
+    { id: 10, top: 100, height: 34 },
+    { id: 20, top: 138, height: 34 },
+    { id: 30, top: 176, height: 34 },
+  ];
+
+  assert.equal(computeVerticalTabDropIndex(110, slots, 10), 0);
+  assert.equal(computeVerticalTabDropIndex(160, slots, 10), 1);
+  assert.equal(computeVerticalTabDropIndex(210, slots, 10), 2);
+  assert.equal(computeVerticalTabDropIndex(95, slots, 30), 0);
+  assert.equal(computeVerticalTabDropIndex(140, slots, 30), 1);
+});
+
+test("infers semantic workspace icons live from workspace names", () => {
+  assert.equal(inferWorkspaceIcon("Dev work"), "code");
+  assert.equal(inferWorkspaceIcon("Academics"), "academics");
+  assert.equal(inferWorkspaceIcon("Work"), "work");
+  assert.equal(inferWorkspaceIcon("Reading"), "reading");
+  assert.equal(inferWorkspaceIcon("Design"), "design");
+  assert.equal(inferWorkspaceIcon("Personal"), "social");
+  assert.equal(inferWorkspaceIcon(""), "workspace");
+});
+
+test("groups browsing history entries by Today, Yesterday, and older dates", () => {
+  const now = new Date(2026, 11, 6, 16, 0, 0).getTime();
+  const groups = groupHistoryByDate(
+    [
+      { id: 1, visitedAtMs: now - 5 * 60 * 1000 },
+      { id: 2, visitedAtMs: now - 26 * 60 * 60 * 1000 },
+      { id: 3, visitedAtMs: now - 5 * 24 * 60 * 60 * 1000 },
+    ],
+    now,
+  );
+  assert.equal(groups.length, 3);
+  assert.equal(groups[0].label, "Today");
+  assert.equal(groups[1].label, "Yesterday");
+  assert.equal(groups[2].items[0].id, 3);
 });

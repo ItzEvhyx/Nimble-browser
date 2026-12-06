@@ -1,11 +1,10 @@
-import "@fontsource/montserrat/400.css";
-import "@fontsource/montserrat/600.css";
-import "@fontsource/montserrat/700.css";
+import "@fontsource/dm-sans/latin-400.css";
+import "@fontsource/rubik/latin-700.css";
 import "./styles.css";
 import { alignBackdrop } from "./glassBackdrop";
 
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import addIconUrl from "./assets/icons/add.svg";
 import backIconUrl from "./assets/icons/back.svg";
@@ -30,22 +29,34 @@ import {
   describeDownloadStatus,
   extractOriginLabel,
   formatBytes,
+  formatClockTime,
   formatEta,
   formatSpeed,
   groupDownloadsByDate,
+  groupHistoryByDate,
+  inferWorkspaceIcon,
   type DownloadFileKind,
   type TabSlotRect,
 } from "./overlayCoordinator";
 import type {
   ActiveOverlay,
+  AppearanceMode,
+  BrowserTab,
   ConnectionSecurity,
   DetachSide,
+  DownloadBehavior,
   DownloadRecord,
   FocusDirective,
+  HistoryEntry,
   LogicalRect,
+  QuickSiteRecord,
+  SearchProvider,
   ShellPage,
   ShellSnapshot,
+  StartupPreference,
   TabPageKind,
+  UserPreferences,
+  ZoomAction,
 } from "./types";
 
 const toolsScrimEl = document.getElementById("tools-scrim") as HTMLElement;
@@ -67,10 +78,13 @@ const loadProgressBar = document.getElementById("load-progress-bar") as HTMLElem
 
 const tabBarEl = document.querySelector(".tab-bar") as HTMLElement;
 const tabStrip = document.getElementById("tab-strip") as HTMLDivElement;
+const tabDropMarker = document.getElementById("tab-drop-marker") as HTMLElement;
 const tabTemplate = document.getElementById("tab-template") as HTMLTemplateElement;
 const newTabBtn = document.getElementById("btn-new-tab") as HTMLButtonElement;
 const dragArea = document.getElementById("window-drag") as HTMLElement;
 const tabDetachIndicator = document.getElementById("tab-detach-indicator") as HTMLElement;
+const workspaceStatus = document.getElementById("workspace-status") as HTMLElement;
+const workspaceStatusMessage = document.getElementById("workspace-status-message") as HTMLElement;
 
 const newTabStage = document.getElementById("new-tab-stage") as HTMLElement;
 const newTabWallpaper = document.getElementById("new-tab-wallpaper") as HTMLImageElement;
@@ -87,6 +101,32 @@ const downloadsPageEmpty = document.getElementById("downloads-page-empty") as HT
 const downloadsPageEmptyTitle = document.getElementById("downloads-page-empty-title") as HTMLElement;
 const downloadsPageEmptyCopy = document.getElementById("downloads-page-empty-copy") as HTMLElement;
 
+const historyPageStage = document.getElementById("history-page-stage") as HTMLElement;
+const historySearchInput = document.getElementById("history-search-input") as HTMLInputElement;
+const clearHistoryBtn = document.getElementById("btn-clear-history") as HTMLButtonElement;
+const historyPageGroups = document.getElementById("history-page-groups") as HTMLElement;
+const historyPageEmpty = document.getElementById("history-page-empty") as HTMLElement;
+const historyPageEmptyTitle = document.getElementById("history-page-empty-title") as HTMLElement;
+const historyPageEmptyCopy = document.getElementById("history-page-empty-copy") as HTMLElement;
+
+const settingsPageStage = document.getElementById("settings-page-stage") as HTMLElement;
+const settingsSavedPill = document.getElementById("settings-saved-pill") as HTMLElement;
+const settingsDlDirForm = document.getElementById("settings-dl-dir-form") as HTMLFormElement;
+const settingsDlDirInput = document.getElementById("settings-dl-dir-input") as HTMLInputElement;
+const resetDlDirBtn = document.getElementById("btn-reset-dl-dir") as HTMLButtonElement;
+const settingsDlDirError = document.getElementById("settings-dl-dir-error") as HTMLElement;
+
+const quickSettingsMenu = document.getElementById("quick-settings-menu") as HTMLElement;
+const menuNewTabBtn = document.getElementById("btn-menu-new-tab") as HTMLButtonElement;
+const menuDownloadsBtn = document.getElementById("btn-menu-downloads") as HTMLButtonElement;
+const menuHistoryBtn = document.getElementById("btn-menu-history") as HTMLButtonElement;
+const menuZoomRow = document.getElementById("menu-zoom-row") as HTMLElement;
+const zoomOutBtn = document.getElementById("btn-zoom-out") as HTMLButtonElement;
+const zoomResetBtn = document.getElementById("btn-zoom-reset") as HTMLButtonElement;
+const zoomValueLabel = document.getElementById("zoom-value-label") as HTMLElement;
+const zoomInBtn = document.getElementById("btn-zoom-in") as HTMLButtonElement;
+const menuSettingsBtn = document.getElementById("btn-menu-settings") as HTMLButtonElement;
+
 const pdfViewerStage = document.getElementById("pdf-viewer-stage") as HTMLElement;
 const pdfViewerFilename = document.getElementById("pdf-viewer-filename") as HTMLElement;
 const pdfPrevPageBtn = document.getElementById("pdf-prev-page") as HTMLButtonElement;
@@ -101,6 +141,19 @@ const pdfPagesContainer = document.getElementById("pdf-pages-container") as HTML
 const pdfStatusBanner = document.getElementById("pdf-status-banner") as HTMLElement;
 
 const sidebarDrawerEl = document.getElementById("nimble-sidebar-drawer") as HTMLElement;
+const quickSitesGrid = document.getElementById("quick-sites-grid") as HTMLElement;
+const newWorkspaceBtn = document.getElementById("btn-new-workspace") as HTMLButtonElement;
+const newWorkspaceForm = document.getElementById("new-workspace-form") as HTMLFormElement;
+const newWorkspaceInput = document.getElementById("new-workspace-input") as HTMLInputElement;
+const newWorkspaceIconPreview = document.getElementById("new-workspace-icon-preview") as HTMLElement;
+const workspaceListEl = document.getElementById("workspace-list") as HTMLElement;
+const disposableModeBtn = document.getElementById("btn-disposable-mode") as HTMLButtonElement;
+const workspaceDeleteConfirm = document.getElementById("workspace-delete-confirm") as HTMLElement;
+const workspaceDeletePrompt = document.getElementById("workspace-delete-prompt") as HTMLElement;
+const workspaceMoveWrap = document.getElementById("workspace-move-wrap") as HTMLElement;
+const workspaceMoveSelect = document.getElementById("workspace-move-select") as HTMLSelectElement;
+const cancelDeleteWsBtn = document.getElementById("btn-cancel-delete-ws") as HTMLButtonElement;
+const confirmDeleteWsBtn = document.getElementById("btn-confirm-delete-ws") as HTMLButtonElement;
 const popupPanelEl = document.getElementById("popup-panel") as HTMLElement;
 const viewDownloads = document.getElementById("view-downloads") as HTMLElement;
 const viewExtensions = document.getElementById("view-extensions") as HTMLElement;
@@ -130,9 +183,16 @@ const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)")
 
 type TabAction =
   | { kind: "new" }
+  | { kind: "reopen-closed" }
   | { kind: "select" | "close"; id: number }
   | { kind: "reorder"; id: number; toIndex: number }
   | { kind: "detach"; id: number; side: DetachSide };
+
+type WorkspaceAction =
+  | { kind: "create"; name: string }
+  | { kind: "switch"; id: string | null }
+  | { kind: "rename"; id: string; name: string }
+  | { kind: "remove"; id: string; moveTabsTo: string | null };
 
 const tabItems = new Map<number, HTMLElement>();
 
@@ -146,17 +206,24 @@ let wallpaperCount = 0;
 let wallpaperIndex = 0;
 let wallpaperObjectUrl: string | null = null;
 let wallpaperLoadSeq = 0;
-let newTabRevealFrame: number | null = null;
-let newTabRevealTimer: number | null = null;
 let lastShellSlashTapMs = 0;
 
 // Tab drag state
 let isTabDragging = false;
 let suppressClickTabId: number | null = null;
+let pendingTabSelection: { id: number } | null = null;
 
-// Download details popover state
+// Sidebar workspace inline editing state
+let isCreatingWorkspace = false;
+let renamingWorkspaceId: string | null = null;
+let pendingDeleteWorkspaceId: string | null = null;
+let workspaceStatusTimer: number | undefined;
+
+// Download details popover & history search state
 let inspectedDownloadId: number | null = null;
 let downloadsSearchQuery = "";
+let historySearchQuery = "";
+let settingsSavedTimer: number | undefined;
 
 // Built-in PDF document viewer state
 const PDF_ZOOM_STEPS = [75, 100, 125, 150, 175, 200] as const;
@@ -176,38 +243,15 @@ function addressDisplayFor(state: ShellSnapshot): string {
       return "";
     case "downloads":
       return "nimble://downloads";
+    case "history":
+      return "nimble://history";
+    case "settings":
+      return "nimble://settings";
     case "pdf-viewer":
       return state.activePage.filename;
     case "web":
       return state.navigation.url;
   }
-}
-
-function cancelNewTabSwitchCue(): void {
-  if (newTabRevealFrame !== null) {
-    window.cancelAnimationFrame(newTabRevealFrame);
-    newTabRevealFrame = null;
-  }
-  if (newTabRevealTimer !== null) {
-    window.clearTimeout(newTabRevealTimer);
-    newTabRevealTimer = null;
-  }
-}
-
-function triggerNewTabSwitchCue(): void {
-  cancelNewTabSwitchCue();
-  if (reducedMotionQuery.matches) {
-    newTabStage.classList.remove("is-switching");
-    return;
-  }
-  newTabStage.classList.add("is-switching");
-  newTabRevealFrame = window.requestAnimationFrame(() => {
-    newTabRevealFrame = null;
-    newTabRevealTimer = window.setTimeout(() => {
-      newTabRevealTimer = null;
-      newTabStage.classList.remove("is-switching");
-    }, 110);
-  });
 }
 
 function layoutRectOf(el: HTMLElement): LogicalRect | null {
@@ -374,14 +418,49 @@ async function loadWallpaper(nextIndex: number): Promise<void> {
 }
 
 async function runTabAction(action: TabAction): Promise<void> {
-  if (action.kind === "select") {
+  if (action.kind !== "select") {
+    render(await invoke<ShellSnapshot>("tab_action", { action }));
+    return;
+  }
+
+  pendingTabSelection = action;
+  try {
     for (const [id, item] of tabItems) {
       const selected = id === action.id;
       item.classList.toggle("is-selected", selected);
       item.querySelector(".tab-select")?.setAttribute("aria-pressed", String(selected));
     }
+    const state = await invoke<ShellSnapshot>("tab_action", { action });
+    if (pendingTabSelection === action) pendingTabSelection = null;
+    render(state);
+  } catch (error) {
+    if (pendingTabSelection === action) {
+      pendingTabSelection = null;
+      if (latestSnapshot) renderTabs(latestSnapshot);
+    }
+    throw error;
   }
-  render(await invoke<ShellSnapshot>("tab_action", { action }));
+}
+
+async function runWorkspaceAction(action: WorkspaceAction): Promise<void> {
+  const previous = latestSnapshot;
+  const next = await invoke<ShellSnapshot>("workspace_action", { action });
+  render(next);
+
+  if (!previous || next.activeWorkspaceId !== latestSnapshot?.activeWorkspaceId) return;
+  const changedWorkspace = next.activeWorkspaceId !== previous.activeWorkspaceId;
+  const restoredSession = action.kind === "switch" && next.activeTab !== previous.activeTab;
+  if (!changedWorkspace && !restoredSession) return;
+
+  const workspace = next.workspaces.find((item) => item.id === next.activeWorkspaceId);
+  workspaceStatusMessage.textContent = workspace
+    ? `Workspace loaded · ${workspace.name}`
+    : "Disposable mode active";
+  workspaceStatus.classList.add("is-visible");
+  window.clearTimeout(workspaceStatusTimer);
+  workspaceStatusTimer = window.setTimeout(() => {
+    workspaceStatus.classList.remove("is-visible");
+  }, 2600);
 }
 
 function setTabIcon(iconEl: SVGSVGElement, pageKind: TabPageKind): void {
@@ -389,12 +468,37 @@ function setTabIcon(iconEl: SVGSVGElement, pageKind: TabPageKind): void {
   iconEl.dataset.pageKind = pageKind;
   if (pageKind === "downloads") {
     iconEl.innerHTML =
-      '<path d="M8 2.5v7.5" /><path d="m5 7.2 3 3 3-3" /><path d="M3 13h10" />';
+      '<path d="M12 2.8c.7 0 1.25.55 1.25 1.25v6.6l1.9-1.9a1.25 1.25 0 0 1 1.76 1.77l-4.03 4.03a1.25 1.25 0 0 1-1.76 0L7.1 10.52a1.25 1.25 0 1 1 1.76-1.77l1.9 1.9v-6.6c0-.7.55-1.25 1.24-1.25Z"/><path d="M4.5 13H7l2.7 2.8a3.2 3.2 0 0 0 4.6 0L17 13h2.5a2.5 2.5 0 0 1 2.5 2.5v2.8a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18.3v-2.8A2.5 2.5 0 0 1 4.5 13Z"/>';
+  } else if (pageKind === "history") {
+    iconEl.innerHTML =
+      '<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5A9.51 9.51 0 0 0 12 2.5Zm.05 4.2a1.3 1.3 0 0 1 1.3 1.3v3.52l2.46 1.48a1.3 1.3 0 1 1-1.34 2.23l-3.1-1.86a1.3 1.3 0 0 1-.62-1.11V8a1.3 1.3 0 0 1 1.3-1.3Z" clip-rule="evenodd"/>';
+  } else if (pageKind === "settings") {
+    iconEl.innerHTML =
+      '<path fill-rule="evenodd" d="M10.32 2.6a2 2 0 0 1 3.36 0l.74 1.15a1.5 1.5 0 0 0 1.85.58l1.28-.5a2 2 0 0 1 2.38 2.38l-.5 1.28a1.5 1.5 0 0 0 .58 1.85l1.15.74a2 2 0 0 1 0 3.36l-1.15.74a1.5 1.5 0 0 0-.58 1.85l.5 1.28a2 2 0 0 1-2.38 2.38l-1.28-.5a1.5 1.5 0 0 0-1.85.58l-.74 1.15a2 2 0 0 1-3.36 0l-.74-1.15a1.5 1.5 0 0 0-1.85-.58l-1.28.5a2 2 0 0 1-2.38-2.38l.5-1.28a1.5 1.5 0 0 0-.58-1.85l-1.15-.74a2 2 0 0 1 0-3.36l1.15-.74a1.5 1.5 0 0 0 .58-1.85l-.5-1.28a2 2 0 0 1 2.38-2.38l1.28.5a1.5 1.5 0 0 0 1.85-.58l.74-1.15ZM12 8.75a3.25 3.25 0 1 0 0 6.5 3.25 3.25 0 0 0 0-6.5Z" clip-rule="evenodd"/>';
   } else if (pageKind === "pdf-viewer") {
     iconEl.innerHTML =
-      '<path d="M4 2.5h5.2L12.5 5.8V13.5H4z" /><path d="M9 2.5V6h3.5" />';
+      '<path fill-rule="evenodd" d="M6.2 2.5h6.8l5.8 5.8v11.2a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2Zm6.3 2.3v4h4l-4-4Z"/>';
   } else {
-    iconEl.innerHTML = '<rect x="2" y="3" width="12" height="10" rx="2" /><path d="M2 6.5h12" />';
+    iconEl.innerHTML =
+      '<path fill-rule="evenodd" d="M5.2 4h13.6A3.2 3.2 0 0 1 22 7.2v9.6a3.2 3.2 0 0 1-3.2 3.2H5.2A3.2 3.2 0 0 1 2 16.8V7.2A3.2 3.2 0 0 1 5.2 4Zm0 5.6v7.2c0 .44.36.8.8.8h12c.44 0 .8-.36.8-.8V9.6H5.2Z"/>';
+  }
+}
+
+function applyTabFaviconOrFallback(
+  faviconEl: HTMLImageElement,
+  iconEl: SVGSVGElement,
+  tab: BrowserTab,
+): void {
+  setTabIcon(iconEl, tab.pageKind);
+  if (tab.pageKind === "web" && tab.faviconDataUrl) {
+    if (faviconEl.src !== tab.faviconDataUrl) {
+      faviconEl.src = tab.faviconDataUrl;
+    }
+    faviconEl.hidden = false;
+    iconEl.toggleAttribute("hidden", true);
+  } else {
+    faviconEl.hidden = true;
+    iconEl.toggleAttribute("hidden", false);
   }
 }
 
@@ -411,20 +515,13 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
     const pointerId = startEvent.pointerId;
     const startX = startEvent.clientX;
     const startY = startEvent.clientY;
-    const tabBarRect = tabBarEl.getBoundingClientRect();
-
-    const orderedNodes = initialTabs
-      .map((t) => ({ id: t.id, el: tabItems.get(t.id) }))
-      .filter((entry): entry is { id: number; el: HTMLElement } => Boolean(entry.el));
-
-    const slots: TabSlotRect[] = orderedNodes.map(({ id, el }) => {
-      const rect = el.getBoundingClientRect();
-      return { id, left: rect.left, width: rect.width };
-    });
-
-    const draggedSlot = slots[startIndex];
-    const slotStep = draggedSlot ? draggedSlot.width + 6 : 202;
+    let tabBarRect: DOMRect;
+    let orderedNodes: { id: number; el: HTMLElement }[] = [];
+    let slots: TabSlotRect[] = [];
+    let draggedSlot: TabSlotRect | undefined;
+    let slotStep = 202;
     let dragging = false;
+    let handedOffToNative = false;
     let targetIndex = startIndex;
     let detachSide: DetachSide | null = null;
 
@@ -451,12 +548,24 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
     };
 
     const onPointerMove = (moveEvent: PointerEvent) => {
-      if (moveEvent.pointerId !== pointerId) return;
+      if (moveEvent.pointerId !== pointerId || handedOffToNative) return;
       const dx = moveEvent.clientX - startX;
       const dy = moveEvent.clientY - startY;
 
       if (!dragging) {
         if (Math.hypot(dx, dy) < 6) return;
+        tabBarRect = tabBarEl.getBoundingClientRect();
+        orderedNodes = initialTabs.flatMap(({ id }) => {
+          const el = tabItems.get(id);
+          return el ? [{ id, el }] : [];
+        });
+        slots = orderedNodes.map(({ id, el }) => {
+          const rect = el.getBoundingClientRect();
+          return { id, left: rect.left, width: rect.width };
+        });
+        draggedSlot = slots.find(({ id }) => id === tabId);
+        slotStep = draggedSlot ? draggedSlot.width + 6 : 202;
+        void invoke("prepare_tab_drag", { id: tabId }).catch(() => {});
         dragging = true;
         isTabDragging = true;
         suppressClickTabId = tabId;
@@ -469,37 +578,54 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
         }
       }
 
-      const canDetach = (latestSnapshot?.tabs.length ?? 0) > 1;
       const outsideVertical =
-        moveEvent.clientY > tabBarRect.bottom + 24 || moveEvent.clientY < tabBarRect.top - 18;
+        moveEvent.clientY > tabBarRect.bottom + 18 || moveEvent.clientY < tabBarRect.top - 14;
       const outsideHorizontal =
-        moveEvent.clientX < -10 || moveEvent.clientX > window.innerWidth + 10;
+        moveEvent.clientX < -8 || moveEvent.clientX > window.innerWidth + 8;
 
-      if (canDetach && (outsideVertical || outsideHorizontal)) {
-        detachSide = computeDetachSide(moveEvent.clientX, window.innerWidth);
-        item.classList.add("is-detaching");
-        item.style.transform = `translate3d(${dx}px, ${Math.max(-6, Math.min(10, dy * 0.25))}px, 0) scale(0.97)`;
-        clearSiblingTransforms();
-        tabDetachIndicator.hidden = false;
-        tabDetachIndicator.textContent =
-          detachSide === "left" ? "↖ Open window on left" : "↗ Open window on right";
-      } else {
-        detachSide = null;
-        item.classList.remove("is-detaching");
-        tabDetachIndicator.hidden = true;
-        const firstLeft = slots[0]?.left ?? 0;
-        const lastSlot = slots[slots.length - 1];
-        const lastRight = lastSlot ? lastSlot.left + lastSlot.width : window.innerWidth;
-        const minDx = draggedSlot ? firstLeft - draggedSlot.left : -500;
-        const maxDx = draggedSlot ? lastRight - (draggedSlot.left + draggedSlot.width) : 500;
-        const clampedDx = Math.max(minDx - 12, Math.min(maxDx + 12, dx));
-        item.style.transform = `translate3d(${clampedDx}px, 0, 0)`;
+      if (outsideVertical || outsideHorizontal) {
+        // Hand off to native GTK3 cross-window drag with live miniature page preview ghost!
+        handedOffToNative = true;
+        const exitX = moveEvent.clientX;
+        const exitY = moveEvent.clientY;
+        const fallbackSide = computeDetachSide(exitX, window.innerWidth);
+        const canDetach = (latestSnapshot?.tabs.length ?? 0) > 1;
+        finishDrag(false);
+        item.classList.add("is-native-dragging");
+        void invoke<boolean>("begin_native_tab_drag", {
+          id: tabId,
+          clientX: exitX,
+          clientY: exitY,
+        })
+          .then((started) => {
+            if (!started) {
+              item.classList.remove("is-native-dragging");
+              if (canDetach) {
+                void runTabAction({ kind: "detach", id: tabId, side: fallbackSide });
+              }
+            }
+          })
+          .catch(() => {
+            item.classList.remove("is-native-dragging");
+          });
+        return;
+      }
 
-        const nextTarget = computeTabDropIndex(moveEvent.clientX, slots, tabId);
-        if (nextTarget !== targetIndex) {
-          targetIndex = nextTarget;
-          updateSiblingTransforms(targetIndex);
-        }
+      detachSide = null;
+      item.classList.remove("is-detaching");
+      tabDetachIndicator.hidden = true;
+      const firstLeft = slots[0]?.left ?? 0;
+      const lastSlot = slots[slots.length - 1];
+      const lastRight = lastSlot ? lastSlot.left + lastSlot.width : window.innerWidth;
+      const minDx = draggedSlot ? firstLeft - draggedSlot.left : -500;
+      const maxDx = draggedSlot ? lastRight - (draggedSlot.left + draggedSlot.width) : 500;
+      const clampedDx = Math.max(minDx - 12, Math.min(maxDx + 12, dx));
+      item.style.transform = `translate3d(${clampedDx}px, 0, 0)`;
+
+      const nextTarget = computeTabDropIndex(moveEvent.clientX, slots, tabId);
+      if (nextTarget !== targetIndex) {
+        targetIndex = nextTarget;
+        updateSiblingTransforms(targetIndex);
       }
     };
 
@@ -538,7 +664,9 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
         void runTabAction({ kind: "detach", id: tabId, side: sideToOpen });
       } else if (targetIndex !== startIndex) {
         // Optimistically move DOM element into target slot for instant zero-flicker placement.
-        const siblings = Array.from(tabStrip.children).filter((child) => child !== item);
+        const siblings = Array.from(tabStrip.querySelectorAll<HTMLElement>(".browser-tab")).filter(
+          (child) => child !== item,
+        );
         const anchor = siblings[targetIndex] ?? null;
         tabStrip.insertBefore(item, anchor);
         void runTabAction({ kind: "reorder", id: tabId, toIndex: targetIndex });
@@ -563,6 +691,8 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
 
 function renderTabs(state: ShellSnapshot): void {
   const tabIds = new Set(state.tabs.map((tab) => tab.id));
+  const pendingId = pendingTabSelection?.id;
+  const displayedActiveTab = pendingId !== undefined && tabIds.has(pendingId) ? pendingId : state.activeTab;
   for (const [id, node] of tabItems) {
     if (!tabIds.has(id)) {
       node.remove();
@@ -570,8 +700,8 @@ function renderTabs(state: ShellSnapshot): void {
     }
   }
 
-  for (let i = 0; i < state.tabs.length; i += 1) {
-    const tab = state.tabs[i];
+  let nextNode = tabDropMarker.nextElementSibling;
+  for (const tab of state.tabs) {
     let item = tabItems.get(tab.id);
     if (!item) {
       item = tabTemplate.content.firstElementChild!.cloneNode(true) as HTMLElement;
@@ -584,23 +714,27 @@ function renderTabs(state: ShellSnapshot): void {
         void runTabAction({ kind: "close", id: tab.id });
       });
       attachTabDragHandler(item, tab.id);
-      tabStrip.append(item);
       tabItems.set(tab.id, item);
     }
 
-    if (!isTabDragging && tabStrip.children[i] !== item) {
-      const refNode = tabStrip.children[i] ?? null;
-      tabStrip.insertBefore(item, refNode);
+    if (!isTabDragging) {
+      if (item !== nextNode) tabStrip.insertBefore(item, nextNode);
+      nextNode = item.nextElementSibling;
+    } else if (item.parentElement !== tabStrip) {
+      tabStrip.append(item);
     }
 
-    const active = tab.id === state.activeTab;
+    const active = tab.id === displayedActiveTab;
     item.classList.toggle("is-selected", active);
+    item.classList.toggle("is-unloaded", tab.isUnloaded);
     const select = item.querySelector(".tab-select") as HTMLButtonElement;
     const close = item.querySelector(".tab-close") as HTMLButtonElement;
+    const favicon = item.querySelector(".tab-favicon") as HTMLImageElement;
     const icon = item.querySelector(".tab-icon") as SVGSVGElement;
-    setTabIcon(icon, tab.pageKind);
+    applyTabFaviconOrFallback(favicon, icon, tab);
     select.setAttribute("aria-pressed", String(active));
-    select.title = tab.title;
+    const tooltipBase = tab.url ? `${tab.title}\n${tab.url}` : tab.title;
+    select.title = tab.isUnloaded ? `${tooltipBase}\n(Sleeping — click to wake)` : tooltipBase;
     close.setAttribute("aria-label", `Close ${tab.title}`);
     close.title = `Close ${tab.title}`;
     const label = item.querySelector(".tab-title")!;
@@ -618,6 +752,346 @@ function renderTabs(state: ShellSnapshot): void {
       }
     }
   }
+}
+
+function workspaceIconSvg(iconKind: string): string {
+  switch (iconKind) {
+    case "code":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M8.6 6.3a1.3 1.3 0 0 1 0 1.84L4.75 12l3.85 3.86a1.3 1.3 0 1 1-1.84 1.84l-4.78-4.78a1.3 1.3 0 0 1 0-1.84L6.76 6.3a1.3 1.3 0 0 1 1.84 0Zm6.8 0a1.3 1.3 0 0 1 1.84 0l4.78 4.78a1.3 1.3 0 0 1 0 1.84l-4.78 4.78a1.3 1.3 0 1 1-1.84-1.84L19.25 12l-3.85-3.86a1.3 1.3 0 0 1 0-1.84Zm-1.7-2.2a1.25 1.25 0 0 1 .93 1.5l-3.05 13.4a1.25 1.25 0 1 1-2.44-.56l3.05-13.4a1.25 1.25 0 0 1 1.51-.94Z" />
+      </svg>`;
+    case "academics":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M11.4 3.4a1.4 1.4 0 0 1 1.2 0l9.2 4.3a1.1 1.1 0 0 1 0 2l-9.2 4.3a1.4 1.4 0 0 1-1.2 0L2.2 9.7a1.1 1.1 0 0 1 0-2l9.2-4.3ZM5.5 12.6l5.9 2.75a1.5 1.5 0 0 0 1.2 0l5.9-2.75v4.1c0 1.8-2.9 3.3-6.5 3.3s-6.5-1.5-6.5-3.3v-4.1Zm15.3-1.4a1 1 0 0 1 1 1v4.6a1 1 0 1 1-2 0v-4.6a1 1 0 0 1 1-1Z" />
+      </svg>`;
+    case "work":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path fill-rule="evenodd" d="M9.5 3.2A2.5 2.5 0 0 0 7 5.7V7H4.8A2.8 2.8 0 0 0 2 9.8v8.4A2.8 2.8 0 0 0 4.8 21h14.4a2.8 2.8 0 0 0 2.8-2.8V9.8A2.8 2.8 0 0 0 19.2 7H17V5.7a2.5 2.5 0 0 0-2.5-2.5h-5Zm0 2.3h5c.14 0 .2.08.2.2V7H9.3V5.7c0-.12.06-.2.2-.2Z" />
+      </svg>`;
+    case "reading":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M2 5.6C2 4.7 2.7 4 3.6 4h3.6c1.5 0 2.8.5 3.8 1.4V20c-1-.8-2.3-1.2-3.8-1.2H3.6c-.9 0-1.6-.7-1.6-1.6V5.6Zm20 0c0-.9-.7-1.6-1.6-1.6h-3.6c-1.5 0-2.8.5-3.8 1.4V20c1-.8 2.3-1.2 3.8-1.2h3.6c.9 0 1.6-.7 1.6-1.6V5.6Z" />
+      </svg>`;
+    case "design":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M16.2 3.2a2.6 2.6 0 0 1 3.68 0l.92.92a2.6 2.6 0 0 1 0 3.68l-9.9 9.9a2.5 2.5 0 0 1-1.24.67l-4.5.9a1.1 1.1 0 0 1-1.3-1.3l.9-4.5a2.5 2.5 0 0 1 .67-1.24l9.9-9.9Z" />
+      </svg>`;
+    case "media":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M19.3 3.2a1.4 1.4 0 0 1 1.7 1.37v11.1a3.7 3.7 0 1 1-2.4-3.46V7.6l-7.6 1.7v7.87a3.7 3.7 0 1 1-2.4-3.46V6.6c0-.66.46-1.23 1.1-1.37l9.6-2.03Z" />
+      </svg>`;
+    case "gaming":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path fill-rule="evenodd" d="M6.8 6h10.4a5.5 5.5 0 0 1 5.4 6.5l-.8 4.2a2.8 2.8 0 0 1-4.8 1.4l-2-2.1H9l-2 2.1a2.8 2.8 0 0 1-4.8-1.4l-.8-4.2A5.5 5.5 0 0 1 6.8 6Zm.7 3a1 1 0 0 0-1 1v1h-1a1 1 0 1 0 0 2h1v1a1 1 0 1 0 2 0v-1h1a1 1 0 1 0 0-2h-1v-1a1 1 0 0 0-1-1Zm8.2 1a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4Zm2.4 2.1a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4Z" />
+      </svg>`;
+    case "finance":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M4.2 14.5A1.8 1.8 0 0 1 6 12.7h1.6a1.8 1.8 0 0 1 1.8 1.8V20H4.2v-5.5Zm5.7-4.7a1.8 1.8 0 0 1 1.8-1.8h1.6a1.8 1.8 0 0 1 1.8 1.8V20H9.9V9.8Zm5.7-4a1.8 1.8 0 0 1 1.8-1.8H19a1.8 1.8 0 0 1 1.8 1.8V20h-5.2V5.8Z" />
+      </svg>`;
+    case "social":
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M12 3a4.6 4.6 0 1 0 0 9.2A4.6 4.6 0 0 0 12 3Zm-7.6 16.4c0-3.2 3.4-5.4 7.6-5.4s7.6 2.2 7.6 5.4c0 .9-.7 1.6-1.6 1.6H6c-.9 0-1.6-.7-1.6-1.6Z" />
+      </svg>`;
+    default:
+      return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <rect x="3" y="3" width="8" height="8" rx="2.4" />
+        <rect x="13" y="3" width="8" height="8" rx="2.4" />
+        <rect x="3" y="13" width="8" height="8" rx="2.4" />
+        <rect x="13" y="13" width="8" height="8" rx="2.4" />
+      </svg>`;
+  }
+}
+
+function shortQuickSiteName(site: QuickSiteRecord): string {
+  try {
+    const parsed = new URL(site.url);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
+      return parsed.port ? `:${parsed.port}` : "Localhost";
+    }
+    const labels = host.split(".").filter(Boolean);
+    const secondLevelTlds = new Set(["co", "com", "org", "net", "edu", "gov", "ac"]);
+    let brand = labels[0] || host;
+    if (labels.length >= 3) {
+      const first = labels[0];
+      const secondLast = labels[labels.length - 2];
+      const hasSecondLevelTld = secondLevelTlds.has(secondLast) && labels.length >= 4;
+      const isGenericPrefix =
+        first === "www" ||
+        first === "m" ||
+        first === "mobile" ||
+        first === "web" ||
+        first === "app" ||
+        (first.length === 2 && /^[a-z]{2}$/.test(first));
+      if (isGenericPrefix && (labels.length >= 4 || !secondLevelTlds.has(secondLast))) {
+        brand = hasSecondLevelTld ? labels[labels.length - 3] : labels[1];
+      }
+    }
+    return brand.charAt(0).toUpperCase() + brand.slice(1);
+  } catch {
+    return site.title.slice(0, 10);
+  }
+}
+
+function renderQuickSites(sites: QuickSiteRecord[]): void {
+  const slots: HTMLElement[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    const site = sites[i];
+    const slot = document.createElement("div");
+    slot.setAttribute("role", "listitem");
+
+    if (!site) {
+      slot.className = "quick-site-slot is-empty";
+      slot.setAttribute("aria-hidden", "true");
+      slots.push(slot);
+      continue;
+    }
+
+    slot.className = "quick-site-slot";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "quick-site-btn";
+    btn.title = `${site.title}\n${site.url}`;
+    btn.setAttribute("aria-label", `Open ${site.title}`);
+    btn.addEventListener("click", () => {
+      void invoke<ShellSnapshot>("open_quick_site", { url: site.url }).then(render);
+    });
+
+    if (site.faviconDataUrl) {
+      const img = document.createElement("img");
+      img.className = "quick-site-favicon";
+      img.src = site.faviconDataUrl;
+      img.alt = "";
+      img.setAttribute("aria-hidden", "true");
+      btn.append(img);
+    } else {
+      const mono = document.createElement("span");
+      mono.className = "quick-site-monogram";
+      mono.setAttribute("aria-hidden", "true");
+      mono.textContent = shortQuickSiteName(site).charAt(0).toUpperCase();
+      btn.append(mono);
+    }
+
+    const label = document.createElement("span");
+    label.className = "quick-site-label";
+    label.textContent = shortQuickSiteName(site);
+    btn.append(label);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "quick-site-remove";
+    removeBtn.setAttribute("aria-label", `Remove ${site.title} from Quick sites`);
+    removeBtn.title = "Remove from Quick sites";
+    removeBtn.innerHTML = `<svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M6.34 4.93a1.4 1.4 0 0 0-1.98 1.98L9.45 12l-5.09 5.09a1.4 1.4 0 1 0 1.98 1.98L12 13.98l5.09 5.09a1.4 1.4 0 1 0 1.98-1.98L13.98 12l5.09-5.09a1.4 1.4 0 1 0-1.98-1.98L12 10.02 6.34 4.93Z" />
+    </svg>`;
+    removeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void invoke<ShellSnapshot>("remove_quick_site", { origin: site.origin }).then(render);
+    });
+
+    slot.append(btn, removeBtn);
+    slots.push(slot);
+  }
+  quickSitesGrid.replaceChildren(...slots);
+}
+
+function setCreatingWorkspace(active: boolean): void {
+  isCreatingWorkspace = active;
+  newWorkspaceBtn.hidden = active;
+  newWorkspaceForm.hidden = !active;
+  if (active) {
+    renamingWorkspaceId = null;
+    pendingDeleteWorkspaceId = null;
+    workspaceDeleteConfirm.hidden = true;
+    newWorkspaceInput.value = "";
+    newWorkspaceIconPreview.innerHTML = workspaceIconSvg("workspace");
+    window.requestAnimationFrame(() => {
+      newWorkspaceInput.focus();
+    });
+  } else {
+    newWorkspaceInput.value = "";
+  }
+}
+
+function openWorkspaceDeleteConfirm(wsId: string): void {
+  if (!latestSnapshot) return;
+  const target = latestSnapshot.workspaces.find((w) => w.id === wsId);
+  if (!target) return;
+
+  pendingDeleteWorkspaceId = wsId;
+  setCreatingWorkspace(false);
+  renamingWorkspaceId = null;
+  workspaceDeletePrompt.textContent = `Remove "${target.name}"?`;
+
+  const others = latestSnapshot.workspaces.filter((w) => w.id !== wsId);
+  if (others.length > 0) {
+    workspaceMoveWrap.hidden = false;
+    workspaceMoveSelect.replaceChildren();
+    for (const other of others) {
+      const opt = document.createElement("option");
+      opt.value = other.id;
+      opt.textContent = other.name;
+      workspaceMoveSelect.append(opt);
+    }
+    const discardOpt = document.createElement("option");
+    discardOpt.value = "";
+    discardOpt.textContent = "Don't move (close tabs)";
+    workspaceMoveSelect.append(discardOpt);
+  } else {
+    workspaceMoveWrap.hidden = true;
+  }
+
+  workspaceDeleteConfirm.hidden = false;
+  syncChromeInput();
+}
+
+function closeWorkspaceDeleteConfirm(): void {
+  pendingDeleteWorkspaceId = null;
+  workspaceDeleteConfirm.hidden = true;
+  syncChromeInput();
+}
+
+function renderWorkspaces(state: ShellSnapshot): void {
+  if (!state.sidebarOpen) {
+    if (isCreatingWorkspace) setCreatingWorkspace(false);
+    renamingWorkspaceId = null;
+    if (pendingDeleteWorkspaceId !== null) closeWorkspaceDeleteConfirm();
+  }
+
+  const isDisposable = state.activeWorkspaceId === null;
+  disposableModeBtn.classList.toggle("is-active", isDisposable);
+  disposableModeBtn.setAttribute("aria-pressed", String(isDisposable));
+
+  // Avoid clobbering active inline rename input while typing.
+  if (
+    renamingWorkspaceId &&
+    state.workspaces.some((w) => w.id === renamingWorkspaceId) &&
+    document.activeElement?.classList.contains("workspace-rename-input")
+  ) {
+    return;
+  }
+
+  const nodes: HTMLElement[] = state.workspaces.map((ws) => {
+    const active = state.activeWorkspaceId === ws.id;
+    const card = document.createElement("div");
+    card.className = "workspace-card";
+    card.classList.toggle("is-active", active);
+    card.dataset.workspaceId = ws.id;
+    card.setAttribute("role", "listitem");
+
+    if (renamingWorkspaceId === ws.id) {
+      const form = document.createElement("form");
+      form.className = "workspace-rename-form";
+      form.noValidate = true;
+
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "workspace-rename-input";
+      input.maxLength = 48;
+      input.value = ws.name;
+      input.setAttribute("aria-label", `Rename ${ws.name}`);
+
+      const liveIcon = document.createElement("span");
+      liveIcon.className = "workspace-card-icon";
+      liveIcon.innerHTML = workspaceIconSvg(inferWorkspaceIcon(ws.name));
+
+      input.addEventListener("input", () => {
+        liveIcon.innerHTML = workspaceIconSvg(inferWorkspaceIcon(input.value));
+      });
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          renamingWorkspaceId = null;
+          if (latestSnapshot) renderWorkspaces(latestSnapshot);
+        }
+      });
+      input.addEventListener("blur", () => {
+        renamingWorkspaceId = null;
+        if (latestSnapshot) renderWorkspaces(latestSnapshot);
+      });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const nextName = input.value.trim();
+        renamingWorkspaceId = null;
+        if (nextName && nextName !== ws.name) {
+          void runWorkspaceAction({ kind: "rename", id: ws.id, name: nextName });
+        } else if (latestSnapshot) {
+          renderWorkspaces(latestSnapshot);
+        }
+      });
+
+      form.append(input, liveIcon);
+      card.append(form);
+      window.requestAnimationFrame(() => {
+        input.focus();
+        input.select();
+      });
+      return card;
+    }
+
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "workspace-card-btn";
+    selectBtn.setAttribute("aria-pressed", String(active));
+    selectBtn.title = `${ws.name} (${ws.tabCount} ${ws.tabCount === 1 ? "tab" : "tabs"})`;
+    selectBtn.addEventListener("click", () => {
+      closeWorkspaceDeleteConfirm();
+      void runWorkspaceAction({ kind: "switch", id: ws.id });
+    });
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "workspace-card-name";
+    nameSpan.textContent = ws.name;
+
+    const right = document.createElement("span");
+    right.className = "workspace-card-right";
+    const iconSpan = document.createElement("span");
+    iconSpan.className = "workspace-card-icon";
+    iconSpan.innerHTML = workspaceIconSvg(ws.icon);
+    right.append(iconSpan);
+
+    selectBtn.append(nameSpan, right);
+
+    const actions = document.createElement("div");
+    actions.className = "workspace-card-actions";
+
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.className = "workspace-card-action";
+    renameBtn.setAttribute("aria-label", `Rename ${ws.name}`);
+    renameBtn.title = `Rename ${ws.name}`;
+    renameBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M16.29 3.29a2.4 2.4 0 0 1 3.39 0l1.03 1.03a2.4 2.4 0 0 1 0 3.39L9.88 18.54a2.4 2.4 0 0 1-1.08.62l-3.98 1.07a1.1 1.1 0 0 1-1.35-1.35l1.07-3.98a2.4 2.4 0 0 1 .62-1.08L16.29 3.29Z" />
+    </svg>`;
+    renameBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setCreatingWorkspace(false);
+      closeWorkspaceDeleteConfirm();
+      renamingWorkspaceId = ws.id;
+      if (latestSnapshot) renderWorkspaces(latestSnapshot);
+    });
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "workspace-card-action";
+    deleteBtn.setAttribute("aria-label", `Remove ${ws.name}`);
+    deleteBtn.title = `Remove ${ws.name}`;
+    deleteBtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M6.34 4.93a1.4 1.4 0 0 0-1.98 1.98L9.45 12l-5.09 5.09a1.4 1.4 0 1 0 1.98 1.98L12 13.98l5.09 5.09a1.4 1.4 0 1 0 1.98-1.98L13.98 12l5.09-5.09a1.4 1.4 0 1 0-1.98-1.98L12 10.02 6.34 4.93Z" />
+    </svg>`;
+    deleteBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openWorkspaceDeleteConfirm(ws.id);
+    });
+
+    actions.append(renameBtn, deleteBtn);
+    card.append(selectBtn, actions);
+    return card;
+  });
+
+  workspaceListEl.replaceChildren(...nodes);
 }
 
 function createFileTypeIcon(kind: DownloadFileKind, deleted: boolean): HTMLElement {
@@ -1165,6 +1639,178 @@ function scrollToPdfPage(pageNum: number): void {
   }
 }
 
+function renderQuickSettingsMenu(state: ShellSnapshot): void {
+  const canZoom = state.activePage.kind === "web";
+  const zoomPct = state.activeZoomPercent || 100;
+  menuZoomRow.setAttribute("aria-disabled", String(!canZoom));
+  zoomValueLabel.textContent = `${zoomPct}%`;
+  zoomOutBtn.disabled = !canZoom || zoomPct <= 50;
+  zoomInBtn.disabled = !canZoom || zoomPct >= 300;
+  zoomResetBtn.disabled = !canZoom || zoomPct === 100;
+}
+
+function renderHistoryPage(entries: HistoryEntry[]): void {
+  const query = historySearchQuery.trim().toLowerCase();
+  const filtered = query
+    ? entries.filter(
+        (entry) =>
+          entry.title.toLowerCase().includes(query) || entry.url.toLowerCase().includes(query),
+      )
+    : entries;
+
+  clearHistoryBtn.disabled = entries.length === 0;
+
+  if (filtered.length === 0) {
+    historyPageGroups.replaceChildren();
+    historyPageEmpty.hidden = false;
+    if (query) {
+      historyPageEmptyTitle.textContent = `No history matching "${historySearchQuery.trim()}"`;
+      historyPageEmptyCopy.textContent = "Try a different site name or URL keyword.";
+    } else {
+      historyPageEmptyTitle.textContent = "No browsing history yet";
+      historyPageEmptyCopy.textContent =
+        "Websites you visit are saved locally on this device so you can reopen them anytime.";
+    }
+    return;
+  }
+
+  historyPageEmpty.hidden = true;
+  const groups = groupHistoryByDate(filtered);
+  const groupNodes = groups.map((group) => {
+    const section = document.createElement("section");
+    section.className = "downloads-date-group";
+
+    const heading = document.createElement("h2");
+    heading.className = "downloads-date-heading";
+    heading.textContent = group.label;
+
+    const list = document.createElement("div");
+    list.className = "downloads-page-list";
+    list.setAttribute("role", "list");
+
+    for (const entry of group.items) {
+      const card = document.createElement("div");
+      card.className = "history-entry-card";
+      card.setAttribute("role", "listitem");
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "history-entry-open";
+      openBtn.title = `${entry.title}\n${entry.url}`;
+      openBtn.addEventListener("click", () => {
+        void invoke<ShellSnapshot>("open_history_entry", { url: entry.url }).then(render);
+      });
+
+      const timeEl = document.createElement("span");
+      timeEl.className = "history-entry-time";
+      timeEl.textContent = formatClockTime(entry.visitedAtMs);
+
+      let iconNode: HTMLElement;
+      if (entry.faviconDataUrl) {
+        const img = document.createElement("img");
+        img.className = "history-entry-favicon";
+        img.src = entry.faviconDataUrl;
+        img.alt = "";
+        img.setAttribute("aria-hidden", "true");
+        iconNode = img;
+      } else {
+        const mono = document.createElement("span");
+        mono.className = "history-entry-monogram";
+        mono.setAttribute("aria-hidden", "true");
+        mono.textContent = (entry.title.trim().charAt(0) || "W").toUpperCase();
+        iconNode = mono;
+      }
+
+      const textWrap = document.createElement("div");
+      textWrap.className = "history-entry-text";
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "history-entry-title";
+      titleEl.textContent = entry.title;
+
+      const urlEl = document.createElement("span");
+      urlEl.className = "history-entry-url";
+      urlEl.textContent = entry.url;
+
+      textWrap.append(titleEl, urlEl);
+      openBtn.append(timeEl, iconNode, textWrap);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "history-entry-remove";
+      removeBtn.setAttribute("aria-label", `Remove ${entry.title} from history`);
+      removeBtn.title = "Remove from history";
+      removeBtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M6.34 4.93a1.4 1.4 0 0 0-1.98 1.98L9.45 12l-5.09 5.09a1.4 1.4 0 1 0 1.98 1.98L12 13.98l5.09 5.09a1.4 1.4 0 1 0 1.98-1.98L13.98 12l5.09-5.09a1.4 1.4 0 1 0-1.98-1.98L12 10.02 6.34 4.93Z" />
+      </svg>`;
+      removeBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void invoke<ShellSnapshot>("remove_history_entry", { id: entry.id }).then(render);
+      });
+
+      card.append(openBtn, removeBtn);
+      list.append(card);
+    }
+
+    section.append(heading, list);
+    return section;
+  });
+
+  historyPageGroups.replaceChildren(...groupNodes);
+}
+
+function renderSettingsPage(prefs: UserPreferences): void {
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-appearance]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.prefAppearance === prefs.appearance));
+  }
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-search]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.prefSearch === prefs.searchProvider));
+  }
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-startup]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.prefStartup === prefs.startup));
+  }
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-download]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.prefDownload === prefs.downloadBehavior));
+  }
+  if (document.activeElement !== settingsDlDirInput) {
+    settingsDlDirInput.value = prefs.downloadDir ?? "";
+  }
+}
+
+function flashSettingsSaved(label = "Saved"): void {
+  settingsSavedPill.textContent = label;
+  window.clearTimeout(settingsSavedTimer);
+  settingsSavedTimer = window.setTimeout(() => {
+    settingsSavedPill.textContent = "Saved locally";
+  }, 1600);
+}
+
+async function patchPreferences(update: {
+  searchProvider?: SearchProvider;
+  appearance?: AppearanceMode;
+  startup?: StartupPreference;
+  downloadBehavior?: DownloadBehavior;
+  downloadDir?: string;
+}): Promise<boolean> {
+  try {
+    settingsDlDirError.hidden = true;
+    settingsDlDirError.textContent = "";
+    const next = await invoke<ShellSnapshot>("update_preferences", { update });
+    render(next);
+    flashSettingsSaved();
+    return true;
+  } catch (err) {
+    settingsDlDirError.textContent = String(err);
+    settingsDlDirError.hidden = false;
+    return false;
+  }
+}
+
+async function runZoom(action: ZoomAction): Promise<void> {
+  const next = await invoke<ShellSnapshot>("set_page_zoom", { action });
+  render(next);
+}
+
 function renderPopupKind(kind: ActiveOverlay | null): void {
   const effectiveKind = kind ?? lastRenderedPopupKind;
   if (kind !== null) {
@@ -1281,15 +1927,17 @@ function resetAddressEditing(state: ShellSnapshot | null): void {
 
 function render(state: ShellSnapshot): void {
   if (latestSnapshot && state.revision < latestSnapshot.revision) return;
-  const previousTabIds = latestSnapshot ? new Set(latestSnapshot.tabs.map((t) => t.id)) : null;
-  const isNewlyCreatedTab = previousTabIds !== null && !previousTabIds.has(state.activeTab);
   const changedTab = latestSnapshot !== null && latestSnapshot.activeTab !== state.activeTab;
   const prevInternal = latestSnapshot ? isInternalPage(latestSnapshot.activePage) : null;
   const nextInternal = isInternalPage(state.activePage);
   const changedInternal = prevInternal === null || prevInternal !== nextInternal;
   const toolsHiddenNow = latestSnapshot?.toolsVisible === true && !state.toolsVisible;
+  const popupMoved = latestSnapshot?.popupRect.x !== state.popupRect.x;
+  const sidebarMoved = latestSnapshot?.sidebarRect.x !== state.sidebarRect.x;
 
   renderTabs(state);
+  if (state.sidebarOpen) renderQuickSites(state.quickSites);
+  if (state.sidebarOpen || latestSnapshot?.sidebarOpen) renderWorkspaces(state);
   latestSnapshot = state;
   const nav = state.navigation;
   if (changedTab) {
@@ -1303,20 +1951,21 @@ function render(state: ShellSnapshot): void {
     }
   }
 
+  document.documentElement.dataset.appearance = state.preferences.appearance;
   document.body.dataset.newTab = String(state.isNewTab);
   document.body.dataset.internalPage = String(nextInternal);
   document.body.dataset.pageKind = state.activePage.kind;
 
+  addressInput.placeholder =
+    state.preferences.searchProvider === "brave"
+      ? "Search Brave or enter a URL"
+      : "Search or enter a URL";
+
   newTabStage.hidden = state.activePage.kind !== "new-tab";
   downloadsPageStage.hidden = state.activePage.kind !== "downloads";
+  historyPageStage.hidden = state.activePage.kind !== "history";
+  settingsPageStage.hidden = state.activePage.kind !== "settings";
   pdfViewerStage.hidden = state.activePage.kind !== "pdf-viewer";
-
-  if (isNewlyCreatedTab && state.activePage.kind === "new-tab") {
-    triggerNewTabSwitchCue();
-  } else {
-    cancelNewTabSwitchCue();
-    newTabStage.classList.remove("is-switching");
-  }
 
   if (state.activePage.kind === "pdf-viewer") {
     if (changedTab) {
@@ -1363,10 +2012,23 @@ function render(state: ShellSnapshot): void {
     : 0;
   downloadsProgressFill.style.transform = `scaleY(${fillScale})`;
 
+  if (popupMoved) {
+    popupPanelEl.style.setProperty("--popup-surface-x", `${state.popupRect.x}px`);
+  }
+  if (sidebarMoved) {
+    sidebarDrawerEl.style.setProperty("--sidebar-surface-x", `${state.sidebarRect.x}px`);
+  }
   renderPopupKind(state.activePopup);
+  renderQuickSettingsMenu(state);
   renderRecentDownloadsPopup(state.downloads);
   if (state.activePage.kind === "downloads") {
     renderDownloadsHistoryPage(state.downloads);
+  }
+  if (state.activePage.kind === "history") {
+    renderHistoryPage(state.history);
+  }
+  if (state.activePage.kind === "settings") {
+    renderSettingsPage(state.preferences);
   }
   renderDownloadDetailsPopover(state.downloads);
 
@@ -1378,8 +2040,6 @@ function render(state: ShellSnapshot): void {
 
   const isLoading = !nextInternal && nav.isLoading;
   reloadIcon.src = isLoading ? stopIconUrl : reloadIconUrl;
-  reloadIcon.width = isLoading ? 10 : 12;
-  reloadIcon.height = isLoading ? 10 : 11;
   reloadBtn.setAttribute("aria-label", isLoading ? "Stop loading" : "Reload");
   reloadBtn.title = isLoading ? "Stop loading" : "Reload";
 
@@ -1405,7 +2065,7 @@ function render(state: ShellSnapshot): void {
   loadProgressBar.style.transform = `scaleX(${isLoading ? Math.max(0.08, clampedProgress) : 0})`;
   loadProgressBar.classList.toggle("is-visible", isLoading);
 
-  if (toolsVisibilityChanged || changedInternal) {
+  if (toolsVisibilityChanged || changedInternal || popupMoved || sidebarMoved) {
     alignBackdrop();
     syncChromeInput(changedInternal);
   }
@@ -1434,6 +2094,43 @@ async function triggerOverlay(overlay: ActiveOverlay): Promise<void> {
 async function init(): Promise<void> {
   mountIcons();
   newTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
+  newWorkspaceBtn.addEventListener("click", () => setCreatingWorkspace(true));
+  newWorkspaceInput.addEventListener("input", () => {
+    newWorkspaceIconPreview.innerHTML = workspaceIconSvg(
+      inferWorkspaceIcon(newWorkspaceInput.value),
+    );
+  });
+  newWorkspaceInput.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setCreatingWorkspace(false);
+    }
+  });
+  newWorkspaceForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = newWorkspaceInput.value.trim();
+    if (!name) {
+      setCreatingWorkspace(false);
+      return;
+    }
+    setCreatingWorkspace(false);
+    await runWorkspaceAction({ kind: "create", name });
+  });
+  disposableModeBtn.addEventListener("click", () => {
+    setCreatingWorkspace(false);
+    closeWorkspaceDeleteConfirm();
+    void runWorkspaceAction({ kind: "switch", id: null });
+  });
+  cancelDeleteWsBtn.addEventListener("click", () => closeWorkspaceDeleteConfirm());
+  confirmDeleteWsBtn.addEventListener("click", () => {
+    if (!pendingDeleteWorkspaceId) return;
+    const id = pendingDeleteWorkspaceId;
+    const moveTabsTo =
+      !workspaceMoveWrap.hidden && workspaceMoveSelect.value ? workspaceMoveSelect.value : null;
+    closeWorkspaceDeleteConfirm();
+    void runWorkspaceAction({ kind: "remove", id, moveTabsTo });
+  });
   prevWallpaperBtn.addEventListener("click", () => void loadWallpaper(wallpaperIndex - 1));
   nextWallpaperBtn.addEventListener("click", () => void loadWallpaper(wallpaperIndex + 1));
 
@@ -1614,11 +2311,68 @@ async function init(): Promise<void> {
     }
   });
 
-  await listen<ShellSnapshot>("shell:state", (event) => {
+  const currentWebview = getCurrentWebview();
+
+  await currentWebview.listen<ShellSnapshot>("shell:state", (event) => {
     render(event.payload);
   });
 
-  await listen<FocusDirective>("shell:focus", (event) => {
+  await currentWebview.listen<{ active: boolean; insertIndex: number | null }>(
+    "shell:tab-drop-target",
+    (event) => {
+      const { active, insertIndex } = event.payload;
+      tabBarEl.classList.toggle("is-drop-target", active);
+      if (!active || insertIndex === null) {
+        tabDropMarker.hidden = true;
+        tabDetachIndicator.hidden = true;
+        return;
+      }
+      const tabNodes = Array.from(tabStrip.querySelectorAll<HTMLElement>(".browser-tab"));
+      let markerX = 4;
+      if (tabNodes.length > 0) {
+        if (insertIndex <= 0) {
+          markerX = Math.max(3, tabNodes[0].offsetLeft);
+        } else if (insertIndex >= tabNodes.length) {
+          const last = tabNodes[tabNodes.length - 1];
+          markerX = last.offsetLeft + last.offsetWidth + 3;
+        } else {
+          markerX = tabNodes[insertIndex].offsetLeft - 3;
+        }
+      }
+      tabDropMarker.style.left = `${Math.round(markerX)}px`;
+      tabDropMarker.hidden = false;
+      tabDetachIndicator.textContent = "Drop tab here";
+      tabDetachIndicator.hidden = false;
+    },
+  );
+
+  await currentWebview.listen<{ active: boolean; side: string | null; hasPeerWindow?: boolean }>(
+    "shell:tab-tear-preview",
+    (event) => {
+      const { active, side, hasPeerWindow } = event.payload;
+      if (active && side) {
+        tabDetachIndicator.textContent = hasPeerWindow
+          ? "⇄ Move to other window"
+          : side === "left"
+            ? "↖ Open window on left"
+            : "↗ Open window on right";
+        tabDetachIndicator.hidden = false;
+      } else if (!tabBarEl.classList.contains("is-drop-target")) {
+        tabDetachIndicator.hidden = true;
+      }
+    },
+  );
+
+  await currentWebview.listen("shell:tab-drag-ended", () => {
+    for (const item of tabItems.values()) {
+      item.classList.remove("is-native-dragging");
+    }
+    tabBarEl.classList.remove("is-drop-target");
+    tabDropMarker.hidden = true;
+    tabDetachIndicator.hidden = true;
+  });
+
+  await currentWebview.listen<FocusDirective>("shell:focus", (event) => {
     switch (event.payload.target) {
       case "sidebar-toggle":
         sidebarToggleBtn.focus();
@@ -1627,7 +2381,11 @@ async function init(): Promise<void> {
         sidebarDrawerEl.focus({ preventScroll: true });
         break;
       case "popup-panel":
-        popupPanelEl.focus({ preventScroll: true });
+        if (latestSnapshot?.activePopup === "menu") {
+          menuNewTabBtn.focus({ preventScroll: true });
+        } else {
+          popupPanelEl.focus({ preventScroll: true });
+        }
         break;
       case "downloads-btn":
         downloadsBtn.focus();
@@ -1650,6 +2408,85 @@ async function init(): Promise<void> {
   downloadsBtn.addEventListener("click", () => void triggerOverlay("downloads"));
   extensionsBtn.addEventListener("click", () => void triggerOverlay("extensions"));
   menuBtn.addEventListener("click", () => void triggerOverlay("menu"));
+
+  // Quick Settings dropdown actions (M3)
+  menuNewTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
+  menuDownloadsBtn.addEventListener("click", () => void triggerOverlay("downloads"));
+  menuHistoryBtn.addEventListener("click", async () => {
+    const next = await invoke<ShellSnapshot>("open_history_tab");
+    render(next);
+  });
+  zoomOutBtn.addEventListener("click", () => void runZoom("out"));
+  zoomResetBtn.addEventListener("click", () => void runZoom("reset"));
+  zoomInBtn.addEventListener("click", () => void runZoom("in"));
+  menuSettingsBtn.addEventListener("click", async () => {
+    const next = await invoke<ShellSnapshot>("open_settings_tab");
+    render(next);
+  });
+
+  quickSettingsMenu.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const focusables = Array.from(
+      quickSettingsMenu.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
+    );
+    if (focusables.length === 0) return;
+    event.preventDefault();
+    const currentIdx = focusables.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    const nextIdx =
+      currentIdx === -1
+        ? delta > 0
+          ? 0
+          : focusables.length - 1
+        : (currentIdx + delta + focusables.length) % focusables.length;
+    focusables[nextIdx].focus();
+  });
+
+  // History page controls
+  historySearchInput.addEventListener("input", () => {
+    historySearchQuery = historySearchInput.value;
+    if (latestSnapshot) {
+      renderHistoryPage(latestSnapshot.history);
+    }
+  });
+  clearHistoryBtn.addEventListener("click", async () => {
+    const next = await invoke<ShellSnapshot>("clear_history");
+    render(next);
+  });
+
+  // Settings page controls
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-appearance]")) {
+    btn.addEventListener("click", () => {
+      const value = btn.dataset.prefAppearance as AppearanceMode;
+      void patchPreferences({ appearance: value });
+    });
+  }
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-search]")) {
+    btn.addEventListener("click", () => {
+      const value = btn.dataset.prefSearch as SearchProvider;
+      void patchPreferences({ searchProvider: value });
+    });
+  }
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-startup]")) {
+    btn.addEventListener("click", () => {
+      const value = btn.dataset.prefStartup as StartupPreference;
+      void patchPreferences({ startup: value });
+    });
+  }
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-download]")) {
+    btn.addEventListener("click", () => {
+      const value = btn.dataset.prefDownload as DownloadBehavior;
+      void patchPreferences({ downloadBehavior: value });
+    });
+  }
+  settingsDlDirForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void patchPreferences({ downloadDir: settingsDlDirInput.value.trim() });
+  });
+  resetDlDirBtn.addEventListener("click", () => {
+    settingsDlDirInput.value = "";
+    void patchPreferences({ downloadDir: "" });
+  });
 
   backBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("navigate_back");
@@ -1734,6 +2571,51 @@ async function init(): Promise<void> {
       return;
     }
     lastShellSlashTapMs = 0;
+
+    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
+      event.preventDefault();
+      void runTabAction({ kind: "reopen-closed" });
+      return;
+    }
+
+    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h") {
+      event.preventDefault();
+      const next = await invoke<ShellSnapshot>("open_history_tab");
+      render(next);
+      return;
+    }
+
+    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "j") {
+      event.preventDefault();
+      const next = await invoke<ShellSnapshot>("open_downloads_tab");
+      render(next);
+      return;
+    }
+
+    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key === ",") {
+      event.preventDefault();
+      const next = await invoke<ShellSnapshot>("open_settings_tab");
+      render(next);
+      return;
+    }
+
+    if (event.ctrlKey && !event.altKey && (event.key === "+" || event.key === "=")) {
+      event.preventDefault();
+      void runZoom("in");
+      return;
+    }
+
+    if (event.ctrlKey && !event.altKey && event.key === "-") {
+      event.preventDefault();
+      void runZoom("out");
+      return;
+    }
+
+    if (event.ctrlKey && !event.altKey && event.key === "0") {
+      event.preventDefault();
+      void runZoom("reset");
+      return;
+    }
 
     if (
       latestSnapshot?.toolsVisible &&

@@ -1,17 +1,44 @@
 export type SearchProvider = "google" | "brave";
 
+export type AppearanceMode = "dark" | "light";
+
+export type StartupPreference = "restore-session" | "new-tab";
+
+export type DownloadBehavior = "ask-where-to-save" | "auto-save";
+
+export type ZoomAction = "in" | "out" | "reset";
+
+export interface UserPreferences {
+  version: number;
+  searchProvider: SearchProvider;
+  appearance: AppearanceMode;
+  startup: StartupPreference;
+  downloadBehavior: DownloadBehavior;
+  downloadDir: string | null;
+}
+
+export interface HistoryEntry {
+  id: number;
+  url: string;
+  title: string;
+  faviconDataUrl: string | null;
+  visitedAtMs: number;
+}
+
 export type ActiveOverlay = "sidebar" | "downloads" | "extensions" | "menu";
 
 export type DownloadStatus = "in-progress" | "completed" | "cancelled" | "failed";
 
 export type DetachSide = "left" | "right";
 
-export type TabPageKind = "new-tab" | "web" | "downloads" | "pdf-viewer";
+export type TabPageKind = "new-tab" | "web" | "downloads" | "history" | "settings" | "pdf-viewer";
 
 export type ShellPage =
   | { kind: "new-tab" }
   | { kind: "web" }
   | { kind: "downloads" }
+  | { kind: "history" }
+  | { kind: "settings" }
   | { kind: "pdf-viewer"; path: string; filename: string; pageCount: number };
 
 export type ConnectionSecurity =
@@ -64,10 +91,30 @@ export interface DownloadRecord {
   fileExists: boolean;
 }
 
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  icon: string;
+  tabCount: number;
+}
+
+export interface QuickSiteRecord {
+  origin: string;
+  url: string;
+  title: string;
+  faviconDataUrl: string | null;
+  visitCount: number;
+  lastVisitedMs: number;
+}
+
 export interface BrowserTab {
   id: number;
   title: string;
+  url: string;
   pageKind: TabPageKind;
+  faviconDataUrl: string | null;
+  isLoading: boolean;
+  isUnloaded: boolean;
 }
 
 export interface ShellSnapshot {
@@ -76,6 +123,10 @@ export interface ShellSnapshot {
   toolsSurfaceVisible: boolean;
   activeTab: number;
   tabs: BrowserTab[];
+  canReopenClosedTab: boolean;
+  workspaces: WorkspaceSummary[];
+  activeWorkspaceId: string | null;
+  quickSites: QuickSiteRecord[];
   isNewTab: boolean;
   activePage: ShellPage;
   activeOverlay: ActiveOverlay | null;
@@ -89,6 +140,9 @@ export interface ShellSnapshot {
   sidebarRect: LogicalRect;
   popupRect: LogicalRect;
   navigation: NavigationSnapshot;
+  activeZoomPercent: number;
+  preferences: UserPreferences;
+  history: HistoryEntry[];
   downloads: DownloadRecord[];
   hasActiveDownload: boolean;
   aggregateDownloadProgress: number;

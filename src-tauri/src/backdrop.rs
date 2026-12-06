@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, Webview};
 use webkit2gtk::{LoadEvent, SnapshotOptions, SnapshotRegion, WebViewExt};
 
 use crate::layout::LogicalRect;
-use crate::security::TOPBAR_WEBVIEW_LABEL;
+use crate::security::topbar_label_for_window;
 use crate::{ShellSnapshot, ShellState};
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(300);
@@ -44,7 +44,13 @@ struct BackdropCoordinator {
 }
 
 thread_local! {
-    static COORDINATOR: RefCell<BackdropCoordinator> = RefCell::new(BackdropCoordinator::default());
+    static COORDINATORS: RefCell<HashMap<String, BackdropCoordinator>> =
+        RefCell::new(HashMap::new());
+}
+
+fn recompute_active_flag(map: &HashMap<String, BackdropCoordinator>) {
+    let any_active = map.values().any(|c| c.last_target.is_some());
+    BACKDROP_ACTIVE.store(any_active, Ordering::Relaxed);
 }
 
 fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
@@ -77,30 +83,31 @@ fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
     })
 }
 
-fn current_target(app: &AppHandle) -> Option<BackdropTarget> {
+fn current_target(app: &AppHandle, win: &str) -> Option<BackdropTarget> {
     let state = app.state::<ShellState>();
-    let inner = state.inner.lock().expect("shell state lock poisoned");
-    target_from_snapshot(&inner.snapshot)
+    let snap = state.snapshot_for(win)?;
+    target_from_snapshot(&snap)
 }
 
-pub(super) fn notify_state_changed(app: &AppHandle) {
+pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
     let app_handle = app.clone();
+    let win_label = win.to_string();
     let _ = app.run_on_main_thread(move || {
-        let target = current_target(&app_handle);
-        let should_start_timer = COORDINATOR.with(|cell| {
-            let mut coord = cell.borrow_mut();
+        let target = current_target(&app_handle, &win_label);
+        let should_start_timer = COORDINATORS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let coord = map.entry(win_label.clone()).or_default();
             let Some(target) = target else {
-                BACKDROP_ACTIVE.store(false, Ordering::Relaxed);
                 coord.last_target = None;
                 coord.ready_at = None;
                 coord.dirty = false;
                 if coord.has_image {
                     coord.has_image = false;
-                    set_image(&app_handle, None);
+                    set_image(&app_handle, &win_label, None);
                 }
+                recompute_active_flag(&map);
                 return false;
             };
-            BACKDROP_ACTIVE.store(true, Ordering::Relaxed);
 
             if coord.last_target != Some(target) {
                 let newly_opened = coord.last_target.is_none();
@@ -111,60 +118,84 @@ pub(super) fn notify_state_changed(app: &AppHandle) {
                 }
             }
 
-            if !coord.timer_active {
+            let start = if !coord.timer_active {
                 coord.timer_active = true;
                 true
             } else {
                 false
-            }
+            };
+            recompute_active_flag(&map);
+            start
         });
 
         if should_start_timer {
-            start_sampler_loop(app_handle);
+            start_sampler_loop(app_handle, win_label);
         }
     });
 }
 
-pub(super) fn detach(app: &AppHandle, id: u64) {
+pub(super) fn detach(app: &AppHandle, win: &str, id: u64) {
+    let win_label = win.to_string();
     let _ = app.run_on_main_thread(move || {
-        COORDINATOR.with(|cell| {
-            cell.borrow_mut().views.remove(&id);
+        COORDINATORS.with(|cell| {
+            if let Some(coord) = cell.borrow_mut().get_mut(&win_label) {
+                coord.views.remove(&id);
+            }
         });
     });
 }
 
-pub(super) fn attach_webkit(app: &AppHandle, view: &webkit2gtk::WebView, id: u64) {
+pub(super) fn detach_window(app: &AppHandle, win: &str) {
+    let win_label = win.to_string();
+    let _ = app.run_on_main_thread(move || {
+        COORDINATORS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            map.remove(&win_label);
+            recompute_active_flag(&map);
+        });
+    });
+}
+
+pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebView, id: u64) {
     let app = app.clone();
-    COORDINATOR.with(|cell| {
-        cell.borrow_mut().views.insert(id, view.downgrade());
+    let win_label = win.to_string();
+    COORDINATORS.with(|cell| {
+        cell.borrow_mut()
+            .entry(win_label.clone())
+            .or_default()
+            .views
+            .insert(id, view.downgrade());
     });
 
-    view.connect_draw({
-        move |_, _| {
+    {
+        let win_for_draw = win_label.clone();
+        view.connect_draw(move |_, _| {
             if !BACKDROP_ACTIVE.load(Ordering::Relaxed) {
                 return glib::Propagation::Proceed;
             }
-            COORDINATOR.with(|cell| {
-                let mut coord = cell.borrow_mut();
-                if coord.last_target.is_some_and(|t| t.tab_id == id) {
+            COORDINATORS.with(|cell| {
+                if let Some(coord) = cell.borrow_mut().get_mut(&win_for_draw)
+                    && coord.last_target.is_some_and(|t| t.tab_id == id)
+                {
                     coord.dirty = true;
                 }
             });
             glib::Propagation::Proceed
-        }
-    });
+        });
+    }
 
     view.connect_load_changed({
         let app = app.clone();
         move |_, event| {
-            COORDINATOR.with(|cell| {
-                let mut coord = cell.borrow_mut();
-                if coord.last_target.is_some_and(|t| t.tab_id == id) {
+            COORDINATORS.with(|cell| {
+                if let Some(coord) = cell.borrow_mut().get_mut(&win_label)
+                    && coord.last_target.is_some_and(|t| t.tab_id == id)
+                {
                     if event == LoadEvent::Committed {
                         coord.generation = coord.generation.wrapping_add(1);
                         if coord.has_image {
                             coord.has_image = false;
-                            set_image(&app, None);
+                            set_image(&app, &win_label, None);
                         }
                     }
                     coord.dirty = true;
@@ -174,30 +205,34 @@ pub(super) fn attach_webkit(app: &AppHandle, view: &webkit2gtk::WebView, id: u64
     });
 }
 
-pub(super) fn attach(app: &AppHandle, content: &Webview, id: u64) {
+pub(super) fn attach(app: &AppHandle, win: &str, content: &Webview, id: u64) {
     let app = app.clone();
+    let win_label = win.to_string();
     let _ = content.with_webview(move |platform| {
         let view = platform.inner();
-        attach_webkit(&app, &view, id);
+        attach_webkit(&app, &win_label, &view, id);
     });
 }
 
-fn start_sampler_loop(app: AppHandle) {
+fn start_sampler_loop(app: AppHandle, win: String) {
     glib::timeout_add_local(UPDATE_INTERVAL, move || {
-        let target = current_target(&app);
-        let action = COORDINATOR.with(|cell| {
-            let mut coord = cell.borrow_mut();
+        let target = current_target(&app, &win);
+        let action = COORDINATORS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let Some(coord) = map.get_mut(&win) else {
+                recompute_active_flag(&map);
+                return None;
+            };
             let Some(target) = target else {
-                // Chrome hidden or switched to instant New Tab: stop polling completely (0 idle CPU).
-                BACKDROP_ACTIVE.store(false, Ordering::Relaxed);
                 coord.timer_active = false;
                 coord.last_target = None;
                 coord.ready_at = None;
                 coord.dirty = false;
                 if coord.has_image {
                     coord.has_image = false;
-                    set_image(&app, None);
+                    set_image(&app, &win, None);
                 }
+                recompute_active_flag(&map);
                 return None;
             };
 
@@ -233,15 +268,19 @@ fn start_sampler_loop(app: AppHandle) {
 
         if let Some((view, target, expected_gen)) = maybe_job {
             let app_clone = app.clone();
+            let win_clone = win.clone();
             view.snapshot(
                 SnapshotRegion::Visible,
                 SnapshotOptions::NONE,
                 gio::Cancellable::NONE,
                 move |result| {
-                    let still_valid = COORDINATOR.with(|cell| {
-                        let mut coord = cell.borrow_mut();
+                    let still_valid = COORDINATORS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        let Some(coord) = map.get_mut(&win_clone) else {
+                            return false;
+                        };
                         coord.pending = false;
-                        let current = current_target(&app_clone);
+                        let current = current_target(&app_clone, &win_clone);
                         if current != Some(target) || coord.generation != expected_gen {
                             if current.is_some() {
                                 coord.dirty = true;
@@ -263,10 +302,12 @@ fn start_sampler_loop(app: AppHandle) {
                     };
 
                     if let Some(image) = crop_image(&snapshot, target.content, target.surface) {
-                        COORDINATOR.with(|cell| {
-                            cell.borrow_mut().has_image = true;
+                        COORDINATORS.with(|cell| {
+                            if let Some(coord) = cell.borrow_mut().get_mut(&win_clone) {
+                                coord.has_image = true;
+                            }
                         });
-                        set_image(&app_clone, Some((&image, target.surface)));
+                        set_image(&app_clone, &win_clone, Some((&image, target.surface)));
                     }
                 },
             );
@@ -316,8 +357,8 @@ fn crop_image(snapshot: &ImageSurface, content: LogicalRect, shell: LogicalRect)
     Some(base64::engine::general_purpose::STANDARD.encode(image))
 }
 
-fn set_image(app: &AppHandle, image: Option<(&str, LogicalRect)>) {
-    let Some(shell) = app.get_webview(TOPBAR_WEBVIEW_LABEL) else {
+fn set_image(app: &AppHandle, win: &str, image: Option<(&str, LogicalRect)>) {
+    let Some(shell) = app.get_webview(topbar_label_for_window(win)) else {
         return;
     };
     let css = match image {

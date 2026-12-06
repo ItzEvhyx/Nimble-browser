@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prepare-tab-drag"
+description = "Enables the prepare_tab_drag command without any pre-configured scope."
+commands.allow = ["prepare_tab_drag"]
+
+[[permission]]
+identifier = "deny-prepare-tab-drag"
+description = "Denies the prepare_tab_drag command without any pre-configured scope."
+commands.deny = ["prepare_tab_drag"]

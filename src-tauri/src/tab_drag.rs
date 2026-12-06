@@ -1,0 +1,1011 @@
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::security::{MAIN_WINDOW_LABEL, is_allowed_content_navigation};
+
+pub const NIMBLE_TAB_MIME: &str = "application/x-nimble-tab";
+#[cfg(target_os = "linux")]
+const TAB_DRAG_INFO: u32 = 4201;
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_FAVICON_DATA_URL_LEN: usize = 32 * 1024;
+
+fn default_source_window() -> String {
+    MAIN_WINDOW_LABEL.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TabDragPayload {
+    pub source_pid: u32,
+    #[serde(default = "default_source_window")]
+    pub source_window: String,
+    pub tab_id: u64,
+    pub title: String,
+    pub url: String,
+    pub page_kind: String,
+    #[serde(default)]
+    pub pdf_path: Option<String>,
+    #[serde(default)]
+    pub favicon_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabDropTargetEvent {
+    pub active: bool,
+    pub insert_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabTearPreviewEvent {
+    pub active: bool,
+    pub side: Option<String>,
+    pub has_peer_window: bool,
+}
+
+impl TabDragPayload {
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|err| format!("failed to serialize dragged tab: {err}"))
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_PAYLOAD_BYTES {
+            return None;
+        }
+        let mut payload: Self = serde_json::from_slice(bytes).ok()?;
+        if payload.source_window.trim().is_empty() {
+            payload.source_window = default_source_window();
+        }
+        payload.title = payload.title.trim().chars().take(180).collect();
+        if payload.title.is_empty() {
+            payload.title = "New tab".to_string();
+        }
+        payload.favicon_data_url = payload.favicon_data_url.filter(|s| {
+            s.starts_with("data:image/png;base64,") && s.len() <= MAX_FAVICON_DATA_URL_LEN
+        });
+
+        match payload.page_kind.as_str() {
+            "web" => {
+                let parsed = Url::parse(payload.url.trim()).ok()?;
+                if !is_allowed_content_navigation(&parsed) {
+                    return None;
+                }
+                payload.url = parsed.to_string();
+                payload.pdf_path = None;
+            }
+            "downloads" => {
+                payload.url.clear();
+                payload.pdf_path = None;
+                payload.title = "Downloads".to_string();
+            }
+            "history" => {
+                payload.url.clear();
+                payload.pdf_path = None;
+                payload.title = "History".to_string();
+            }
+            "settings" => {
+                payload.url.clear();
+                payload.pdf_path = None;
+                payload.title = "Settings".to_string();
+            }
+            "pdf-viewer" => {
+                payload.url.clear();
+                let path = payload.pdf_path.as_deref()?.trim();
+                if path.is_empty() {
+                    return None;
+                }
+            }
+            "new-tab" => {
+                payload.url.clear();
+                payload.pdf_path = None;
+                payload.title = "New tab".to_string();
+            }
+            _ => return None,
+        }
+
+        Some(payload)
+    }
+}
+
+/// Maps a drop X coordinate over a window's tab bar into an insertion index in `0..=tab_count`.
+pub fn compute_drop_tab_index(drop_x: f64, tab_count: usize) -> usize {
+    if tab_count == 0 || !drop_x.is_finite() || drop_x <= 0.0 {
+        return 0;
+    }
+    const ESTIMATED_TAB_SLOT_PX: f64 = 196.0;
+    let idx = ((drop_x + ESTIMATED_TAB_SLOT_PX * 0.45) / ESTIMATED_TAB_SLOT_PX).floor() as usize;
+    idx.min(tab_count)
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::f64::consts::FRAC_PI_2;
+    use std::process;
+
+    use base64::Engine;
+    use gdk::gdk_pixbuf::{Pixbuf, PixbufLoader};
+    use gdk::prelude::{DeviceExt, GdkContextExt, MonitorExt, PixbufLoaderExt, SeatExt};
+    use gtk::cairo::{Context, Extend, Filter, Format, ImageSurface, Surface};
+    use gtk::prelude::{DragContextExtManual, WidgetExt, WidgetExtManual};
+    use tauri::{AppHandle, Emitter, Manager};
+    use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+
+    use super::{
+        NIMBLE_TAB_MIME, TAB_DRAG_INFO, TabDragPayload, TabDropTargetEvent, TabTearPreviewEvent,
+        compute_drop_tab_index,
+    };
+    use crate::security::{peer_window_label, topbar_label_for_window};
+    use crate::{DetachSide, ShellState};
+
+    const PREVIEW_W: i32 = 296;
+    const PREVIEW_H: i32 = 196;
+    const HEADER_H: f64 = 28.0;
+    const CORNER_R: f64 = 10.0;
+    const HOT_X: i32 = 148;
+    const HOT_Y: i32 = 16;
+
+    const TAB_DROP_TARGET_EVENT: &str = "shell:tab-drop-target";
+    const TAB_TEAR_PREVIEW_EVENT: &str = "shell:tab-tear-preview";
+    const TAB_DRAG_ENDED_EVENT: &str = "shell:tab-drag-ended";
+
+    #[derive(Clone)]
+    struct PreparedPreview {
+        tab_id: u64,
+        pixbuf: Pixbuf,
+    }
+
+    struct ActiveOutgoingDrag {
+        source_window: String,
+        tab_id: u64,
+        payload: TabDragPayload,
+        context: gdk::DragContext,
+        last_client_x: f64,
+        accepted_by_peer: bool,
+        dropped_on_self: bool,
+        cancelled_by_user: bool,
+    }
+
+    thread_local! {
+        static TOPBAR_WIDGETS: RefCell<HashMap<String, gtk::Widget>> =
+            RefCell::new(HashMap::new());
+        static LAST_POINTER_EVENTS: RefCell<HashMap<String, gdk::Event>> =
+            RefCell::new(HashMap::new());
+        static PREPARED_PREVIEW: RefCell<Option<PreparedPreview>> = const { RefCell::new(None) };
+        static ACTIVE_DRAG: RefCell<Option<ActiveOutgoingDrag>> = const { RefCell::new(None) };
+        static DROP_STATES: RefCell<HashMap<String, (bool, Option<usize>)>> =
+            RefCell::new(HashMap::new());
+        static TEAR_PREVIEW_SIDES: RefCell<HashMap<String, Option<(DetachSide, bool)>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub fn detach_window(win: &str) {
+        TOPBAR_WIDGETS.with(|m| {
+            m.borrow_mut().remove(win);
+        });
+        LAST_POINTER_EVENTS.with(|m| {
+            m.borrow_mut().remove(win);
+        });
+        DROP_STATES.with(|m| {
+            m.borrow_mut().remove(win);
+        });
+        TEAR_PREVIEW_SIDES.with(|m| {
+            m.borrow_mut().remove(win);
+        });
+    }
+
+    fn emit_tear_preview(app: &AppHandle, win: &str, preview: Option<(DetachSide, bool)>) {
+        let changed = TEAR_PREVIEW_SIDES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let cur = map.entry(win.to_string()).or_insert(None);
+            if *cur == preview {
+                false
+            } else {
+                *cur = preview;
+                true
+            }
+        });
+        if changed {
+            let _ = app.emit_to(
+                topbar_label_for_window(win),
+                TAB_TEAR_PREVIEW_EVENT,
+                TabTearPreviewEvent {
+                    active: preview.is_some(),
+                    side: preview.map(|(s, _)| s.as_arg().to_string()),
+                    has_peer_window: preview.is_some_and(|(_, has_peer)| has_peer),
+                },
+            );
+        }
+    }
+
+    fn nimble_tab_atom() -> gdk::Atom {
+        gdk::Atom::intern(NIMBLE_TAB_MIME)
+    }
+
+    fn context_has_nimble_tab(ctx: &gdk::DragContext) -> bool {
+        let atom = nimble_tab_atom();
+        ctx.list_targets().into_iter().any(|t| t == atom)
+    }
+
+    fn emit_drop_target(app: &AppHandle, win: &str, active: bool, insert_index: Option<usize>) {
+        let changed = DROP_STATES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let entry = map.entry(win.to_string()).or_insert((false, None));
+            if *entry == (active, insert_index) {
+                false
+            } else {
+                *entry = (active, insert_index);
+                true
+            }
+        });
+        if changed {
+            let _ = app.emit_to(
+                topbar_label_for_window(win),
+                TAB_DROP_TARGET_EVENT,
+                TabDropTargetEvent {
+                    active,
+                    insert_index,
+                },
+            );
+        }
+    }
+
+    fn draw_rounded_rect(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+        let r = r.min(w * 0.5).min(h * 0.5);
+        ctx.new_sub_path();
+        ctx.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+        ctx.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+        ctx.arc(x + r, y + h - r, r, FRAC_PI_2, std::f64::consts::PI);
+        ctx.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * FRAC_PI_2);
+        ctx.close_path();
+    }
+
+    fn decode_favicon_pixbuf(data_url: Option<&str>) -> Option<Pixbuf> {
+        let raw = data_url?.strip_prefix("data:image/png;base64,")?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
+        let loader = PixbufLoader::new();
+        loader.write(&bytes).ok()?;
+        loader.close().ok()?;
+        loader.pixbuf()
+    }
+
+    fn render_preview_card(
+        title: &str,
+        subtitle: &str,
+        favicon_data_url: Option<&str>,
+        page_surface: Option<&Surface>,
+    ) -> Option<Pixbuf> {
+        let surface = ImageSurface::create(Format::ARgb32, PREVIEW_W, PREVIEW_H).ok()?;
+        let ctx = Context::new(&surface).ok()?;
+        let w = f64::from(PREVIEW_W);
+        let h = f64::from(PREVIEW_H);
+
+        draw_rounded_rect(&ctx, 1.0, 1.0, w - 2.0, h - 2.0, CORNER_R);
+        ctx.save().ok()?;
+        ctx.clip();
+
+        ctx.set_source_rgba(0.11, 0.11, 0.13, 0.94);
+        ctx.paint().ok()?;
+
+        ctx.set_source_rgba(0.16, 0.16, 0.19, 0.98);
+        ctx.rectangle(0.0, 0.0, w, HEADER_H);
+        ctx.fill().ok()?;
+
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+        ctx.rectangle(0.0, HEADER_H - 1.0, w, 1.0);
+        ctx.fill().ok()?;
+
+        let text_x = if let Some(fav) = decode_favicon_pixbuf(favicon_data_url) {
+            ctx.save().ok()?;
+            let fw = f64::from(fav.width().max(1));
+            let fh = f64::from(fav.height().max(1));
+            ctx.translate(10.0, 7.0);
+            ctx.scale(14.0 / fw, 14.0 / fh);
+            ctx.set_source_pixbuf(&fav, 0.0, 0.0);
+            ctx.paint().ok()?;
+            ctx.restore().ok()?;
+            30.0
+        } else {
+            ctx.set_source_rgba(0.45, 0.68, 0.98, 0.92);
+            ctx.arc(16.0, HEADER_H * 0.5, 4.0, 0.0, std::f64::consts::TAU);
+            ctx.fill().ok()?;
+            27.0
+        };
+
+        ctx.select_font_face(
+            "Sans",
+            gtk::cairo::FontSlant::Normal,
+            gtk::cairo::FontWeight::Bold,
+        );
+        ctx.set_font_size(11.5);
+        ctx.set_source_rgba(0.96, 0.96, 0.98, 0.96);
+        let short_title: String = if title.chars().count() > 30 {
+            format!("{}…", title.chars().take(29).collect::<String>())
+        } else {
+            title.to_string()
+        };
+        ctx.move_to(text_x, 18.0);
+        let _ = ctx.show_text(&short_title);
+
+        let body_y = HEADER_H;
+        let body_h = h - HEADER_H;
+        ctx.save().ok()?;
+        ctx.rectangle(0.0, body_y, w, body_h);
+        ctx.clip();
+
+        if let Some(page) = page_surface
+            && let Ok(img) = ImageSurface::try_from(page.clone())
+            && img.width() > 0
+            && img.height() > 0
+        {
+            let sw = f64::from(img.width());
+            let sh = f64::from(img.height());
+            let scale = (w / sw).min(body_h / sh);
+            let draw_w = sw * scale;
+            let draw_h = sh * scale;
+            let offset_x = (w - draw_w) * 0.5;
+            let offset_y = body_y + (body_h - draw_h) * 0.5;
+            ctx.set_source_rgba(0.11, 0.11, 0.13, 0.94);
+            ctx.rectangle(0.0, body_y, w, body_h);
+            ctx.fill().ok()?;
+            ctx.translate(offset_x, offset_y);
+            ctx.scale(scale, scale);
+            ctx.set_source_surface(&img, 0.0, 0.0).ok()?;
+            let pattern = ctx.source();
+            pattern.set_filter(Filter::Good);
+            pattern.set_extend(Extend::Pad);
+            ctx.paint_with_alpha(0.95).ok()?;
+        } else {
+            ctx.set_source_rgba(0.13, 0.13, 0.16, 0.92);
+            ctx.rectangle(0.0, body_y, w, body_h);
+            ctx.fill().ok()?;
+
+            draw_rounded_rect(&ctx, 18.0, body_y + 18.0, w - 36.0, body_h - 36.0, 8.0);
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.05);
+            ctx.fill_preserve().ok()?;
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+            ctx.set_line_width(1.0);
+            ctx.stroke().ok()?;
+
+            ctx.select_font_face(
+                "Sans",
+                gtk::cairo::FontSlant::Normal,
+                gtk::cairo::FontWeight::Bold,
+            );
+            ctx.set_font_size(13.0);
+            ctx.set_source_rgba(0.92, 0.92, 0.96, 0.9);
+            let center_title: String = if title.chars().count() > 26 {
+                format!("{}…", title.chars().take(25).collect::<String>())
+            } else {
+                title.to_string()
+            };
+            ctx.move_to(32.0, body_y + body_h * 0.48);
+            let _ = ctx.show_text(&center_title);
+
+            if !subtitle.is_empty() {
+                ctx.select_font_face(
+                    "Sans",
+                    gtk::cairo::FontSlant::Normal,
+                    gtk::cairo::FontWeight::Normal,
+                );
+                ctx.set_font_size(10.5);
+                ctx.set_source_rgba(0.72, 0.74, 0.80, 0.85);
+                let short_sub: String = if subtitle.chars().count() > 36 {
+                    format!("{}…", subtitle.chars().take(35).collect::<String>())
+                } else {
+                    subtitle.to_string()
+                };
+                ctx.move_to(32.0, body_y + body_h * 0.64);
+                let _ = ctx.show_text(&short_sub);
+            }
+        }
+        ctx.restore().ok()?;
+        ctx.restore().ok()?;
+
+        draw_rounded_rect(&ctx, 1.0, 1.0, w - 2.0, h - 2.0, CORNER_R);
+        ctx.set_source_rgba(0.96, 0.96, 0.98, 0.42);
+        ctx.set_line_width(1.5);
+        ctx.stroke().ok()?;
+
+        drop(ctx);
+        gdk::pixbuf_get_from_surface(&surface, 0, 0, PREVIEW_W, PREVIEW_H)
+    }
+
+    pub fn prepare_drag_preview(app: &AppHandle, win: &str, tab_id: u64) {
+        let Some(payload) = crate::build_tab_drag_payload(app, win, tab_id) else {
+            return;
+        };
+        let title = payload.title.clone();
+        let subtitle = payload.url.clone();
+        let fav = payload.favicon_data_url.clone();
+        let win_label = win.to_string();
+
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(fallback) = render_preview_card(&title, &subtitle, fav.as_deref(), None) {
+                PREPARED_PREVIEW.with(|cell| {
+                    *cell.borrow_mut() = Some(PreparedPreview {
+                        tab_id,
+                        pixbuf: fallback,
+                    });
+                });
+            }
+
+            let title_async = title.clone();
+            let sub_async = subtitle.clone();
+            let fav_async = fav.clone();
+            crate::with_linux_content_tab(&app_clone, &win_label, tab_id, move |wv| {
+                if !wv.is_visible() && wv.allocated_width() <= 1 {
+                    return;
+                }
+                wv.snapshot(
+                    SnapshotRegion::Visible,
+                    SnapshotOptions::NONE,
+                    gio::Cancellable::NONE,
+                    move |result| {
+                        let Ok(surface) = result else {
+                            return;
+                        };
+                        let Some(upgraded) = render_preview_card(
+                            &title_async,
+                            &sub_async,
+                            fav_async.as_deref(),
+                            Some(&surface),
+                        ) else {
+                            return;
+                        };
+                        PREPARED_PREVIEW.with(|cell| {
+                            *cell.borrow_mut() = Some(PreparedPreview {
+                                tab_id,
+                                pixbuf: upgraded.clone(),
+                            });
+                        });
+                        ACTIVE_DRAG.with(|cell| {
+                            if let Some(active) = cell.borrow().as_ref()
+                                && active.tab_id == tab_id
+                            {
+                                active.context.drag_set_icon_pixbuf(&upgraded, HOT_X, HOT_Y);
+                            }
+                        });
+                    },
+                );
+            });
+        });
+    }
+
+    fn query_hyprland_cursor_x() -> Option<i32> {
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+        let output = std::process::Command::new("hyprctl")
+            .arg("cursorpos")
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let first = text.split(',').next()?.trim();
+        first.parse::<i32>().ok()
+    }
+
+    fn resolve_detach_side(app: &AppHandle, source_win: &str, last_client_x: f64) -> DetachSide {
+        if let Some(cursor_x) = query_hyprland_cursor_x()
+            && let Some(window) = app.get_window(source_win)
+            && let Some(monitor) = window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| window.primary_monitor().ok().flatten())
+        {
+            let pos = monitor.position();
+            let size = monitor.size();
+            if size.width > 0 {
+                let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                let logical_left = (f64::from(pos.x) / scale).round() as i32;
+                let logical_w = (f64::from(size.width) / scale).round() as i32;
+                let mid = logical_left + logical_w / 2;
+                return if cursor_x < mid {
+                    DetachSide::Left
+                } else {
+                    DetachSide::Right
+                };
+            }
+        }
+
+        if std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && let Some(display) = gdk::Display::default()
+            && let Some(seat) = display.default_seat()
+            && let Some(pointer) = seat.pointer()
+        {
+            let (_screen, ptr_x, ptr_y) = pointer.position();
+            if (ptr_x != 0 || ptr_y != 0)
+                && let Some(monitor) = display.monitor_at_point(ptr_x, ptr_y)
+            {
+                let geom = monitor.geometry();
+                if geom.width() > 0 {
+                    let mid = geom.x() + geom.width() / 2;
+                    return if ptr_x < mid {
+                        DetachSide::Left
+                    } else {
+                        DetachSide::Right
+                    };
+                }
+            }
+        }
+
+        let viewport_w = app
+            .state::<ShellState>()
+            .snapshot_for(source_win)
+            .map_or(1280.0, |s| s.viewport.width);
+        if last_client_x < viewport_w * 0.5 {
+            DetachSide::Left
+        } else {
+            DetachSide::Right
+        }
+    }
+
+    pub fn begin_native_drag(
+        app: &AppHandle,
+        win: &str,
+        tab_id: u64,
+        exit_client_x: f64,
+        exit_client_y: f64,
+    ) -> Result<bool, String> {
+        let Some(payload) = crate::build_tab_drag_payload(app, win, tab_id) else {
+            return Ok(false);
+        };
+
+        let app_handle = app.clone();
+        let win_label = win.to_string();
+        let _ = app.run_on_main_thread(move || {
+            let widget = TOPBAR_WIDGETS.with(|cell| cell.borrow().get(&win_label).cloned());
+            let Some(widget) = widget else {
+                return;
+            };
+
+            let target_entry =
+                gtk::TargetEntry::new(NIMBLE_TAB_MIME, gtk::TargetFlags::empty(), TAB_DRAG_INFO);
+            let target_list = gtk::TargetList::new(&[target_entry]);
+            let last_event =
+                LAST_POINTER_EVENTS.with(|cell| cell.borrow().get(&win_label).cloned());
+
+            let Some(context) = widget.drag_begin_with_coordinates(
+                &target_list,
+                gdk::DragAction::MOVE,
+                1,
+                last_event.as_ref(),
+                exit_client_x.round() as i32,
+                exit_client_y.round() as i32,
+            ) else {
+                let _ = app_handle.emit_to(
+                    topbar_label_for_window(&win_label),
+                    TAB_DRAG_ENDED_EVENT,
+                    (),
+                );
+                return;
+            };
+
+            let pixbuf = PREPARED_PREVIEW
+                .with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .filter(|p| p.tab_id == tab_id)
+                        .map(|p| p.pixbuf.clone())
+                })
+                .or_else(|| {
+                    render_preview_card(
+                        &payload.title,
+                        &payload.url,
+                        payload.favicon_data_url.as_deref(),
+                        None,
+                    )
+                });
+            if let Some(pb) = pixbuf {
+                context.drag_set_icon_pixbuf(&pb, HOT_X, HOT_Y);
+            }
+
+            ACTIVE_DRAG.with(|cell| {
+                *cell.borrow_mut() = Some(ActiveOutgoingDrag {
+                    source_window: win_label,
+                    tab_id,
+                    payload,
+                    context,
+                    last_client_x: exit_client_x,
+                    accepted_by_peer: false,
+                    dropped_on_self: false,
+                    cancelled_by_user: false,
+                });
+            });
+        });
+
+        Ok(true)
+    }
+
+    fn handle_received_tab_drop(
+        app: &AppHandle,
+        target_win: &str,
+        ctx: &gdk::DragContext,
+        x: i32,
+        selection: &gtk::SelectionData,
+        time: u32,
+    ) {
+        emit_drop_target(app, target_win, false, None);
+        if selection.target() != nimble_tab_atom() {
+            return;
+        }
+        let Some(payload) = TabDragPayload::from_json_bytes(&selection.data()) else {
+            ctx.drag_finish(false, false, time);
+            return;
+        };
+        let tab_count = app
+            .state::<ShellState>()
+            .snapshot_for(target_win)
+            .map_or(0, |s| s.tabs.len());
+        let insert_index = compute_drop_tab_index(f64::from(x), tab_count);
+
+        if payload.source_pid == process::id() {
+            if payload.source_window == target_win {
+                ACTIVE_DRAG.with(|cell| {
+                    if let Some(active) = cell.borrow_mut().as_mut() {
+                        active.dropped_on_self = true;
+                    }
+                });
+                crate::handle_same_window_tab_drop(app, target_win, payload.tab_id, insert_index);
+                ctx.drag_finish(true, false, time);
+            } else {
+                // Same-process cross-window drag between the two Nimble windows!
+                let source_win = payload.source_window.clone();
+                let source_tab_id = payload.tab_id;
+                let ok =
+                    crate::adopt_transferred_tab(app, target_win, payload, insert_index).is_ok();
+                if ok {
+                    ACTIVE_DRAG.with(|cell| {
+                        if let Some(active) = cell.borrow_mut().as_mut() {
+                            active.accepted_by_peer = true;
+                        }
+                    });
+                    crate::complete_transferred_tab_removal(app, &source_win, source_tab_id);
+                }
+                ctx.drag_finish(ok, false, time);
+            }
+        } else {
+            let ok = crate::adopt_transferred_tab(app, target_win, payload, insert_index).is_ok();
+            ctx.drag_finish(ok, ok, time);
+        }
+    }
+
+    pub fn attach_topbar_dnd(app: &AppHandle, win: &str, topbar_widget: &gtk::Widget) {
+        let win_label = win.to_string();
+        TOPBAR_WIDGETS.with(|cell| {
+            cell.borrow_mut()
+                .insert(win_label.clone(), topbar_widget.clone());
+        });
+
+        {
+            let w = win_label.clone();
+            topbar_widget.connect_button_press_event(move |_, event| {
+                if event.button() == 1 {
+                    let raw: gdk::Event = (**event).clone();
+                    LAST_POINTER_EVENTS.with(|cell| {
+                        cell.borrow_mut().insert(w.clone(), raw);
+                    });
+                }
+                glib::Propagation::Proceed
+            });
+        }
+
+        {
+            let w = win_label.clone();
+            topbar_widget.connect_motion_notify_event(move |_, event| {
+                if event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
+                    let raw: gdk::Event = (**event).clone();
+                    LAST_POINTER_EVENTS.with(|cell| {
+                        cell.borrow_mut().insert(w.clone(), raw);
+                    });
+                }
+                glib::Propagation::Proceed
+            });
+        }
+
+        let target =
+            gtk::TargetEntry::new(NIMBLE_TAB_MIME, gtk::TargetFlags::empty(), TAB_DRAG_INFO);
+        topbar_widget.drag_dest_set(gtk::DestDefaults::empty(), &[target], gdk::DragAction::MOVE);
+
+        const TAB_STRIP_DROP_MAX_Y: i32 = 52;
+
+        {
+            let app_h = app.clone();
+            let w = win_label.clone();
+            topbar_widget.connect_drag_motion(move |_widget, ctx, x, y, time| {
+                if !context_has_nimble_tab(ctx) {
+                    return false;
+                }
+                let is_source_window = ACTIVE_DRAG.with(|cell| {
+                    if let Some(active) = cell.borrow_mut().as_mut()
+                        && active.source_window == w
+                    {
+                        active.last_client_x = f64::from(x);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if is_source_window && y > TAB_STRIP_DROP_MAX_Y {
+                    emit_drop_target(&app_h, &w, false, None);
+                    let has_peer = app_h.get_window(peer_window_label(&w)).is_some();
+                    if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
+                        && (snap.tabs.len() > 1 || has_peer)
+                    {
+                        let side = if f64::from(x) < snap.viewport.width * 0.5 {
+                            DetachSide::Left
+                        } else {
+                            DetachSide::Right
+                        };
+                        emit_tear_preview(&app_h, &w, Some((side, has_peer)));
+                    }
+                    ctx.drag_status(gdk::DragAction::empty(), time);
+                    return true;
+                }
+                emit_tear_preview(&app_h, &w, None);
+                ctx.drag_status(gdk::DragAction::MOVE, time);
+                let tab_count = app_h
+                    .state::<ShellState>()
+                    .snapshot_for(&w)
+                    .map_or(0, |s| s.tabs.len());
+                let insert_index = compute_drop_tab_index(f64::from(x), tab_count);
+                emit_drop_target(&app_h, &w, true, Some(insert_index));
+                true
+            });
+        }
+
+        {
+            let app_h = app.clone();
+            let w = win_label.clone();
+            topbar_widget.connect_drag_leave(move |_widget, _ctx, _time| {
+                emit_drop_target(&app_h, &w, false, None);
+            });
+        }
+
+        {
+            let w = win_label.clone();
+            topbar_widget.connect_drag_drop(move |widget, ctx, _x, y, time| {
+                if !context_has_nimble_tab(ctx) {
+                    return false;
+                }
+                let is_source_window = ACTIVE_DRAG.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .is_some_and(|active| active.source_window == w)
+                });
+                if is_source_window && y > TAB_STRIP_DROP_MAX_Y {
+                    return false;
+                }
+                widget.drag_get_data(ctx, &nimble_tab_atom(), time);
+                true
+            });
+        }
+
+        {
+            let app_h = app.clone();
+            let w = win_label.clone();
+            topbar_widget.connect_drag_data_received(
+                move |_widget, ctx, x, _y, selection, _info, time| {
+                    handle_received_tab_drop(&app_h, &w, ctx, x, selection, time);
+                },
+            );
+        }
+
+        topbar_widget.connect_drag_data_get(|_widget, _ctx, selection, _info, _time| {
+            if selection.target() != nimble_tab_atom() {
+                return;
+            }
+            ACTIVE_DRAG.with(|cell| {
+                if let Some(active) = cell.borrow().as_ref()
+                    && let Ok(bytes) = active.payload.to_json_bytes()
+                {
+                    selection.set(&nimble_tab_atom(), 8, &bytes);
+                }
+            });
+        });
+
+        {
+            let app_h = app.clone();
+            topbar_widget.connect_drag_data_delete(move |_widget, _ctx| {
+                let transferred = ACTIVE_DRAG.with(|cell| {
+                    if let Some(active) = cell.borrow_mut().as_mut() {
+                        if active.accepted_by_peer {
+                            return None;
+                        }
+                        active.accepted_by_peer = true;
+                        Some((active.source_window.clone(), active.tab_id))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((source_win, tab_id)) = transferred {
+                    crate::complete_transferred_tab_removal(&app_h, &source_win, tab_id);
+                }
+            });
+        }
+
+        topbar_widget.connect_drag_failed(|_widget, _ctx, result| {
+            if result == gtk::DragResult::UserCancelled {
+                ACTIVE_DRAG.with(|cell| {
+                    if let Some(active) = cell.borrow_mut().as_mut() {
+                        active.cancelled_by_user = true;
+                    }
+                });
+            }
+            glib::Propagation::Stop
+        });
+
+        {
+            let app_h = app.clone();
+            let w = win_label;
+            topbar_widget.connect_drag_end(move |_widget, _ctx| {
+                emit_drop_target(&app_h, &w, false, None);
+                emit_tear_preview(&app_h, &w, None);
+                let finished = ACTIVE_DRAG.with(|cell| cell.borrow_mut().take());
+                let _ = app_h.emit_to(topbar_label_for_window(&w), TAB_DRAG_ENDED_EVENT, ());
+
+                let Some(drag) = finished else {
+                    return;
+                };
+                if drag.accepted_by_peer || drag.dropped_on_self || drag.cancelled_by_user {
+                    return;
+                }
+
+                let side = resolve_detach_side(&app_h, &drag.source_window, drag.last_client_x);
+                crate::complete_tab_tear_out(&app_h, &drag.source_window, drag.tab_id, side);
+            });
+        }
+    }
+
+    pub fn attach_content_dnd(app: &AppHandle, win: &str, content_wv: &webkit2gtk::WebView) {
+        let win_label = win.to_string();
+        if let Some(list) = content_wv.drag_dest_get_target_list() {
+            list.add(
+                &nimble_tab_atom(),
+                gtk::TargetFlags::empty().bits(),
+                TAB_DRAG_INFO,
+            );
+        }
+
+        {
+            let app_h = app.clone();
+            let w = win_label.clone();
+            content_wv.connect_drag_motion(move |_widget, ctx, x, _y, time| {
+                if !context_has_nimble_tab(ctx) {
+                    return false;
+                }
+                let is_source_window = ACTIVE_DRAG.with(|cell| {
+                    if let Some(active) = cell.borrow_mut().as_mut()
+                        && active.source_window == w
+                    {
+                        active.last_client_x = f64::from(x);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if is_source_window {
+                    emit_drop_target(&app_h, &w, false, None);
+                    let has_peer = app_h.get_window(peer_window_label(&w)).is_some();
+                    if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
+                        && (snap.tabs.len() > 1 || has_peer)
+                    {
+                        let side = if f64::from(x) < snap.viewport.width * 0.5 {
+                            DetachSide::Left
+                        } else {
+                            DetachSide::Right
+                        };
+                        emit_tear_preview(&app_h, &w, Some((side, has_peer)));
+                    }
+                    ctx.drag_status(gdk::DragAction::empty(), time);
+                    return true;
+                }
+                ctx.drag_status(gdk::DragAction::MOVE, time);
+                let tab_count = app_h
+                    .state::<ShellState>()
+                    .snapshot_for(&w)
+                    .map_or(0, |s| s.tabs.len());
+                let insert_index = compute_drop_tab_index(f64::from(x), tab_count);
+                emit_drop_target(&app_h, &w, true, Some(insert_index));
+                true
+            });
+        }
+
+        {
+            let app_h = app.clone();
+            let w = win_label.clone();
+            content_wv.connect_drag_leave(move |_widget, _ctx, _time| {
+                emit_drop_target(&app_h, &w, false, None);
+            });
+        }
+
+        {
+            let w = win_label.clone();
+            content_wv.connect_drag_drop(move |widget, ctx, _x, _y, time| {
+                if !context_has_nimble_tab(ctx) {
+                    return false;
+                }
+                let is_source_window = ACTIVE_DRAG.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .is_some_and(|active| active.source_window == w)
+                });
+                if is_source_window {
+                    return false;
+                }
+                widget.drag_get_data(ctx, &nimble_tab_atom(), time);
+                true
+            });
+        }
+
+        {
+            let app_h = app.clone();
+            let w = win_label;
+            content_wv.connect_drag_data_received(
+                move |_widget, ctx, x, _y, selection, _info, time| {
+                    handle_received_tab_drop(&app_h, &w, ctx, x, selection, time);
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_and_sanitizes_cross_window_tab_drag_payloads() {
+        let payload = TabDragPayload {
+            source_pid: 4242,
+            source_window: "secondary".to_string(),
+            tab_id: 7,
+            title: "  Canva Design  ".to_string(),
+            url: "https://www.canva.com/design/123".to_string(),
+            page_kind: "web".to_string(),
+            pdf_path: None,
+            favicon_data_url: Some("data:image/png;base64,AAAA".to_string()),
+        };
+
+        let bytes = payload.to_json_bytes().expect("serialize payload");
+        let parsed = TabDragPayload::from_json_bytes(&bytes).expect("parse payload");
+        assert_eq!(parsed.source_pid, 4242);
+        assert_eq!(parsed.source_window, "secondary");
+        assert_eq!(parsed.tab_id, 7);
+        assert_eq!(parsed.title, "Canva Design");
+        assert_eq!(parsed.url, "https://www.canva.com/design/123");
+        assert_eq!(
+            parsed.favicon_data_url.as_deref(),
+            Some("data:image/png;base64,AAAA")
+        );
+
+        let unsafe_payload = TabDragPayload {
+            url: "file:///etc/passwd".to_string(),
+            ..payload.clone()
+        };
+        assert!(
+            TabDragPayload::from_json_bytes(&unsafe_payload.to_json_bytes().unwrap()).is_none()
+        );
+
+        let svg_fav = TabDragPayload {
+            favicon_data_url: Some("data:image/svg+xml;base64,AAAA".to_string()),
+            ..payload
+        };
+        let sanitized = TabDragPayload::from_json_bytes(&svg_fav.to_json_bytes().unwrap()).unwrap();
+        assert!(sanitized.favicon_data_url.is_none());
+    }
+
+    #[test]
+    fn computes_target_drop_index_clamped_to_tab_count() {
+        assert_eq!(compute_drop_tab_index(0.0, 0), 0);
+        assert_eq!(compute_drop_tab_index(30.0, 3), 0);
+        assert_eq!(compute_drop_tab_index(140.0, 3), 1);
+        assert_eq!(compute_drop_tab_index(340.0, 3), 2);
+        assert_eq!(compute_drop_tab_index(900.0, 3), 3);
+    }
+}

@@ -1,9 +1,37 @@
 use url::Url;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const SECONDARY_WINDOW_LABEL: &str = "secondary";
 pub const TOPBAR_WEBVIEW_LABEL: &str = "shell-topbar";
+pub const SECONDARY_TOPBAR_WEBVIEW_LABEL: &str = "shell-topbar-2";
+pub const MAX_BROWSER_WINDOWS: usize = 2;
 
-pub const TRUSTED_SHELL_WEBVIEWS: [&str; 1] = [TOPBAR_WEBVIEW_LABEL];
+pub const TRUSTED_SHELL_WEBVIEWS: [&str; MAX_BROWSER_WINDOWS] =
+    [TOPBAR_WEBVIEW_LABEL, SECONDARY_TOPBAR_WEBVIEW_LABEL];
+
+pub fn window_label_for_shell(shell_label: &str) -> &'static str {
+    if shell_label == SECONDARY_TOPBAR_WEBVIEW_LABEL {
+        SECONDARY_WINDOW_LABEL
+    } else {
+        MAIN_WINDOW_LABEL
+    }
+}
+
+pub fn topbar_label_for_window(window_label: &str) -> &'static str {
+    if window_label == SECONDARY_WINDOW_LABEL {
+        SECONDARY_TOPBAR_WEBVIEW_LABEL
+    } else {
+        TOPBAR_WEBVIEW_LABEL
+    }
+}
+
+pub fn peer_window_label(window_label: &str) -> &'static str {
+    if window_label == SECONDARY_WINDOW_LABEL {
+        MAIN_WINDOW_LABEL
+    } else {
+        SECONDARY_WINDOW_LABEL
+    }
+}
 
 pub fn ensure_trusted_shell(webview_label: &str) -> Result<(), String> {
     if TRUSTED_SHELL_WEBVIEWS.contains(&webview_label) {
@@ -49,20 +77,46 @@ pub fn is_allowed_popup_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn should_open_as_popup_window(
-    url: &str,
-    has_explicit_geometry: bool,
-    toolbar_visible: bool,
-) -> bool {
-    if has_explicit_geometry || !toolbar_visible {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PopupWindowHints {
+    pub width: i32,
+    pub height: i32,
+    pub parent_width: i32,
+    pub parent_height: i32,
+    pub toolbar_visible: bool,
+    pub menubar_visible: bool,
+    pub locationbar_visible: bool,
+    pub is_link_click: bool,
+}
+
+pub fn should_open_as_popup_window(url: &str, hints: PopupWindowHints) -> bool {
+    if hints.is_link_click {
+        return false;
+    }
+
+    // Only treat window geometry as a popup when the site explicitly requested a compact dialog
+    // strictly smaller than the opener window (WebKitGTK often copies the opener window's full
+    // geometry onto normal `window.open(..., "_blank")` new tabs).
+    let smaller_than_parent = (hints.parent_width <= 0 || hints.width < hints.parent_width - 60)
+        && (hints.parent_height <= 0 || hints.height < hints.parent_height - 40);
+    let has_compact_popup_geometry = hints.width > 100
+        && hints.height > 100
+        && hints.width <= 920
+        && hints.height <= 820
+        && smaller_than_parent;
+    if has_compact_popup_geometry {
         return true;
     }
+
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
-        return true;
+        // Without explicit popup dimensions, `window.open("", "_blank")` opens a related new tab
+        // (matching Chrome/Brave/Firefox — sites like Canva open designs this way).
+        return false;
     }
+
     let Ok(parsed) = Url::parse(trimmed) else {
-        return true;
+        return false;
     };
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let path = parsed.path().to_ascii_lowercase();
@@ -90,10 +144,14 @@ pub fn should_open_as_popup_window(
         return true;
     }
 
-    path.contains("/oauth")
+    let chrome_hidden =
+        !hints.toolbar_visible && !hints.menubar_visible && !hints.locationbar_visible;
+    let looks_like_oauth = path.contains("/oauth")
         || path.contains("/authorize")
         || query.contains("response_type=code")
-        || query.contains("response_type=token")
+        || query.contains("response_type=token");
+
+    looks_like_oauth || (chrome_hidden && path.contains("login"))
 }
 
 #[cfg(test)]
@@ -105,8 +163,30 @@ mod tests {
     #[test]
     fn enforces_trusted_shell_labels() {
         assert!(ensure_trusted_shell(TOPBAR_WEBVIEW_LABEL).is_ok());
+        assert!(ensure_trusted_shell(SECONDARY_TOPBAR_WEBVIEW_LABEL).is_ok());
+        assert!(ensure_trusted_shell("shell-topbar-3").is_err());
         assert!(ensure_trusted_shell("content-0").is_err());
         assert!(ensure_trusted_shell("main").is_err());
+
+        assert_eq!(
+            window_label_for_shell(TOPBAR_WEBVIEW_LABEL),
+            MAIN_WINDOW_LABEL
+        );
+        assert_eq!(
+            window_label_for_shell(SECONDARY_TOPBAR_WEBVIEW_LABEL),
+            SECONDARY_WINDOW_LABEL
+        );
+        assert_eq!(
+            topbar_label_for_window(MAIN_WINDOW_LABEL),
+            TOPBAR_WEBVIEW_LABEL
+        );
+        assert_eq!(
+            topbar_label_for_window(SECONDARY_WINDOW_LABEL),
+            SECONDARY_TOPBAR_WEBVIEW_LABEL
+        );
+        assert_eq!(peer_window_label(MAIN_WINDOW_LABEL), SECONDARY_WINDOW_LABEL);
+        assert_eq!(peer_window_label(SECONDARY_WINDOW_LABEL), MAIN_WINDOW_LABEL);
+        assert_eq!(MAX_BROWSER_WINDOWS, 2);
     }
 
     #[test]
@@ -153,35 +233,62 @@ mod tests {
         assert!(!is_allowed_popup_url("file:///etc/passwd"));
         assert!(!is_allowed_popup_url("tauri://localhost/index.html"));
 
-        // Explicit popup geometry or hidden toolbar always opens as a popup window.
+        let default_hints = PopupWindowHints {
+            width: 0,
+            height: 0,
+            parent_width: 1280,
+            parent_height: 800,
+            toolbar_visible: true,
+            menubar_visible: true,
+            locationbar_visible: true,
+            is_link_click: false,
+        };
+
+        // Explicit compact popup geometry opens as a popup window (e.g. async OAuth dialog).
         assert!(should_open_as_popup_window(
-            "https://example.com/",
-            true,
-            true
+            "about:blank",
+            PopupWindowHints {
+                width: 560,
+                height: 680,
+                toolbar_visible: false,
+                ..default_hints
+            }
         ));
-        assert!(should_open_as_popup_window(
-            "https://example.com/",
-            false,
-            false
+        // Full parent-sized inherited WebKit geometry opens as a normal new tab (e.g. Canva design).
+        assert!(!should_open_as_popup_window(
+            "https://www.canva.com/design/DAG123/edit",
+            PopupWindowHints {
+                width: 1280,
+                height: 760,
+                toolbar_visible: false,
+                ..default_hints
+            }
         ));
-        // Blank script-driven OAuth popup opens as a popup window.
-        assert!(should_open_as_popup_window("about:blank", false, true));
+        // Blank script-driven `window.open("", "_blank")` without popup dimensions opens as a new tab.
+        assert!(!should_open_as_popup_window("about:blank", default_hints));
+        assert!(!should_open_as_popup_window("", default_hints));
         // Federated login URLs (Facebook / Google OAuth) open as a login popup window.
         assert!(should_open_as_popup_window(
             "https://www.facebook.com/v20.0/dialog/oauth?client_id=1&redirect_uri=https://canva.com",
-            false,
-            true
+            default_hints
         ));
         assert!(should_open_as_popup_window(
             "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc",
-            false,
-            true
+            default_hints
         ));
-        // Normal external target=_blank links open as a new browser tab.
+        // Normal external target=_blank links always open as a new browser tab.
         assert!(!should_open_as_popup_window(
             "https://github.com/ItzEvhyx/Nimble-browser",
-            false,
-            true
+            default_hints
+        ));
+        assert!(!should_open_as_popup_window(
+            "",
+            PopupWindowHints {
+                width: 560,
+                height: 680,
+                is_link_click: true,
+                ..default_hints
+            }
         ));
     }
 
@@ -273,6 +380,13 @@ mod tests {
             "allow-open-download-externally",
             "allow-show-download-in-folder",
             "allow-open-downloads-tab",
+            "allow-open-history-tab",
+            "allow-open-settings-tab",
+            "allow-open-history-entry",
+            "allow-remove-history-entry",
+            "allow-clear-history",
+            "allow-set-page-zoom",
+            "allow-update-preferences",
             "allow-render-pdf-page",
         ] {
             assert!(

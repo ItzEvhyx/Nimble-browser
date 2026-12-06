@@ -18,6 +18,12 @@ export interface TabSlotRect {
   width: number;
 }
 
+export interface VerticalTabSlotRect {
+  id: number;
+  top: number;
+  height: number;
+}
+
 export function isToolbarPopup(overlay: ActiveOverlay | null): boolean {
   return overlay === "downloads" || overlay === "extensions" || overlay === "menu";
 }
@@ -225,6 +231,33 @@ export function groupDownloadsByDate(
   return groups;
 }
 
+export function groupHistoryByDate<T extends { visitedAtMs: number }>(
+  items: readonly T[],
+  nowMs: number = Date.now(),
+): Array<{ label: string; items: T[] }> {
+  const groups: Array<{ label: string; items: T[] }> = [];
+  const byLabel = new Map<string, { label: string; items: T[] }>();
+
+  for (const item of items) {
+    const label = formatDateHeading(item.visitedAtMs || nowMs, nowMs);
+    let group = byLabel.get(label);
+    if (!group) {
+      group = { label, items: [] };
+      byLabel.set(label, group);
+      groups.push(group);
+    }
+    group.items.push(item);
+  }
+  return groups;
+}
+
+export function formatClockTime(timestampMs: number): string {
+  return new Date(timestampMs).toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 export function computeTabDropIndex(
   pointerX: number,
   slots: TabSlotRect[],
@@ -244,4 +277,197 @@ export function computeTabDropIndex(
 
 export function computeDetachSide(pointerX: number, viewportWidth: number): DetachSide {
   return pointerX < viewportWidth / 2 ? "left" : "right";
+}
+
+export type WorkspaceIconKind =
+  | "code"
+  | "academics"
+  | "design"
+  | "reading"
+  | "work"
+  | "media"
+  | "gaming"
+  | "finance"
+  | "social"
+  | "workspace";
+
+export function inferWorkspaceIcon(name: string): WorkspaceIconKind {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return "workspace";
+  const hasAny = (keywords: string[]) => keywords.some((kw) => lower.includes(kw));
+
+  if (
+    hasAny([
+      "dev",
+      "code",
+      "coding",
+      "prog",
+      "git",
+      "rust",
+      "web",
+      "eng",
+      "hack",
+      "tech",
+      "api",
+      "build",
+      "debug",
+      "front",
+      "back",
+      "full",
+      "script",
+      "soft",
+      "linux",
+      "terminal",
+    ])
+  ) {
+    return "code";
+  }
+  if (
+    hasAny([
+      "academ",
+      "school",
+      "study",
+      "class",
+      "uni",
+      "college",
+      "course",
+      "homework",
+      "exam",
+      "lecture",
+      "math",
+      "science",
+      "thesis",
+      "learn",
+      "edu",
+      "student",
+      "term",
+    ])
+  ) {
+    return "academics";
+  }
+  if (
+    hasAny([
+      "design",
+      "art",
+      "figma",
+      "canva",
+      "ui",
+      "ux",
+      "draw",
+      "photo",
+      "creative",
+      "studio",
+      "sketch",
+      "graphic",
+    ])
+  ) {
+    return "design";
+  }
+  if (
+    hasAny([
+      "read",
+      "book",
+      "article",
+      "news",
+      "blog",
+      "doc",
+      "research",
+      "wiki",
+      "paper",
+      "note",
+      "library",
+    ])
+  ) {
+    return "reading";
+  }
+  if (
+    hasAny([
+      "work",
+      "office",
+      "job",
+      "client",
+      "meeting",
+      "corp",
+      "team",
+      "career",
+      "freelance",
+      "project",
+      "biz",
+      "business",
+      "task",
+      "ops",
+    ])
+  ) {
+    return "work";
+  }
+  if (
+    hasAny([
+      "music",
+      "media",
+      "watch",
+      "stream",
+      "youtube",
+      "anime",
+      "movie",
+      "video",
+      "chill",
+      "podcast",
+      "audio",
+    ])
+  ) {
+    return "media";
+  }
+  if (hasAny(["game", "gaming", "steam", "esport", "play"])) {
+    return "gaming";
+  }
+  if (
+    hasAny([
+      "finance",
+      "bank",
+      "money",
+      "budget",
+      "shop",
+      "store",
+      "buy",
+      "crypto",
+      "invest",
+      "bill",
+    ])
+  ) {
+    return "finance";
+  }
+  if (
+    hasAny([
+      "social",
+      "chat",
+      "mail",
+      "inbox",
+      "community",
+      "friend",
+      "personal",
+      "home",
+      "life",
+    ])
+  ) {
+    return "social";
+  }
+
+  return "workspace";
+}
+
+export function computeVerticalTabDropIndex(
+  pointerY: number,
+  slots: VerticalTabSlotRect[],
+  draggedId: number
+): number {
+  if (slots.length <= 1) return 0;
+  const others = slots.filter((slot) => slot.id !== draggedId);
+  let target = 0;
+  for (const slot of others) {
+    const midpoint = slot.top + slot.height / 2;
+    if (pointerY > midpoint) {
+      target += 1;
+    }
+  }
+  return Math.max(0, Math.min(slots.length - 1, target));
 }

@@ -1,0 +1,307 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::security::is_allowed_content_navigation;
+
+const SESSION_SCHEMA_VERSION: u32 = 1;
+const MAX_RESTORED_TABS: usize = 64;
+const MAX_CLOSED_TAB_STACK: usize = 25;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedTab {
+    pub title: String,
+    pub url: String,
+    pub page_kind: String,
+    #[serde(default)]
+    pub pdf_path: Option<String>,
+    #[serde(default)]
+    pub favicon_data_url: Option<String>,
+}
+
+impl PersistedTab {
+    pub fn new_tab() -> Self {
+        Self {
+            title: "New tab".to_string(),
+            url: String::new(),
+            page_kind: "new-tab".to_string(),
+            pdf_path: None,
+            favicon_data_url: None,
+        }
+    }
+
+    pub fn is_reopenable(&self) -> bool {
+        match self.page_kind.as_str() {
+            "web" => Url::parse(&self.url)
+                .map(|u| is_allowed_content_navigation(&u))
+                .unwrap_or(false),
+            "downloads" | "history" | "settings" => true,
+            "pdf-viewer" => self
+                .pdf_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty()),
+            _ => false,
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let mut clone = self.clone();
+        // Bound cached favicon data URLs to keep session.json small.
+        if clone
+            .favicon_data_url
+            .as_deref()
+            .is_some_and(|s| s.len() > 32 * 1024 || !s.starts_with("data:image/png;base64,"))
+        {
+            clone.favicon_data_url = None;
+        }
+        if clone.page_kind == "web" {
+            let valid = Url::parse(&clone.url)
+                .map(|u| is_allowed_content_navigation(&u))
+                .unwrap_or(false);
+            if !valid {
+                clone.page_kind = "new-tab".to_string();
+                clone.url.clear();
+                clone.title = "New tab".to_string();
+                clone.favicon_data_url = None;
+            }
+        }
+        clone
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedSession {
+    pub version: u32,
+    pub active_index: usize,
+    pub tabs: Vec<PersistedTab>,
+}
+
+impl PersistedSession {
+    pub fn new(tabs: Vec<PersistedTab>, active_index: usize) -> Self {
+        let mut sanitized: Vec<PersistedTab> = tabs
+            .into_iter()
+            .take(MAX_RESTORED_TABS)
+            .map(|t| t.sanitized())
+            .collect();
+        if sanitized.is_empty() {
+            sanitized.push(PersistedTab {
+                title: "New tab".to_string(),
+                url: String::new(),
+                page_kind: "new-tab".to_string(),
+                pdf_path: None,
+                favicon_data_url: None,
+            });
+        }
+        let clamped_active = active_index.min(sanitized.len().saturating_sub(1));
+        Self {
+            version: SESSION_SCHEMA_VERSION,
+            active_index: clamped_active,
+            tabs: sanitized,
+        }
+    }
+
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(path).ok()?;
+        let parsed = serde_json::from_str::<PersistedSession>(&raw).ok()?;
+        if parsed.version != SESSION_SCHEMA_VERSION || parsed.tabs.is_empty() {
+            return None;
+        }
+        Some(Self::new(parsed.tabs, parsed.active_index))
+    }
+
+    #[cfg(test)]
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create session metadata dir: {err}"))?;
+        }
+        let normalized = Self::new(self.tabs.clone(), self.active_index);
+        let payload = serde_json::to_vec_pretty(&normalized)
+            .map_err(|err| format!("failed to serialize session metadata: {err}"))?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, payload)
+            .map_err(|err| format!("failed to write temp session metadata: {err}"))?;
+        fs::rename(&tmp_path, path)
+            .map_err(|err| format!("failed to commit session metadata: {err}"))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTabEntry {
+    pub tab: PersistedTab,
+    pub previous_index: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct ClosedTabStack {
+    entries: Vec<ClosedTabEntry>,
+}
+
+impl ClosedTabStack {
+    pub fn push(&mut self, tab: PersistedTab, previous_index: usize) -> bool {
+        let sanitized = tab.sanitized();
+        if !sanitized.is_reopenable() {
+            return false;
+        }
+        self.entries.push(ClosedTabEntry {
+            tab: sanitized,
+            previous_index,
+        });
+        if self.entries.len() > MAX_CLOSED_TAB_STACK {
+            let overflow = self.entries.len() - MAX_CLOSED_TAB_STACK;
+            self.entries.drain(0..overflow);
+        }
+        true
+    }
+
+    pub fn pop(&mut self) -> Option<ClosedTabEntry> {
+        self.entries.pop()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Computes the index of the tab that should become active when the active tab at `closed_index`
+/// is removed from a list of `tab_count` tabs (returns `None` when closing the last remaining tab).
+pub fn select_replacement_index_after_close(
+    closed_index: usize,
+    tab_count: usize,
+) -> Option<usize> {
+    if tab_count <= 1 || closed_index >= tab_count {
+        return None;
+    }
+    if closed_index + 1 < tab_count {
+        Some(closed_index + 1)
+    } else {
+        Some(closed_index - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn web_tab(title: &str, url: &str) -> PersistedTab {
+        PersistedTab {
+            title: title.to_string(),
+            url: url.to_string(),
+            page_kind: "web".to_string(),
+            pdf_path: None,
+            favicon_data_url: Some("data:image/png;base64,AAAA".to_string()),
+        }
+    }
+
+    fn new_tab() -> PersistedTab {
+        PersistedTab {
+            title: "New tab".to_string(),
+            url: String::new(),
+            page_kind: "new-tab".to_string(),
+            pdf_path: None,
+            favicon_data_url: None,
+        }
+    }
+
+    #[test]
+    fn closed_tab_stack_reopens_in_lifo_order_and_skips_blank_new_tabs() {
+        let mut stack = ClosedTabStack::default();
+        assert!(stack.is_empty());
+
+        // Blank new tabs are ignored so Ctrl+Shift+T restores meaningful pages.
+        assert!(!stack.push(new_tab(), 0));
+        assert!(stack.is_empty());
+
+        assert!(stack.push(web_tab("Docs", "https://example.com/docs"), 0));
+        assert!(stack.push(web_tab("Local Dev", "http://127.0.0.1:5173/"), 1));
+        assert!(stack.push(
+            PersistedTab {
+                title: "Downloads".to_string(),
+                url: String::new(),
+                page_kind: "downloads".to_string(),
+                pdf_path: None,
+                favicon_data_url: None,
+            },
+            2,
+        ));
+        assert_eq!(stack.len(), 3);
+
+        let first_reopened = stack.pop().unwrap();
+        assert_eq!(first_reopened.tab.page_kind, "downloads");
+        assert_eq!(first_reopened.previous_index, 2);
+
+        let second_reopened = stack.pop().unwrap();
+        assert_eq!(second_reopened.tab.url, "http://127.0.0.1:5173/");
+        assert_eq!(second_reopened.previous_index, 1);
+
+        let third_reopened = stack.pop().unwrap();
+        assert_eq!(third_reopened.tab.url, "https://example.com/docs");
+        assert_eq!(third_reopened.previous_index, 0);
+
+        assert!(stack.pop().is_none());
+    }
+
+    #[test]
+    fn selects_right_neighbor_or_left_fallback_when_closing_active_tab() {
+        // Closing index 0 of 3 -> selects index 1 (right neighbor)
+        assert_eq!(select_replacement_index_after_close(0, 3), Some(1));
+        // Closing index 1 of 3 -> selects index 2 (right neighbor)
+        assert_eq!(select_replacement_index_after_close(1, 3), Some(2));
+        // Closing index 2 of 3 (last tab) -> selects index 1 (left neighbor)
+        assert_eq!(select_replacement_index_after_close(2, 3), Some(1));
+        // Closing the only remaining tab -> None (caller creates a fresh New Tab)
+        assert_eq!(select_replacement_index_after_close(0, 1), None);
+    }
+
+    #[test]
+    fn persists_and_restores_session_order_active_tab_and_sanitizes_urls() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = env::temp_dir().join(format!(
+            "nimble-session-test-{}-{stamp}.json",
+            std::process::id()
+        ));
+
+        let session = PersistedSession::new(
+            vec![
+                web_tab("Example", "https://example.com/"),
+                web_tab("Localhost App", "http://localhost:5173/dashboard"),
+                web_tab("Unsafe", "file:///etc/passwd"),
+            ],
+            1,
+        );
+        session.save_to_path(&path).expect("saves session json");
+
+        let restored = PersistedSession::load_from_path(&path).expect("reloads session json");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(restored.version, SESSION_SCHEMA_VERSION);
+        assert_eq!(restored.active_index, 1);
+        assert_eq!(restored.tabs.len(), 3);
+        assert_eq!(restored.tabs[0].title, "Example");
+        assert_eq!(restored.tabs[0].url, "https://example.com/");
+        assert_eq!(
+            restored.tabs[0].favicon_data_url.as_deref(),
+            Some("data:image/png;base64,AAAA")
+        );
+        assert_eq!(restored.tabs[1].title, "Localhost App");
+        assert_eq!(restored.tabs[1].url, "http://localhost:5173/dashboard");
+        // Disallowed file:// scheme is sanitized back to a safe local new-tab entry.
+        assert_eq!(restored.tabs[2].page_kind, "new-tab");
+        assert_eq!(restored.tabs[2].url, "");
+    }
+}

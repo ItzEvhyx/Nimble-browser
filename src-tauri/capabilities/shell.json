@@ -1,9 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "shell-trusted",
-  "description": "Scopes Nimble shell commands exclusively to the single trusted shell webview.",
+  "description": "Scopes Nimble shell commands exclusively to the trusted shell webviews (max 2 windows).",
   "local": true,
-  "webviews": ["shell-topbar"],
+  "webviews": ["shell-topbar", "shell-topbar-2"],
   "permissions": [
     "core:event:default",
     "allow-get-shell-state",
@@ -15,6 +15,11 @@
     "allow-popup-transition-finished",
     "allow-tools-transition-finished",
     "allow-tab-action",
+    "allow-workspace-action",
+    "allow-open-quick-site",
+    "allow-remove-quick-site",
+    "allow-prepare-tab-drag",
+    "allow-begin-native-tab-drag",
     "allow-set-chrome-input-region",
     "allow-window-action",
     "allow-dismiss-active-overlay",
@@ -32,6 +37,13 @@
     "allow-open-download-externally",
     "allow-show-download-in-folder",
     "allow-open-downloads-tab",
+    "allow-open-history-tab",
+    "allow-open-settings-tab",
+    "allow-open-history-entry",
+    "allow-remove-history-entry",
+    "allow-clear-history",
+    "allow-set-page-zoom",
+    "allow-update-preferences",
     "allow-render-pdf-page"
   ]
 }
