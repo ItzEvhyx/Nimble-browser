@@ -627,7 +627,7 @@ body[data-tools-visible="true"] .wallpaper-trigger {
 .chrome-tray {
   position: absolute;
   inset: var(--tab-strip-height) 0 auto;
-  z-index: 3;
+  z-index: 8;
   height: var(--chrome-tray-gap);
   background: var(--chrome-tray);
   pointer-events: none;
@@ -636,19 +636,19 @@ body[data-tools-visible="true"] .wallpaper-trigger {
 .canvas-rim {
   position: absolute;
   inset: calc(var(--tab-strip-height) + var(--chrome-tray-gap)) 0 0;
-  z-index: 2;
+  z-index: 7;
   pointer-events: none;
   background:
-    radial-gradient(circle var(--canvas-corner-radius) at bottom right, transparent calc(var(--canvas-corner-radius) - 1px), var(--chrome-tray) var(--canvas-corner-radius)) top left / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat,
-    radial-gradient(circle var(--canvas-corner-radius) at bottom left, transparent calc(var(--canvas-corner-radius) - 1px), var(--chrome-tray) var(--canvas-corner-radius)) top right / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat,
-    radial-gradient(circle var(--canvas-corner-radius) at top right, transparent calc(var(--canvas-corner-radius) - 1px), var(--chrome-tray) var(--canvas-corner-radius)) bottom left / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat,
-    radial-gradient(circle var(--canvas-corner-radius) at top left, transparent calc(var(--canvas-corner-radius) - 1px), var(--chrome-tray) var(--canvas-corner-radius)) bottom right / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat;
+    radial-gradient(circle var(--canvas-corner-radius) at bottom right, transparent calc(var(--canvas-corner-radius) - 0.5px), var(--chrome-tray) var(--canvas-corner-radius)) top left / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat,
+    radial-gradient(circle var(--canvas-corner-radius) at bottom left, transparent calc(var(--canvas-corner-radius) - 0.5px), var(--chrome-tray) var(--canvas-corner-radius)) top right / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat,
+    radial-gradient(circle var(--canvas-corner-radius) at top right, transparent calc(var(--canvas-corner-radius) - 0.5px), var(--chrome-tray) var(--canvas-corner-radius)) bottom left / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat,
+    radial-gradient(circle var(--canvas-corner-radius) at top left, transparent calc(var(--canvas-corner-radius) - 0.5px), var(--chrome-tray) var(--canvas-corner-radius)) bottom right / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat;
 }
 
 .tab-bar {
   position: absolute;
   inset: calc(var(--chrome-tray-gap) / 2) 10px auto 0;
-  z-index: 4;
+  z-index: 9;
   height: var(--tab-strip-height);
   display: flex;
   align-items: center;
@@ -1017,7 +1017,7 @@ body[data-tools-visible="true"] .wallpaper-trigger {
 /* Subtle spotlight scrim behind floating browser controls (click-through via pointer-events: none) */
 .tools-scrim {
   position: absolute;
-  inset: calc(var(--tab-strip-height) + var(--chrome-tray-gap)) 0 0 0;
+  inset: calc(var(--tab-strip-height) + var(--chrome-tray-gap)) 0 0 var(--content-left, 0px);
   z-index: 6;
   pointer-events: none;
   background: linear-gradient(
@@ -4144,7 +4144,7 @@ body[data-tab-layout="vertical"] .workspace-status {
   border: 1px solid var(--tab-active-outline);
   background: var(--chrome-window);
   color: var(--text-primary);
-  box-shadow: 0 14px 38px rgb(0 0 0 / .42);
+  box-shadow: none;
 }
 .tab-context-menu button {
   display: flex;
@@ -4161,6 +4161,7 @@ body[data-tab-layout="vertical"] .workspace-status {
   cursor: pointer;
   font: inherit;
   font-size: 13.5px;
+  font-weight: 500;
   line-height: 1.3;
   text-align: left;
   transition: background-color 110ms ease;

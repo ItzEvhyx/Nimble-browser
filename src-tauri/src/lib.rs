@@ -97,7 +97,8 @@ use crate::wallpapers::{
 };
 use crate::workspaces::{WorkspaceStore, WorkspaceSummary};
 
-const TAB_SLEEP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const TAB_SLEEP_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const MIN_LIVE_WEB_TABS_BEFORE_SLEEP: usize = 6;
 
 const SHELL_STATE_EVENT: &str = "shell:state";
 const SHELL_FOCUS_EVENT: &str = "shell:focus";
@@ -779,18 +780,58 @@ impl ShellSnapshot {
     }
 }
 
+#[cfg(all(target_os = "linux", nimble_webext_embedded))]
+const PROCNAME_WEBEXT_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libnimble_procname.so"));
+
+#[cfg(target_os = "linux")]
+pub fn ensure_procname_webext_so() -> Option<PathBuf> {
+    #[cfg(nimble_webext_embedded)]
+    {
+        let base = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+        let dir = base.join("com.nimble.browser").join("web-extensions");
+        fs::create_dir_all(&dir).ok()?;
+        let so_path = dir.join("libnimble_procname.so");
+        let up_to_date = fs::read(&so_path)
+            .map(|existing| existing == PROCNAME_WEBEXT_SO)
+            .unwrap_or(false);
+        if !up_to_date {
+            let tmp = dir.join(format!("libnimble_procname.so.tmp.{}", std::process::id()));
+            if fs::write(&tmp, PROCNAME_WEBEXT_SO).is_ok() {
+                let _ = fs::rename(&tmp, &so_path);
+            }
+        }
+        so_path.is_file().then_some(so_path)
+    }
+    #[cfg(not(nimble_webext_embedded))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn attach_procname_web_extension(context: &webkit2gtk::WebContext) {
+    use webkit2gtk::WebContextExt;
+
+    let Some(so_path) = ensure_procname_webext_so() else {
+        return;
+    };
+    let Some(dir) = so_path.parent() else {
+        return;
+    };
+    let dir_str = dir.to_string_lossy().to_string();
+    context.connect_initialize_web_extensions(move |ctx| {
+        ctx.set_web_extensions_directory(&dir_str);
+    });
+}
+
 fn chrome_surface_bounds(snapshot: &ShellSnapshot) -> LogicalRect {
-    let needs_full_viewport = snapshot.active_page.is_internal()
-        || snapshot.tools_surface_visible
-        || snapshot.sidebar_surface_visible
-        || snapshot.popup_surface_visible
-        || snapshot.find_in_page.visible
-        || snapshot.qr_dialog.is_some()
-        || snapshot.preferences.vertical_tabs
-        || snapshot.visible_split().is_some()
-        || snapshot.inspector.is_some()
-        || snapshot.tab_ui.is_some();
-    if cfg!(target_os = "linux") && needs_full_viewport {
+    // On Linux, the transparent shell overlay spans the full viewport with Cairo
+    // `input_shape_combine_region` pass-through so `.canvas-rim` renders the same 22px
+    // rounded corners around every webpage container as on New Tab (and avoids resizing
+    // the topbar WebView on Web <-> New Tab or toolbar transitions).
+    if cfg!(target_os = "linux") {
         LogicalRect {
             x: 0.0,
             y: 0.0,
@@ -2715,14 +2756,16 @@ fn attach_webkit_downloads(
 #[cfg(target_os = "linux")]
 fn build_memory_pressure_settings() -> webkit2gtk::MemoryPressureSettings {
     let mut mps = webkit2gtk::MemoryPressureSettings::new();
-    // Encourage WebKitGTK to release decoded images and unused caches earlier on heavy sites
-    // while keeping kill_threshold disabled (0.0) so tabs are never terminated.
-    mps.set_memory_limit(512);
+    // Use realistic desktop memory thresholds (1.5 GiB soft cap, kill disabled) so heavy
+    // modern sites like Facebook/Pinterest/YouTube (300-600 MiB) do not hit periodic
+    // 10-second critical GC + decoded-image purges that cause scroll staggers, while genuine
+    // runaway tabs (>1.1 GiB) still release unused caches cleanly.
+    mps.set_memory_limit(1536);
     // Raise strict threshold before conservative threshold so conservative < strict holds.
-    mps.set_strict_threshold(0.75);
-    mps.set_conservative_threshold(0.5);
+    mps.set_strict_threshold(0.90);
+    mps.set_conservative_threshold(0.72);
     mps.set_kill_threshold(0.0);
-    mps.set_poll_interval(10.0);
+    mps.set_poll_interval(30.0);
     mps
 }
 
@@ -2813,15 +2856,19 @@ fn cairo_surface_to_png_data_url(surface: &gtk::cairo::Surface) -> Option<String
 
 #[cfg(target_os = "linux")]
 fn configure_content_webview_settings(wv: &webkit2gtk::WebView) {
-    use webkit2gtk::{SettingsExt, WebViewExt};
+    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
 
     if let Some(settings) = WebViewExt::settings(wv) {
         // Explicitly enable persistent HTML5 storage (localStorage, IndexedDB, WebSQL)
         // so web apps and QR/OAuth logins behave identically to Chrome/Brave across restarts.
         settings.set_enable_html5_local_storage(true);
         settings.set_enable_html5_database(true);
-        // Keep multi-tab RAM lean (no bfcache DOM retention) while enabling smooth GPU-assisted browsing.
-        settings.set_enable_page_cache(false);
+        // Keep GPU compositing permanently active (matching Chromium/Brave) so scrolling does
+        // not fall back to CPU repainting or stagger when media/3D layers enter the viewport.
+        settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+        settings.set_enable_webgl(true);
+        // Enable WebKit's back/forward page cache for instant back/forward navigation.
+        settings.set_enable_page_cache(true);
         settings.set_enable_smooth_scrolling(true);
         settings.set_enable_site_specific_quirks(true);
         // Enable Web Inspector in both dev and personal release builds for local development workflows.
@@ -4440,6 +4487,9 @@ fn attach_webkit_content_signals_on_view(
         let w = win_label.clone();
         wv.connect_title_notify(move |view| {
             let title = view.title().map(|t| t.to_string()).unwrap_or_default();
+            if title.is_empty() {
+                return;
+            }
             update_tab_navigation(&app_h, &w, id, |navigation| {
                 navigation.title = title;
             });
@@ -4491,8 +4541,8 @@ fn attach_webkit_content_signals_on_view(
     }
 
     {
-        let app_h = app_handle;
-        let w = win_label;
+        let app_h = app_handle.clone();
+        let w = win_label.clone();
         let last_emitted = Rc::new(std::cell::Cell::new((
             false,
             -1.0_f64,
@@ -4512,6 +4562,86 @@ fn attach_webkit_content_signals_on_view(
                 navigation.is_loading = is_loading;
                 navigation.load_progress = progress;
             });
+        });
+    }
+
+    {
+        let app_h = app_handle;
+        let w = win_label;
+        let last_crash = Rc::new(std::cell::Cell::new(None::<Instant>));
+        wv.connect_web_process_terminated(move |view, _reason| {
+            let state = app_h.state::<ShellState>();
+            let (is_visible, url_opt) = {
+                let browser = state.browser.lock().expect("shell state lock poisoned");
+                let Some(inner) = browser.windows.get(&w) else {
+                    return;
+                };
+                if !inner.snapshot.tabs.iter().any(|t| t.id == id) {
+                    return;
+                }
+                let visible = inner.snapshot.active_tab == id
+                    || inner
+                        .snapshot
+                        .visible_split()
+                        .is_some_and(|pair| pair.contains(id));
+                let raw_url = inner
+                    .background_navigation
+                    .get(&id)
+                    .map(|nav| nav.url.clone())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| view.uri().map(|u| u.to_string()));
+                let parsed = raw_url
+                    .as_deref()
+                    .and_then(|u| Url::parse(u).ok())
+                    .filter(is_allowed_content_navigation);
+                (visible, parsed)
+            };
+
+            let Some(url) = url_opt else {
+                return;
+            };
+
+            if !is_visible {
+                // Background tab crashed: cleanly retire the dead WebView and mark the tab
+                // for automatic reload on next activation instead of leaving a dead blank page.
+                backdrop::detach(&app_h, &w, id);
+                remove_linux_content_tab(&app_h, &w, id, true);
+                sync_shell_after_mutation(&app_h, &state, &w, |inner| {
+                    if inner.snapshot.active_tab == id
+                        || !inner.snapshot.tabs.iter().any(|t| t.id == id)
+                    {
+                        return;
+                    }
+                    inner.navigated_tabs.remove(&id);
+                    inner.pending_restore_urls.insert(id, url);
+                    if let Some(nav) = inner.background_navigation.get_mut(&id) {
+                        nav.is_loading = false;
+                        nav.load_progress = 0.0;
+                    }
+                });
+                return;
+            }
+
+            // Active tab crashed: automatically recover once; if it crashes again within 15s,
+            // show a clean error page instead of an infinite reload loop.
+            let now = Instant::now();
+            let recent_crash = last_crash
+                .get()
+                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(15));
+            last_crash.set(Some(now));
+            if recent_crash {
+                let html = render_load_error_html(
+                    url.as_str(),
+                    "This page's renderer process exited unexpectedly.",
+                );
+                view.load_alternate_html(&html, url.as_str(), None);
+            } else {
+                let view_for_reload = view.clone();
+                let uri = url.to_string();
+                glib::idle_add_local_once(move || {
+                    view_for_reload.load_uri(&uri);
+                });
+            }
         });
     }
 }
@@ -4896,10 +5026,25 @@ fn collect_tabs_ready_to_sleep(
     now: Instant,
     timeout: Duration,
 ) -> Vec<u64> {
-    tabs.iter()
+    let live_web_count = tabs
+        .iter()
+        .filter(|tab| {
+            navigated_tabs.contains(&tab.id)
+                && !pending_restore_urls.contains_key(&tab.id)
+                && matches!(tab_pages.get(&tab.id), Some(ShellPage::Web))
+        })
+        .count();
+    let max_to_sleep = live_web_count.saturating_sub(MIN_LIVE_WEB_TABS_BEFORE_SLEEP);
+    if max_to_sleep == 0 {
+        return Vec::new();
+    }
+
+    let mut eligible: Vec<(u64, Instant)> = tabs
+        .iter()
         .filter_map(|tab| {
             let id = tab.id;
             if id == active_tab
+                || tab.pinned
                 || !navigated_tabs.contains(&id)
                 || pending_restore_urls.contains_key(&id)
                 || !matches!(tab_pages.get(&id), Some(ShellPage::Web))
@@ -4908,16 +5053,26 @@ fn collect_tabs_ready_to_sleep(
             }
             let last = tab_last_active.get(&id).copied()?;
             if now.saturating_duration_since(last) >= timeout {
-                Some(id)
+                Some((id, last))
             } else {
                 None
             }
         })
+        .collect();
+
+    // Sleep the oldest excess idle tabs first while keeping the most recent tabs live.
+    eligible.sort_by_key(|(_, last)| *last);
+    eligible
+        .into_iter()
+        .take(max_to_sleep)
+        .map(|(id, _)| id)
         .collect()
 }
 
 #[cfg(target_os = "linux")]
 fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
+    use webkit2gtk::WebViewExt;
+
     let win_labels = state.open_window_labels();
     for win in win_labels {
         let candidates: Vec<(u64, Url)> = {
@@ -4937,10 +5092,17 @@ fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
             );
             ids.into_iter()
                 .filter(|id| {
-                    !inner
-                        .snapshot
-                        .visible_split()
-                        .is_some_and(|pair| pair.contains(*id))
+                    let playing_audio = CONTENT_LAYERS.with(|cell| {
+                        cell.borrow()
+                            .get(&win)
+                            .and_then(|layer| layer.content_views.get(id))
+                            .is_some_and(|wv| wv.is_playing_audio())
+                    });
+                    !playing_audio
+                        && !inner
+                            .snapshot
+                            .visible_split()
+                            .is_some_and(|pair| pair.contains(*id))
                         && !inner.inspector_state.is_some_and(|insp| insp.tab_id == *id)
                 })
                 .filter_map(|id| {
@@ -9213,22 +9375,29 @@ fn context_menu_css_for_appearance(appearance: AppearanceMode) -> &'static [u8] 
     match appearance {
         AppearanceMode::Dark => br#"
 window.popup,
-window.popup decoration {
+window.popup decoration,
+window.popup.csd decoration {
   background-color: transparent;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  margin: 0;
+  padding: 0;
   border-radius: 14px;
 }
 menu,
 .context-menu {
   background-color: #1f1f23;
   background-image: none;
+  box-shadow: none;
+  margin: 0;
   color: #f6f6f6;
   border: 1px solid #515159;
   border-radius: 14px;
   padding: 8px;
   font-family: "DM Sans", sans-serif;
   font-size: 13.5px;
-  font-weight: 400;
+  font-weight: 500;
 }
 menu menuitem,
 .context-menu menuitem {
@@ -9240,6 +9409,7 @@ menu menuitem,
   background-color: transparent;
   background-image: none;
   color: #f6f6f6;
+  font-weight: 500;
   transition: background-color 110ms ease;
 }
 menu menuitem:hover,
@@ -9257,11 +9427,13 @@ menu menuitem label,
 .context-menu menuitem label {
   margin: 0;
   padding: 0;
+  font-weight: 500;
 }
 menu menuitem accelerator,
 .context-menu menuitem accelerator {
   color: rgba(246, 246, 246, 0.62);
   font-size: 11.5px;
+  font-weight: 500;
   margin-left: 16px;
 }
 menu menuitem check,
@@ -9286,22 +9458,29 @@ menu arrow,
 "#,
         AppearanceMode::Light => br#"
 window.popup,
-window.popup decoration {
+window.popup decoration,
+window.popup.csd decoration {
   background-color: transparent;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  margin: 0;
+  padding: 0;
   border-radius: 14px;
 }
 menu,
 .context-menu {
   background-color: #dcdce2;
   background-image: none;
+  box-shadow: none;
+  margin: 0;
   color: #18181c;
   border: 1px solid #b4b4c0;
   border-radius: 14px;
   padding: 8px;
   font-family: "DM Sans", sans-serif;
   font-size: 13.5px;
-  font-weight: 400;
+  font-weight: 500;
 }
 menu menuitem,
 .context-menu menuitem {
@@ -9313,6 +9492,7 @@ menu menuitem,
   background-color: transparent;
   background-image: none;
   color: #18181c;
+  font-weight: 500;
   transition: background-color 110ms ease;
 }
 menu menuitem:hover,
@@ -9330,11 +9510,13 @@ menu menuitem label,
 .context-menu menuitem label {
   margin: 0;
   padding: 0;
+  font-weight: 500;
 }
 menu menuitem accelerator,
 .context-menu menuitem accelerator {
   color: rgba(24, 24, 28, 0.62);
   font-size: 11.5px;
+  font-weight: 500;
   margin-left: 16px;
 }
 menu menuitem check,
@@ -10905,6 +11087,14 @@ pub fn run() {
                 }),
             });
 
+            #[cfg(target_os = "linux")]
+            {
+                gtk::glib::set_application_name("Nimble");
+                if let Some(default_ctx) = webkit2gtk::WebContext::default() {
+                    attach_procname_web_extension(&default_ctx);
+                }
+            }
+
             let window = WindowBuilder::new(app, MAIN_WINDOW_LABEL)
                 .title(initial_window_title)
                 .inner_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
@@ -11288,12 +11478,19 @@ mod tests {
         assert!(dismiss_plan.input_region_changed);
         assert!(dismiss_plan.backdrop_relevant_changed);
 
-        // Once close animations settle on a website tab, chrome shrinks to PAGE_TOP (0 overlap).
+        // Once close animations settle on a website tab, Linux keeps the full-viewport transparent
+        // overlay (for `.canvas-rim` rounded corners with pass-through Cairo input), while other
+        // platforms shrink to PAGE_TOP.
         inner.snapshot.tools_surface_visible = false;
         inner.snapshot.sidebar_surface_visible = false;
         inner.snapshot.popup_surface_visible = false;
         let compact = chrome_surface_bounds(&inner.snapshot);
-        assert_eq!(compact.height, inner.snapshot.content_rect.y);
+        let expected_height = if cfg!(target_os = "linux") {
+            inner.snapshot.viewport.height
+        } else {
+            inner.snapshot.content_rect.y
+        };
+        assert_eq!(compact.height, expected_height);
 
         // Switching to internal Downloads tab keeps full-viewport shell surface without wallpaper.
         inner.tab_pages.insert(0, ShellPage::Downloads);
@@ -11436,79 +11633,53 @@ mod tests {
     }
 
     #[test]
-    fn sleeps_only_background_live_web_tabs_idle_for_fifteen_minutes() {
+    fn sleeps_only_excess_background_live_web_tabs_idle_for_two_hours() {
         let now = Instant::now();
-        let sixteen_min_ago = now - Duration::from_secs(16 * 60);
-        let five_min_ago = now - Duration::from_secs(5 * 60);
+        let three_hours_ago = now - Duration::from_secs(3 * 60 * 60);
+        let one_hour_ago = now - Duration::from_secs(60 * 60);
 
+        let make_tab = |id: u64, pinned: bool, is_unloaded: bool| TabSummary {
+            pinned,
+            muted: false,
+            site_muted: false,
+            committed_url: None,
+            id,
+            title: format!("Tab {id}"),
+            url: format!("https://tab{id}.example/"),
+            page_kind: "web".to_string(),
+            favicon_data_url: None,
+            is_loading: false,
+            is_unloaded,
+        };
+
+        // 7 live web tabs + 1 already sleeping -> at most 1 tab (7 - 6) may sleep.
         let tabs = vec![
-            TabSummary {
-                pinned: false,
-                muted: false,
-                site_muted: false,
-                committed_url: None,
-                id: 0,
-                title: "Active Tab".to_string(),
-                url: "https://active.example/".to_string(),
-                page_kind: "web".to_string(),
-                favicon_data_url: None,
-                is_loading: false,
-                is_unloaded: false,
-            },
-            TabSummary {
-                pinned: false,
-                muted: false,
-                site_muted: false,
-                committed_url: None,
-                id: 1,
-                title: "Idle Background".to_string(),
-                url: "https://idle.example/".to_string(),
-                page_kind: "web".to_string(),
-                favicon_data_url: None,
-                is_loading: false,
-                is_unloaded: false,
-            },
-            TabSummary {
-                pinned: false,
-                muted: false,
-                site_muted: false,
-                committed_url: None,
-                id: 2,
-                title: "Recent Background".to_string(),
-                url: "https://recent.example/".to_string(),
-                page_kind: "web".to_string(),
-                favicon_data_url: None,
-                is_loading: false,
-                is_unloaded: false,
-            },
-            TabSummary {
-                pinned: false,
-                muted: false,
-                site_muted: false,
-                committed_url: None,
-                id: 3,
-                title: "Already Sleeping".to_string(),
-                url: "https://asleep.example/".to_string(),
-                page_kind: "web".to_string(),
-                favicon_data_url: None,
-                is_loading: false,
-                is_unloaded: true,
-            },
+            make_tab(0, false, false), // Active tab -> never sleeps
+            make_tab(1, false, false), // > 2h idle -> eligible (oldest)
+            make_tab(2, true, false),  // Pinned & > 2h idle -> never sleeps
+            make_tab(3, false, true),  // Already sleeping -> skipped
+            make_tab(4, false, false), // < 2h idle -> stays awake
+            make_tab(5, false, false), // < 2h idle -> stays awake
+            make_tab(6, false, false), // < 2h idle -> stays awake
+            make_tab(7, false, false), // < 2h idle -> stays awake
         ];
 
         let mut tab_pages = HashMap::new();
-        for id in 0..=3 {
+        for id in 0..=7 {
             tab_pages.insert(id, ShellPage::Web);
         }
-        let navigated: HashSet<u64> = [0, 1, 2].into_iter().collect();
+        let navigated: HashSet<u64> = [0, 1, 2, 4, 5, 6, 7].into_iter().collect();
         let mut pending = HashMap::new();
-        pending.insert(3, Url::parse("https://asleep.example/").unwrap());
+        pending.insert(3, Url::parse("https://tab3.example/").unwrap());
 
         let mut last_active = HashMap::new();
-        last_active.insert(0, sixteen_min_ago); // Active tab must NEVER sleep
-        last_active.insert(1, sixteen_min_ago); // > 15 min idle background -> MUST sleep
-        last_active.insert(2, five_min_ago); // < 15 min idle background -> stays awake
-        last_active.insert(3, sixteen_min_ago); // Already sleeping -> skipped
+        last_active.insert(0, three_hours_ago);
+        last_active.insert(1, three_hours_ago);
+        last_active.insert(2, three_hours_ago);
+        last_active.insert(3, three_hours_ago);
+        for id in 4..=7 {
+            last_active.insert(id, one_hour_ago);
+        }
 
         let to_sleep = collect_tabs_ready_to_sleep(
             0,
@@ -11521,6 +11692,20 @@ mod tests {
             TAB_SLEEP_TIMEOUT,
         );
         assert_eq!(to_sleep, vec![1]);
+
+        // With <= MIN_LIVE_WEB_TABS_BEFORE_SLEEP (6) live tabs, nothing sleeps.
+        let fewer_navigated: HashSet<u64> = [0, 1, 2, 4, 5, 6].into_iter().collect();
+        let none_sleep = collect_tabs_ready_to_sleep(
+            0,
+            &tabs[..7],
+            &tab_pages,
+            &fewer_navigated,
+            &pending,
+            &last_active,
+            now,
+            TAB_SLEEP_TIMEOUT,
+        );
+        assert!(none_sleep.is_empty());
     }
 
     #[test]
@@ -11765,7 +11950,6 @@ mod tests {
         assert!(inner.snapshot.find_in_page.visible);
         assert!(open_plan.input_region_changed);
         if cfg!(target_os = "linux") {
-            assert!(open_plan.chrome_bounds_changed);
             assert_eq!(
                 chrome_surface_bounds(&inner.snapshot).height,
                 inner.snapshot.viewport.height
@@ -11951,10 +12135,15 @@ mod tests {
         inner.snapshot.navigation.url = "https://example.com/page".to_string();
         test_recompute(&mut inner, home);
 
-        // Toolbar hidden on web page -> compact top strip only.
+        // On Linux, transparent chrome overlay spans the viewport so `.canvas-rim` frames web pages.
+        let expected_idle_height = if cfg!(target_os = "linux") {
+            inner.snapshot.viewport.height
+        } else {
+            inner.snapshot.content_rect.y
+        };
         assert_eq!(
             chrome_surface_bounds(&inner.snapshot).height,
-            inner.snapshot.content_rect.y
+            expected_idle_height
         );
 
         let qr = generate_qr_for_url(&Url::parse("https://example.com/target").unwrap()).unwrap();
@@ -11967,7 +12156,6 @@ mod tests {
         let plan = test_recompute(&mut inner, home);
         assert!(plan.input_region_changed);
         if cfg!(target_os = "linux") {
-            assert!(plan.chrome_bounds_changed);
             assert_eq!(
                 chrome_surface_bounds(&inner.snapshot).height,
                 inner.snapshot.viewport.height
@@ -11994,17 +12182,16 @@ mod tests {
         );
         assert_eq!(serialized["qrDialog"]["originatingTabId"], 0);
 
-        // Dismissing QR dialog shrinks chrome back to compact top strip and triggers input sync.
+        // Dismissing QR dialog restores pass-through input sync.
         inner.qr_dialog_requested = None;
         let close_plan = test_recompute(&mut inner, home);
         assert!(close_plan.input_region_changed);
         assert!(inner.snapshot.qr_dialog.is_none());
         assert!(inner.pending_qr_png.is_none());
         if cfg!(target_os = "linux") {
-            assert!(close_plan.chrome_bounds_changed);
             assert_eq!(
                 chrome_surface_bounds(&inner.snapshot).height,
-                inner.snapshot.content_rect.y
+                inner.snapshot.viewport.height
             );
         }
     }

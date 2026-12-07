@@ -1,4 +1,40 @@
+fn build_linux_procname_webext() {
+    println!("cargo:rustc-check-cfg=cfg(nimble_webext_embedded)");
+    println!("cargo:rerun-if-changed=webext/procname.c");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    let out_dir = match std::env::var("OUT_DIR") {
+        Ok(dir) => std::path::PathBuf::from(dir),
+        Err(_) => return,
+    };
+    let cflags_out = std::process::Command::new("pkg-config")
+        .args(["--cflags", "webkit2gtk-4.1"])
+        .output();
+    let Ok(cflags_out) = cflags_out else {
+        return;
+    };
+    if !cflags_out.status.success() {
+        return;
+    }
+    let cflags_str = String::from_utf8_lossy(&cflags_out.stdout);
+    let out_so = out_dir.join("libnimble_procname.so");
+    let mut cmd = std::process::Command::new("cc");
+    cmd.args(["-shared", "-fPIC", "-O2", "-Wall", "webext/procname.c", "-o"])
+        .arg(&out_so);
+    for flag in cflags_str.split_whitespace() {
+        cmd.arg(flag);
+    }
+    cmd.arg("-ldl");
+    if let Ok(status) = cmd.status()
+        && status.success()
+    {
+        println!("cargo:rustc-cfg=nimble_webext_embedded");
+    }
+}
+
 fn main() {
+    build_linux_procname_webext();
     let attributes =
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "get_shell_state",

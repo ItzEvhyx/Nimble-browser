@@ -51,6 +51,7 @@ fn create_context(block_third_party_cookies: bool) -> webkit2gtk::WebContext {
         .website_data_manager(&data)
         .memory_pressure_settings(&mps)
         .build();
+    crate::attach_procname_web_extension(&context);
     context.set_cache_model(CacheModel::WebBrowser);
     apply_cookie_policy(&context, block_third_party_cookies);
     context

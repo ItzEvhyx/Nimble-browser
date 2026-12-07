@@ -2,5 +2,49 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        // On PipeWire desktops, route GStreamer through `alsasink` (via `pipewire-alsa`) by
+        // ranking `alsasink` above `pulsesink` (266). Unlike `pulsesink`, `alsasink` does not
+        // implement GstStreamVolume, so playbin3 mixes HTML5 <video>.volume in software without
+        // overwriting PipeWire/WirePlumber's per-app volume — while avoiding both WebKitGTK's
+        // crashing experimental WEBKIT_GST_ENABLE_AUDIO_MIXER and `pipewiresink`'s MSE stalls.
+        // SAFETY: Called at process start before any threads are spawned.
+        let pipewire_running = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| std::path::Path::new(&dir).join("pipewire-0").exists())
+            .unwrap_or(false);
+        unsafe {
+            if pipewire_running && std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+                std::env::set_var("GST_PLUGIN_FEATURE_RANK", "alsasink:300");
+            }
+            if std::env::var_os("PIPEWIRE_PROPS").is_none() {
+                std::env::set_var(
+                    "PIPEWIRE_PROPS",
+                    "{ application.name = \"Nimble\", application.icon-name = \"nimble\" }",
+                );
+            }
+            if std::env::var_os("PULSE_PROP_application.name").is_none() {
+                std::env::set_var("PULSE_PROP_application.name", "Nimble");
+            }
+            if std::env::var_os("PULSE_PROP_application.icon_name").is_none() {
+                std::env::set_var("PULSE_PROP_application.icon_name", "nimble");
+            }
+            if let Some(so_path) = nimble_lib::ensure_procname_webext_so() {
+                let so_str = so_path.to_string_lossy();
+                let existing = std::env::var("LD_PRELOAD").unwrap_or_default();
+                let already_present = existing
+                    .split([':', ' '])
+                    .any(|entry| !entry.is_empty() && entry == so_str.as_ref());
+                if !already_present {
+                    let next = if existing.trim().is_empty() {
+                        so_str.into_owned()
+                    } else {
+                        format!("{existing}:{so_str}")
+                    };
+                    std::env::set_var("LD_PRELOAD", next);
+                }
+            }
+        }
+    }
     nimble_lib::run()
 }

@@ -477,6 +477,7 @@ pub mod linux {
             .website_data_manager(&data_manager)
             .memory_pressure_settings(&mps)
             .build();
+        crate::attach_procname_web_extension(&context);
         context.set_cache_model(CacheModel::WebBrowser);
         context.set_favicon_database_directory(Some(&favicons_dir.to_string_lossy()));
 
