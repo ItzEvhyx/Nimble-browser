@@ -51,6 +51,7 @@
     "allow-set-page-zoom",
     "allow-update-preferences",
     "allow-inspect-active-page",
+    "allow-inspector-action",
     "allow-find-in-page",
     "allow-pin-local-project",
     "allow-remove-pinned-project",

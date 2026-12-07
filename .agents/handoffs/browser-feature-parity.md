@@ -110,6 +110,8 @@ Ship the enabled link action alongside `New private window` and `Ctrl+Shift+N`. 
 
 The pinned Wry version creates an ephemeral context per incognito webview. Create the private WebKit context once per private session and explicitly share it with private tabs and popups. Keep suggestions to tabs in the current private window and the search row. Use the bundled wallpaper rotation in private New Tab, with the regular upload library and upload controls hidden.
 
+The Nimble welcome screen uses the supplied incognito mark and explains local cleanup, activity visibility, and saved downloads. Third-party cookie blocking starts enabled and applies across the current private session.
+
 Verify separate regular/private sign-ins, same-session sharing between two private windows, disappearance of private cookies and site storage after the last window closes, and lack of private entries in normal history and restore after restarting. Include redirects, new tabs, popups, and automatic wallpaper selection in the checks. [Chrome Incognito lifecycle](https://support.google.com/chrome/answer/95464) · [WebKitGTK ephemeral data managers](https://webkitgtk.org/reference/webkit2gtk/2.30.4/WebKitWebsiteDataManager.html)
 
 ## Development assignments and acceptance
@@ -158,3 +160,21 @@ Sol 6.2 High implemented the New Tab wallpaper button, monochrome glass picker m
   1. Open several blank New Tabs and confirm bundled default wallpapers rotate without immediate repeats.
   2. Click the top-right **Wallpaper** button on New Tab, switch between `Nimble defaults` and `Your wallpapers`, upload a PNG/JPEG/WebP, verify the ~150 ms crossfade, restart to confirm persistence, and remove/clear an upload to return to defaults.
   3. Right-click a linked image, plain link, and standalone image; test `Open link in new tab`, `Open link in new window` (including opening a 3rd window), disabled `Open in private window`, `Copy link address`, and `Create QR for this link` + `Save PNG` + `Escape`.
+
+### Batch 3 — Ready for local review
+
+- The tab menu targets the clicked or keyboard-focused tab. Split view supports two website panes or a website and New Tab, with a resizable divider and browser controls following the focused pane.
+- Vertical tabs use a left rail with an address shortcut, New Tab, and a button for the existing workspace panel. The first time a workspace reaches ten tabs in horizontal mode during a window session, Nimble offers to switch. The chosen orientation is a regular-profile preference.
+- Moving a tab recreates the destination view and restores its WebKit session history. Live JavaScript state and unsaved in-page edits may reset. Sleeping tabs duplicate or move from their saved URL.
+- `npm test` passed 17 tests. `npm run build`, Rust formatting, and the locked Rust suite passed. Rust ran 69 unit tests and three integration tests.
+- Live Hyprland/Wayland checks covered the ten-tab prompt and both choices, keyboard tab-menu navigation, active-pane input and resize, vertical reorder and cross-window drops, blank panes, exact-URL bulk closing, pin and mute state, and back/forward history after duplication and moves through a third window. Physical input was checked at 100% display scaling.
+- Launch from the repository root with `npm run tauri dev`. Open ten tabs, choose a layout, and right-click a tab to try split view or move it to a fresh window. Click both panes and drag the divider to check the focused tab and page sizing.
+
+### Batch 4 — Ready for local review
+
+- Gemini 4 Neon implemented the native WebKit inspector dock, lifecycle, and GTK viewport. Sol 6.2 implemented the Nimble responsive controls and divider, and verified the integrated app.
+- Open Web Inspector with `F12`, `Ctrl+Shift+I`, Inspect Element, or Quick Settings. Drag its divider or focus the divider and use the arrow keys to resize. Nimble saves the preferred dock width. When layout space runs out, WebKit opens a detached inspector and Nimble keeps both split panes.
+- Select **Responsive** in the tab bar for Mobile `390 × 844`, Tablet `768 × 1024`, Desktop `1440 × 900`, custom dimensions from 160 to 4096 CSS px, and rotation. Oversized viewports scroll at 1:1. Responsive view temporarily uses 100% page zoom to keep CSS dimensions exact and restores the previous page zoom on exit. Closing the inspector or changing tabs clears the responsive viewport.
+- `npm test` passed 18 tests. `npm run build`, Rust formatting, and the locked Rust suite passed. Rust ran 74 unit tests and four integration tests.
+- Live Hyprland/Wayland checks covered F12 and native Inspect Element docking, keyboard and physical divider resizing, exact dimensions and media queries across presets, pointer mapping inside Mobile, zoom restoration, and detachment at a 640 px window width with vertical tabs and both split panes. The WebKit integration test also checked pointer mapping inside a scrolled oversized viewport. Desktop input was verified at 100% display scaling.
+- Run `npm run tauri dev` from the repository root for local review. Open a website, press F12, and choose **Responsive** in the tab bar.

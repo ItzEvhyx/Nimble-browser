@@ -3,7 +3,9 @@ import "@fontsource/rubik/latin-700.css";
 import "./styles.css";
 import { binaryPayloadLength, imageSrcFromBytes } from "./binaryImage";
 import { alignBackdrop } from "./glassBackdrop";
+import { createInspectorControls } from "./inspectorControls";
 import { createQrDialog } from "./qrDialog";
+import { createTabLayout } from "./tabLayout";
 import { createWallpaperControls } from "./wallpaper";
 
 import { invoke } from "@tauri-apps/api/core";
@@ -64,6 +66,7 @@ import type {
   ShellPage,
   ShellSnapshot,
   StartupPreference,
+  TabAction,
   TabPageKind,
   UserPreferences,
   ZoomAction,
@@ -71,6 +74,7 @@ import type {
 
 const toolsScrimEl = document.getElementById("tools-scrim") as HTMLElement;
 const topRowEl = document.getElementById("top-row") as HTMLElement;
+const railWorkspacesBtn = document.querySelector<HTMLButtonElement>("#rail-workspaces")!;
 const sidebarToggleBtn = document.getElementById("btn-sidebar-toggle") as HTMLButtonElement;
 const downloadsBtn = document.getElementById("btn-downloads") as HTMLButtonElement;
 const downloadsProgressFill = document.getElementById("downloads-progress-fill") as HTMLElement;
@@ -125,6 +129,11 @@ const resetDlDirBtn = document.getElementById("btn-reset-dl-dir") as HTMLButtonE
 const settingsDlDirError = document.getElementById("settings-dl-dir-error") as HTMLElement;
 
 const quickSettingsMenu = document.getElementById("quick-settings-menu") as HTMLElement;
+const menuPrivateBtn = document.getElementById("btn-menu-private") as HTMLButtonElement;
+const privateStart = document.getElementById("private-start") as HTMLElement;
+const privateIndicator = document.getElementById("private-indicator") as HTMLElement;
+const privateCookieSwitch = document.getElementById("private-cookie-switch") as HTMLButtonElement;
+const privateCookieStatus = document.getElementById("private-cookie-status") as HTMLElement;
 const menuNewTabBtn = document.getElementById("btn-menu-new-tab") as HTMLButtonElement;
 const menuDownloadsBtn = document.getElementById("btn-menu-downloads") as HTMLButtonElement;
 const menuHistoryBtn = document.getElementById("btn-menu-history") as HTMLButtonElement;
@@ -134,6 +143,7 @@ const zoomResetBtn = document.getElementById("btn-zoom-reset") as HTMLButtonElem
 const zoomValueLabel = document.getElementById("zoom-value-label") as HTMLElement;
 const zoomInBtn = document.getElementById("btn-zoom-in") as HTMLButtonElement;
 const menuInspectBtn = document.getElementById("btn-menu-inspect") as HTMLButtonElement;
+const menuInspectorLabel = document.getElementById("menu-inspector-label")!;
 const menuSettingsBtn = document.getElementById("btn-menu-settings") as HTMLButtonElement;
 
 const findBarEl = document.getElementById("find-bar") as HTMLElement;
@@ -204,13 +214,6 @@ const detailOpenBtn = document.getElementById("btn-detail-open") as HTMLButtonEl
 
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-type TabAction =
-  | { kind: "new" }
-  | { kind: "reopen-closed" }
-  | { kind: "select" | "close"; id: number }
-  | { kind: "reorder"; id: number; toIndex: number }
-  | { kind: "detach"; id: number; side: DetachSide };
-
 type WorkspaceAction =
   | { kind: "create"; name: string }
   | { kind: "switch"; id: string | null }
@@ -237,6 +240,26 @@ const wallpaperControls = createWallpaperControls(reducedMotionQuery, async () =
   }
 }, render);
 const qrDialog = createQrDialog(render);
+const tabLayout = createTabLayout({
+  state: () => latestSnapshot,
+  tabButton: (id) => tabItems.get(id)?.querySelector<HTMLButtonElement>(".tab-select") ?? null,
+  run: runTabAction,
+  reload: async (tabId, bypassCache) => render(await invoke<ShellSnapshot>("reload_tab", { tabId, bypassCache })),
+  syncInput: syncChromeInput,
+  focusAddress: focusAndSelectAddress,
+  restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
+  anotherDialogOpen: () => wallpaperControls.isOpen() || qrDialog.isOpen() || Boolean(latestSnapshot?.qrDialog),
+});
+const inspectorControls = createInspectorControls({
+  run: async (action) => {
+    if ((action.kind === "toggle" && latestSnapshot?.activeOverlay === "menu") ||
+      (action.kind === "toggle-responsive" && latestSnapshot?.toolsVisible && !latestSnapshot.inspector?.responsive)) {
+      render(await invoke<ShellSnapshot>("dismiss_tools_outside"));
+    }
+    render(await invoke<ShellSnapshot>("inspector_action", { action }));
+  },
+  focusPage: () => { void invoke("focus_content").catch(() => {}); },
+});
 let lastShellSlashTapMs = 0;
 
 // Tab drag state
@@ -325,7 +348,20 @@ function syncChromeInput(force = false): void {
       if (width > 0 && height > 0) rects.push({ x, y, width, height });
     }
   }
-  const region = { rects, suggestionsOpen };
+  const vertical = latestSnapshot.preferences.verticalTabs;
+  const strip = tabStrip.getBoundingClientRect();
+  const tabDropSlots = latestSnapshot.tabs.flatMap(({ id }, index) => {
+    const box = tabItems.get(id)?.getBoundingClientRect();
+    if (!box) return [];
+    const start = vertical ? box.top : box.left;
+    const end = vertical ? box.bottom : box.right;
+    const visibleStart = vertical ? strip.top : strip.left;
+    const visibleEnd = vertical ? strip.bottom : strip.right;
+    const low = Math.max(start, visibleStart);
+    const high = Math.min(end, visibleEnd);
+    return low < high ? [{ index, midpoint: Math.round((low + high) / 2) }] : [];
+  });
+  const region = { rects, suggestionsOpen, tabUi: tabLayout.surface(), tabDropSlots };
   const key = JSON.stringify(region);
   if (!force && key === previousInputRegion) return;
   previousInputRegion = key;
@@ -458,7 +494,7 @@ function setTabIcon(iconEl: SVGSVGElement, pageKind: TabPageKind): void {
   } else if (pageKind === "history") {
     iconEl.innerHTML =
       '<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5A9.51 9.51 0 0 0 12 2.5Zm.05 4.2a1.3 1.3 0 0 1 1.3 1.3v3.52l2.46 1.48a1.3 1.3 0 1 1-1.34 2.23l-3.1-1.86a1.3 1.3 0 0 1-.62-1.11V8a1.3 1.3 0 0 1 1.3-1.3Z" clip-rule="evenodd"/>';
-  } else if (pageKind === "settings") {
+  } else if (pageKind === "settings" || pageKind === "new-tab") {
     iconEl.replaceChildren();
   } else if (pageKind === "pdf-viewer") {
     iconEl.innerHTML =
@@ -494,6 +530,11 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
     if (!latestSnapshot) return;
 
     const initialTabs = latestSnapshot.tabs;
+    const vertical = latestSnapshot.preferences.verticalTabs;
+    const axis = (x: number, y: number) => vertical ? y : x;
+    const transform = (offset: number) => vertical
+      ? `translate3d(0, ${offset}px, 0)`
+      : `translate3d(${offset}px, 0, 0)`;
     const startIndex = initialTabs.findIndex((t) => t.id === tabId);
     if (startIndex < 0) return;
 
@@ -528,7 +569,7 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
         } else if (nextTarget < startIndex && i >= nextTarget && i < startIndex) {
           shift = slotStep;
         }
-        entry.el.style.transform = shift === 0 ? "" : `translate3d(${shift}px, 0, 0)`;
+        entry.el.style.transform = shift === 0 ? "" : transform(shift);
       }
     };
 
@@ -546,10 +587,10 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
         });
         slots = orderedNodes.map(({ id, el }) => {
           const rect = el.getBoundingClientRect();
-          return { id, left: rect.left, width: rect.width };
+          return { id, left: axis(rect.left, rect.top), width: axis(rect.width, rect.height) };
         });
         draggedSlot = slots.find(({ id }) => id === tabId);
-        slotStep = draggedSlot ? draggedSlot.width + 6 : 202;
+        slotStep = draggedSlot ? draggedSlot.width + (vertical ? 3 : 6) : 36;
         void invoke("prepare_tab_drag", { id: tabId }).catch(() => {});
         dragging = true;
         isTabDragging = true;
@@ -565,8 +606,8 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
 
       const outsideVertical =
         moveEvent.clientY > tabBarRect.bottom + 18 || moveEvent.clientY < tabBarRect.top - 14;
-      const outsideHorizontal =
-        moveEvent.clientX < -8 || moveEvent.clientX > window.innerWidth + 8;
+      const outsideHorizontal = moveEvent.clientX < -8
+        || moveEvent.clientX > (vertical ? tabBarRect.right + 14 : window.innerWidth + 8);
 
       if (outsideVertical || outsideHorizontal) {
         // Hand off to native GTK3 cross-window drag with live miniature page preview ghost!
@@ -601,13 +642,17 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
       tabDetachIndicator.hidden = true;
       const firstLeft = slots[0]?.left ?? 0;
       const lastSlot = slots[slots.length - 1];
-      const lastRight = lastSlot ? lastSlot.left + lastSlot.width : window.innerWidth;
+      const lastRight = lastSlot ? lastSlot.left + lastSlot.width : axis(window.innerWidth, window.innerHeight);
       const minDx = draggedSlot ? firstLeft - draggedSlot.left : -500;
       const maxDx = draggedSlot ? lastRight - (draggedSlot.left + draggedSlot.width) : 500;
-      const clampedDx = Math.max(minDx - 12, Math.min(maxDx + 12, dx));
-      item.style.transform = `translate3d(${clampedDx}px, 0, 0)`;
+      const offset = Math.max(minDx - 12, Math.min(maxDx + 12, axis(dx, dy)));
+      item.style.transform = transform(offset);
 
-      const nextTarget = computeTabDropIndex(moveEvent.clientX, slots, tabId);
+      const pinnedCount = initialTabs.filter((tab) => tab.pinned).length;
+      const destination = computeTabDropIndex(axis(moveEvent.clientX, moveEvent.clientY), slots, tabId);
+      const nextTarget = initialTabs[startIndex].pinned
+        ? Math.min(pinnedCount - 1, destination)
+        : Math.max(pinnedCount, destination);
       if (nextTarget !== targetIndex) {
         targetIndex = nextTarget;
         updateSiblingTransforms(targetIndex);
@@ -698,6 +743,19 @@ function renderTabs(state: ShellSnapshot): void {
       item.querySelector(".tab-close")!.addEventListener("click", () => {
         void runTabAction({ kind: "close", id: tab.id });
       });
+      const tabButton = item.querySelector<HTMLButtonElement>(".tab-select")!;
+      tabButton.setAttribute("aria-haspopup", "menu");
+      tabButton.setAttribute("aria-expanded", "false");
+      item.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        tabLayout.openMenu(tab.id, event.clientX, event.clientY);
+      });
+      item.addEventListener("keydown", (event) => {
+        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        event.preventDefault();
+        const rect = tabButton.getBoundingClientRect();
+        tabLayout.openMenu(tab.id, rect.left, rect.bottom + 4);
+      });
       attachTabDragHandler(item, tab.id);
       tabItems.set(tab.id, item);
     }
@@ -712,12 +770,16 @@ function renderTabs(state: ShellSnapshot): void {
     const active = tab.id === displayedActiveTab;
     item.classList.toggle("is-active", active);
     item.classList.toggle("is-unloaded", tab.isUnloaded);
+    item.classList.toggle("is-pinned", tab.pinned);
+    item.classList.toggle("is-split-member", state.splitView?.left === tab.id || state.splitView?.right === tab.id);
+    item.querySelector(".tab-muted")?.toggleAttribute("hidden", !tab.muted && !tab.siteMuted);
     const select = item.querySelector(".tab-select") as HTMLButtonElement;
     const close = item.querySelector(".tab-close") as HTMLButtonElement;
     const favicon = item.querySelector(".tab-favicon") as HTMLImageElement;
     const icon = item.querySelector(".tab-icon") as SVGSVGElement;
     applyTabFaviconOrFallback(favicon, icon, tab);
     select.setAttribute("aria-current", active ? "page" : "false");
+    select.setAttribute("aria-label", [tab.title, tab.pinned && "Pinned", (tab.muted || tab.siteMuted) && "Muted"].filter(Boolean).join(", "));
     const tooltipBase = tab.url ? `${tab.title}\n${tab.url}` : tab.title;
     select.title = tab.isUnloaded ? `${tooltipBase}\n(Sleeping — click to wake)` : tooltipBase;
     close.setAttribute("aria-label", `Close ${tab.title}`);
@@ -726,16 +788,9 @@ function renderTabs(state: ShellSnapshot): void {
     if (label.textContent !== tab.title) label.textContent = tab.title;
   }
 
-  if (latestSnapshot?.activeTab !== state.activeTab) {
+  if (latestSnapshot?.activeTab !== state.activeTab || latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs) {
     const active = tabItems.get(state.activeTab);
-    if (active) {
-      const left = active.offsetLeft;
-      const right = left + active.offsetWidth;
-      if (left < tabStrip.scrollLeft) tabStrip.scrollLeft = left;
-      else if (right > tabStrip.scrollLeft + tabStrip.clientWidth) {
-        tabStrip.scrollLeft = right - tabStrip.clientWidth;
-      }
-    }
+    active?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 }
 
@@ -1630,14 +1685,19 @@ function scrollToPdfPage(pageNum: number): void {
 }
 
 function renderQuickSettingsMenu(state: ShellSnapshot): void {
-  const canZoom = state.activePage.kind === "web";
+  const webPage = state.activePage.kind === "web";
+  const responsive = Boolean(state.inspector?.responsive);
+  const canZoom = webPage && !responsive;
+  menuZoomRow.title = responsive ? "Page zoom pauses in Responsive view." : "";
   const zoomPct = state.activeZoomPercent || 100;
   menuZoomRow.setAttribute("aria-disabled", String(!canZoom));
   zoomValueLabel.textContent = `${zoomPct}%`;
   zoomOutBtn.disabled = !canZoom || zoomPct <= 50;
   zoomInBtn.disabled = !canZoom || zoomPct >= 300;
   zoomResetBtn.disabled = !canZoom || zoomPct === 100;
-  menuInspectBtn.disabled = !canZoom;
+  const inspecting = state.inspector?.tabId === state.activeTab;
+  menuInspectBtn.disabled = !webPage;
+  menuInspectorLabel.textContent = inspecting ? "Close Web Inspector" : "Web Inspector";
 }
 
 let lastPinnedProjectsKey = "";
@@ -2161,6 +2221,9 @@ function resetAddressEditing(state: ShellSnapshot | null): void {
 function render(state: ShellSnapshot): void {
   if (latestSnapshot && state.revision < latestSnapshot.revision) return;
   const changedTab = latestSnapshot !== null && latestSnapshot.activeTab !== state.activeTab;
+  const tabGeometryChanged = !latestSnapshot || state.preferences.verticalTabs !== latestSnapshot.preferences.verticalTabs
+    || state.tabs.length !== latestSnapshot.tabs.length
+    || state.tabs.some((tab, index) => latestSnapshot?.tabs[index]?.id !== tab.id || latestSnapshot.tabs[index].pinned !== tab.pinned);
   const changedWorkspace = latestSnapshot !== null
     && latestSnapshot.activeWorkspaceId !== state.activeWorkspaceId;
   const prevInternal = latestSnapshot ? isInternalPage(latestSnapshot.activePage) : null;
@@ -2170,6 +2233,7 @@ function render(state: ShellSnapshot): void {
   const popupMoved = latestSnapshot?.popupRect.x !== state.popupRect.x;
   const sidebarMoved = latestSnapshot?.sidebarRect.x !== state.sidebarRect.x;
 
+  document.body.dataset.tabLayout = state.preferences.verticalTabs ? "vertical" : "horizontal";
   renderTabs(state);
   if (state.sidebarOpen) {
     renderQuickSites(state.quickSites);
@@ -2192,6 +2256,11 @@ function render(state: ShellSnapshot): void {
   }
 
   document.documentElement.dataset.appearance = state.preferences.appearance;
+  const privateMode = Boolean(state.privateMode);
+  document.body.dataset.private = String(privateMode);
+  privateStart.hidden = !privateMode;
+  privateIndicator.hidden = !privateMode;
+  privateCookieSwitch.setAttribute("aria-checked", String(state.blockThirdPartyCookies ?? true));
   document.body.dataset.newTab = String(state.isNewTab);
   document.body.dataset.internalPage = String(nextInternal);
   document.body.dataset.pageKind = state.activePage.kind;
@@ -2227,6 +2296,7 @@ function render(state: ShellSnapshot): void {
   wallpaperControls.render(
     newTabStage.hidden ? null : state.wallpaper ?? null,
     newTabStage.hidden ? null : state.activeTab,
+    !privateMode,
   );
   qrDialog.render(state.qrDialog ?? null);
 
@@ -2239,6 +2309,7 @@ function render(state: ShellSnapshot): void {
   };
 
   setTriggerState(sidebarToggleBtn, state.activeOverlay === "sidebar");
+  railWorkspacesBtn.setAttribute("aria-expanded", String(state.sidebarOpen));
   setTriggerState(downloadsBtn, state.activeOverlay === "downloads");
   setTriggerState(extensionsBtn, state.activeOverlay === "extensions");
   setTriggerState(menuBtn, state.activeOverlay === "menu");
@@ -2308,6 +2379,7 @@ function render(state: ShellSnapshot): void {
     inlineInputError,
   );
 
+  inspectorControls.render(state.inspector ?? null, state.viewport.width);
   const clampedProgress = Math.max(0, Math.min(1, nav.loadProgress));
   loadProgressBar.style.transform = `scaleX(${isLoading ? Math.max(0.08, clampedProgress) : 0})`;
   loadProgressBar.classList.toggle("is-visible", isLoading);
@@ -2322,6 +2394,8 @@ function render(state: ShellSnapshot): void {
     alignBackdrop();
     syncChromeInput(changedInternal || findVisibilityChanged);
   }
+  tabLayout.render(state, changedWorkspace);
+  if (tabGeometryChanged && !isTabDragging) syncChromeInput();
 }
 
 function focusAndSelectAddress(): void {
@@ -2349,6 +2423,7 @@ async function init(): Promise<void> {
   mountIcons();
   useAddressIconFallback(addressLeadingIcon);
   newTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
+  tabStrip.addEventListener("scroll", () => syncChromeInput(), { passive: true });
   newWorkspaceBtn.addEventListener("click", () => setCreatingWorkspace(true));
   newWorkspaceInput.addEventListener("input", () => {
     newWorkspaceIconPreview.innerHTML = workspaceIconSvg(
@@ -2527,7 +2602,7 @@ async function init(): Promise<void> {
 
   // Outside-click handling inside the unified shell:
   document.addEventListener("pointerdown", (event) => {
-    if (!latestSnapshot || wallpaperControls.isOpen() || qrDialog.isOpen()) return;
+    if (!latestSnapshot || wallpaperControls.isOpen() || qrDialog.isOpen() || tabLayout.surface()) return;
     const target = event.target as HTMLElement | null;
     if (!target) return;
 
@@ -2582,18 +2657,12 @@ async function init(): Promise<void> {
         return;
       }
       const tabNodes = Array.from(tabStrip.querySelectorAll<HTMLElement>(".browser-tab"));
-      let markerX = 4;
-      if (tabNodes.length > 0) {
-        if (insertIndex <= 0) {
-          markerX = Math.max(3, tabNodes[0].offsetLeft);
-        } else if (insertIndex >= tabNodes.length) {
-          const last = tabNodes[tabNodes.length - 1];
-          markerX = last.offsetLeft + last.offsetWidth + 3;
-        } else {
-          markerX = tabNodes[insertIndex].offsetLeft - 3;
-        }
-      }
-      tabDropMarker.style.left = `${Math.round(markerX)}px`;
+      const vertical = latestSnapshot?.preferences.verticalTabs;
+      const start = (node: HTMLElement) => vertical ? node.offsetTop : node.offsetLeft;
+      const size = (node: HTMLElement) => vertical ? node.offsetHeight : node.offsetWidth;
+      const node = tabNodes[Math.min(insertIndex, tabNodes.length - 1)];
+      const marker = node ? start(node) + (insertIndex >= tabNodes.length ? size(node) + 1 : -2) : 4;
+      tabDropMarker.style.setProperty("--drop-marker-offset", `${Math.max(2, marker)}px`);
       tabDropMarker.hidden = false;
       tabDetachIndicator.textContent = "Drop tab here";
       tabDetachIndicator.hidden = false;
@@ -2627,6 +2696,7 @@ async function init(): Promise<void> {
   });
 
   await currentWebview.listen<FocusDirective>("shell:focus", (event) => {
+    if (tabLayout.surface()) return;
     switch (event.payload.target) {
       case "sidebar-toggle":
         sidebarToggleBtn.focus();
@@ -2662,11 +2732,33 @@ async function init(): Promise<void> {
   });
 
   sidebarToggleBtn.addEventListener("click", () => void triggerOverlay("sidebar"));
+  railWorkspacesBtn.addEventListener("click", () => void triggerOverlay("sidebar"));
+  document.querySelector("#rail-address")!.addEventListener("click", () => void runTabAction({ kind: "focus-address" }));
   downloadsBtn.addEventListener("click", () => void triggerOverlay("downloads"));
   extensionsBtn.addEventListener("click", () => void triggerOverlay("extensions"));
   menuBtn.addEventListener("click", () => void triggerOverlay("menu"));
 
   // Quick Settings dropdown actions (M3)
+  menuPrivateBtn.addEventListener("click", () => {
+    void invoke("window_action", { action: "new-private" }).catch(console.error);
+  });
+
+  privateCookieSwitch.addEventListener("click", async () => {
+    const blocked = privateCookieSwitch.getAttribute("aria-checked") === "true";
+    privateCookieSwitch.disabled = true;
+    privateCookieStatus.hidden = true;
+    try {
+      await invoke("window_action", {
+        action: blocked ? "allow-private-third-party-cookies" : "block-private-third-party-cookies",
+      });
+    } catch {
+      privateCookieStatus.textContent = "Couldn’t change the cookie setting. Try again.";
+      privateCookieStatus.hidden = false;
+    } finally {
+      privateCookieSwitch.disabled = false;
+    }
+  });
+
   menuNewTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
   menuDownloadsBtn.addEventListener("click", () => void triggerOverlay("downloads"));
   menuHistoryBtn.addEventListener("click", async () => {
@@ -2676,14 +2768,7 @@ async function init(): Promise<void> {
   zoomOutBtn.addEventListener("click", () => void runZoom("out"));
   zoomResetBtn.addEventListener("click", () => void runZoom("reset"));
   zoomInBtn.addEventListener("click", () => void runZoom("in"));
-  menuInspectBtn.addEventListener("click", async () => {
-    try {
-      const next = await invoke<ShellSnapshot>("inspect_active_page");
-      render(next);
-    } catch (error) {
-      console.warn("inspect_active_page failed:", error);
-    }
-  });
+  menuInspectBtn.addEventListener("click", inspectorControls.toggleInspector);
   menuSettingsBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("open_settings_tab");
     render(next);
@@ -2917,7 +3002,7 @@ async function init(): Promise<void> {
   });
 
   window.addEventListener("keydown", async (event) => {
-    if (wallpaperControls.isOpen() || qrDialog.isOpen()) return;
+    if (wallpaperControls.isOpen() || qrDialog.isOpen() || tabLayout.surface()) return;
     const activeTag = document.activeElement?.tagName;
     const isTypingInInput = activeTag === "INPUT" || activeTag === "TEXTAREA";
 
@@ -2943,6 +3028,12 @@ async function init(): Promise<void> {
     }
     lastShellSlashTapMs = 0;
 
+    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
+      event.preventDefault();
+      void invoke("window_action", { action: "new-private" }).catch(console.error);
+      return;
+    }
+
     if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
       event.preventDefault();
       void runTabAction({ kind: "reopen-closed" });
@@ -2951,8 +3042,7 @@ async function init(): Promise<void> {
 
     if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h") {
       event.preventDefault();
-      const next = await invoke<ShellSnapshot>("open_history_tab");
-      render(next);
+      if (!latestSnapshot?.privateMode) render(await invoke<ShellSnapshot>("open_history_tab"));
       return;
     }
 
@@ -2965,8 +3055,7 @@ async function init(): Promise<void> {
 
     if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key === ",") {
       event.preventDefault();
-      const next = await invoke<ShellSnapshot>("open_settings_tab");
-      render(next);
+      if (!latestSnapshot?.privateMode) render(await invoke<ShellSnapshot>("open_settings_tab"));
       return;
     }
 
@@ -2993,11 +3082,8 @@ async function init(): Promise<void> {
       (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "i")
     ) {
       event.preventDefault();
-      try {
-        const next = await invoke<ShellSnapshot>("inspect_active_page");
-        render(next);
-      } catch {
-        // Ignore on internal pages
+      if (latestSnapshot?.activePage.kind === "web") {
+        inspectorControls.toggleInspector();
       }
       return;
     }

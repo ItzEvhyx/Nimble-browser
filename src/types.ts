@@ -58,6 +58,7 @@ export interface UserPreferences {
   startup: StartupPreference;
   downloadBehavior: DownloadBehavior;
   downloadDir: string | null;
+  verticalTabs: boolean;
 }
 
 export interface HistoryEntry {
@@ -180,9 +181,15 @@ export interface BrowserTab {
   faviconDataUrl: string | null;
   isLoading: boolean;
   isUnloaded: boolean;
+  pinned: boolean;
+  muted: boolean;
+  siteMuted: boolean;
+  committedUrl: string | null;
 }
 
 export interface ShellSnapshot {
+  privateMode?: boolean;
+  blockThirdPartyCookies?: boolean;
   revision: number;
   toolsVisible: boolean;
   toolsSurfaceVisible: boolean;
@@ -215,8 +222,41 @@ export interface ShellSnapshot {
   aggregateDownloadProgress: number;
   wallpaper: WallpaperState;
   qrDialog: LinkQrDialogState | null;
+  splitView: { left: number; right: number; ratio: number } | null;
+  inspector: InspectorSnapshot | null;
 }
+
+export interface ResponsiveViewport {
+  width: number;
+  height: number;
+}
+
+export interface InspectorSnapshot {
+  tabId: number;
+  docked: boolean;
+  dockRect: LogicalRect | null;
+  dividerRect: LogicalRect | null;
+  controlsRect: LogicalRect | null;
+  responsive: ResponsiveViewport | null;
+  scrollable: boolean;
+}
+
+export type InspectorAction =
+  | { kind: "toggle" | "close" | "toggle-responsive" | "rotate" }
+  | { kind: "resize-dock"; width: number }
+  | ({ kind: "set-viewport" } & ResponsiveViewport);
 
 export interface FocusDirective {
   target: string;
 }
+
+
+export type TabAction =
+  | { kind: "new" | "reopen-closed" | "toggle-vertical" | "focus-address" }
+  | { kind: "select" | "close" | "new-after" | "move-to-new-window" | "duplicate"
+    | "toggle-pin" | "toggle-mute-tab" | "toggle-mute-site" | "close-duplicates"
+    | "close-others" | "separate-split"; id: number }
+  | { kind: "split"; id: number; partner: number | null }
+  | { kind: "resize-split"; ratio: number }
+  | { kind: "reorder"; id: number; toIndex: number }
+  | { kind: "detach"; id: number; side: DetachSide };

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::inspector::{DEFAULT_INSPECTOR_DOCK_WIDTH, clamp_preferred_dock_width};
 use crate::navigation::SearchProvider;
 
 const PREFERENCES_VERSION: u32 = 1;
@@ -85,10 +86,20 @@ pub struct UserPreferences {
     pub download_behavior: DownloadBehavior,
     #[serde(default)]
     pub download_dir: Option<String>,
+    #[serde(default)]
+    pub vertical_tabs: bool,
+    #[serde(default)]
+    pub muted_origins: Vec<String>,
+    #[serde(default = "default_inspector_dock_width")]
+    pub inspector_dock_width: u32,
 }
 
 fn default_version() -> u32 {
     PREFERENCES_VERSION
+}
+
+fn default_inspector_dock_width() -> u32 {
+    DEFAULT_INSPECTOR_DOCK_WIDTH
 }
 
 impl Default for UserPreferences {
@@ -100,6 +111,9 @@ impl Default for UserPreferences {
             startup: StartupPreference::default(),
             download_behavior: DownloadBehavior::default(),
             download_dir: None,
+            vertical_tabs: false,
+            muted_origins: Vec::new(),
+            inspector_dock_width: DEFAULT_INSPECTOR_DOCK_WIDTH,
         }
     }
 }
@@ -125,6 +139,11 @@ impl UserPreferences {
         };
         prefs.version = PREFERENCES_VERSION;
         prefs.download_dir = sanitize_download_dir(prefs.download_dir.as_deref());
+        prefs
+            .muted_origins
+            .retain(|origin| crate::tab_layout::site_origin(origin).as_ref() == Some(origin));
+        prefs.inspector_dock_width =
+            clamp_preferred_dock_width(f64::from(prefs.inspector_dock_width));
         prefs
     }
 
@@ -278,6 +297,7 @@ mod tests {
                 download_dir: Some(custom_dl_dir.to_string_lossy().to_string()),
             })
             .expect("valid preferences update");
+        prefs.inspector_dock_width = clamp_preferred_dock_width(512.4);
         prefs.save_to_path(&prefs_path).expect("save preferences");
 
         let reloaded = UserPreferences::load_from_path(&prefs_path);
@@ -285,6 +305,7 @@ mod tests {
         assert_eq!(reloaded.appearance, AppearanceMode::Light);
         assert_eq!(reloaded.startup, StartupPreference::NewTab);
         assert_eq!(reloaded.download_behavior, DownloadBehavior::AutoSave);
+        assert_eq!(reloaded.inspector_dock_width, 512);
         assert_eq!(
             reloaded.download_dir.as_deref(),
             Some(custom_dl_dir.to_string_lossy().as_ref())

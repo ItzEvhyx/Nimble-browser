@@ -71,9 +71,17 @@ fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
         max_bottom = max_bottom.max(shell.popup_rect.y + shell.popup_rect.height);
     }
     let height = max_bottom.min(shell.viewport.height.round().max(1.0));
+    let content = shell
+        .inspector
+        .as_ref()
+        .filter(|insp| insp.tab_id == shell.active_tab && insp.responsive.is_some())
+        .map_or_else(
+            || shell.tab_bounds(shell.active_tab),
+            |insp| insp.stage_rect,
+        );
     Some(BackdropTarget {
         tab_id: shell.active_tab,
-        content: shell.content_rect,
+        content,
         surface: LogicalRect {
             x: 0.0,
             y: 0.0,

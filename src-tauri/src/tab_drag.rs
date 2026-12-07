@@ -27,6 +27,10 @@ pub struct TabDragPayload {
     pub pdf_path: Option<String>,
     #[serde(default)]
     pub favicon_data_url: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,7 +100,7 @@ impl TabDragPayload {
                     return None;
                 }
             }
-            "new-tab" => {
+            "new-tab" | "private-tab" => {
                 payload.url.clear();
                 payload.pdf_path = None;
                 payload.title = "New tab".to_string();
@@ -106,6 +110,12 @@ impl TabDragPayload {
 
         Some(payload)
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TabDropSlot {
+    pub index: usize,
+    pub midpoint: f64,
 }
 
 /// Maps a drop X coordinate over a window's tab bar into an insertion index in `0..=tab_count`.
@@ -625,11 +635,59 @@ pub mod linux {
         Ok(true)
     }
 
+    fn drop_index(app: &AppHandle, win: &str, x: i32, y: i32, on_chrome: bool) -> usize {
+        let state = app.state::<ShellState>();
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let Some(inner) = browser.windows.get(win) else {
+            return 0;
+        };
+        let count = inner.snapshot.tabs.len();
+        let vertical = inner.snapshot.preferences.vertical_tabs;
+        if vertical && (!on_chrome || f64::from(x) > inner.snapshot.content_rect.x) {
+            return count;
+        }
+        if on_chrome && !inner.tab_drop_slots.is_empty() {
+            let coordinate = f64::from(if vertical { y } else { x });
+            return inner
+                .tab_drop_slots
+                .iter()
+                .find(|slot| coordinate < slot.midpoint)
+                .map_or_else(
+                    || {
+                        inner
+                            .tab_drop_slots
+                            .last()
+                            .map_or(count, |slot| slot.index + 1)
+                    },
+                    |slot| slot.index,
+                )
+                .min(count);
+        }
+        if vertical {
+            count
+        } else {
+            compute_drop_tab_index(f64::from(x), count)
+        }
+    }
+
+    fn over_tab_strip(app: &AppHandle, win: &str, x: i32, y: i32) -> bool {
+        app.state::<ShellState>()
+            .snapshot_for(win)
+            .is_some_and(|snapshot| {
+                if snapshot.preferences.vertical_tabs {
+                    f64::from(x) < snapshot.content_rect.x
+                } else {
+                    y <= 52
+                }
+            })
+    }
+
     fn handle_received_tab_drop(
         app: &AppHandle,
         target_win: &str,
         ctx: &gdk::DragContext,
-        x: i32,
+        position: (i32, i32),
+        on_chrome: bool,
         selection: &gtk::SelectionData,
         time: u32,
     ) {
@@ -641,13 +699,21 @@ pub mod linux {
             ctx.drag_finish(false, false, time);
             return;
         };
-        let tab_count = app
-            .state::<ShellState>()
-            .snapshot_for(target_win)
-            .map_or(0, |s| s.tabs.len());
-        let insert_index = compute_drop_tab_index(f64::from(x), tab_count);
+        let insert_index = drop_index(app, target_win, position.0, position.1, on_chrome);
 
         if payload.source_pid == process::id() {
+            let payload = ACTIVE_DRAG.with(|cell| {
+                let active = cell.borrow();
+                let dragged = &active.as_ref()?.payload;
+                (ctx.drag_get_source_widget().is_some()
+                    && dragged.source_window == payload.source_window
+                    && dragged.tab_id == payload.tab_id)
+                    .then(|| dragged.clone())
+            });
+            let Some(payload) = payload else {
+                ctx.drag_finish(false, false, time);
+                return;
+            };
             if payload.source_window == target_win {
                 ACTIVE_DRAG.with(|cell| {
                     if let Some(active) = cell.borrow_mut().as_mut() {
@@ -673,7 +739,8 @@ pub mod linux {
                 ctx.drag_finish(ok, false, time);
             }
         } else {
-            let ok = crate::adopt_transferred_tab(app, target_win, payload, insert_index).is_ok();
+            let ok = payload.page_kind != "private-tab"
+                && crate::adopt_transferred_tab(app, target_win, payload, insert_index).is_ok();
             ctx.drag_finish(ok, ok, time);
         }
     }
@@ -715,8 +782,6 @@ pub mod linux {
             gtk::TargetEntry::new(NIMBLE_TAB_MIME, gtk::TargetFlags::empty(), TAB_DRAG_INFO);
         topbar_widget.drag_dest_set(gtk::DestDefaults::empty(), &[target], gdk::DragAction::MOVE);
 
-        const TAB_STRIP_DROP_MAX_Y: i32 = 52;
-
         {
             let app_h = app.clone();
             let w = win_label.clone();
@@ -734,7 +799,7 @@ pub mod linux {
                         false
                     }
                 });
-                if is_source_window && y > TAB_STRIP_DROP_MAX_Y {
+                if is_source_window && !over_tab_strip(&app_h, &w, x, y) {
                     emit_drop_target(&app_h, &w, false, None);
                     let has_peer = crate::has_other_browser_window(&app_h, &w);
                     if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
@@ -752,11 +817,7 @@ pub mod linux {
                 }
                 emit_tear_preview(&app_h, &w, None);
                 ctx.drag_status(gdk::DragAction::MOVE, time);
-                let tab_count = app_h
-                    .state::<ShellState>()
-                    .snapshot_for(&w)
-                    .map_or(0, |s| s.tabs.len());
-                let insert_index = compute_drop_tab_index(f64::from(x), tab_count);
+                let insert_index = drop_index(&app_h, &w, x, y, true);
                 emit_drop_target(&app_h, &w, true, Some(insert_index));
                 true
             });
@@ -771,8 +832,9 @@ pub mod linux {
         }
 
         {
+            let app_h = app.clone();
             let w = win_label.clone();
-            topbar_widget.connect_drag_drop(move |widget, ctx, _x, y, time| {
+            topbar_widget.connect_drag_drop(move |widget, ctx, x, y, time| {
                 if !context_has_nimble_tab(ctx) {
                     return false;
                 }
@@ -781,7 +843,7 @@ pub mod linux {
                         .as_ref()
                         .is_some_and(|active| active.source_window == w)
                 });
-                if is_source_window && y > TAB_STRIP_DROP_MAX_Y {
+                if is_source_window && !over_tab_strip(&app_h, &w, x, y) {
                     return false;
                 }
                 widget.drag_get_data(ctx, &nimble_tab_atom(), time);
@@ -793,20 +855,36 @@ pub mod linux {
             let app_h = app.clone();
             let w = win_label.clone();
             topbar_widget.connect_drag_data_received(
-                move |_widget, ctx, x, _y, selection, _info, time| {
-                    handle_received_tab_drop(&app_h, &w, ctx, x, selection, time);
+                move |_widget, ctx, x, y, selection, _info, time| {
+                    handle_received_tab_drop(&app_h, &w, ctx, (x, y), true, selection, time);
                 },
             );
         }
 
-        topbar_widget.connect_drag_data_get(|_widget, _ctx, selection, _info, _time| {
+        let app_for_drag_data = app.clone();
+        topbar_widget.connect_drag_data_get(move |_widget, _ctx, selection, _info, _time| {
             if selection.target() != nimble_tab_atom() {
                 return;
             }
             ACTIVE_DRAG.with(|cell| {
-                if let Some(active) = cell.borrow().as_ref()
-                    && let Ok(bytes) = active.payload.to_json_bytes()
-                {
+                let active = cell.borrow();
+                let Some(active) = active.as_ref() else {
+                    return;
+                };
+                let state = app_for_drag_data.state::<ShellState>();
+                let Ok(profile) = state.profile_for(&active.payload.source_window) else {
+                    return;
+                };
+                let mut payload = active.payload.clone();
+                if profile.is_some() {
+                    // Native drag data is visible outside Nimble. Send only an in-process reference.
+                    payload.title.clear();
+                    payload.url.clear();
+                    payload.page_kind = "private-tab".to_string();
+                    payload.pdf_path = None;
+                    payload.favicon_data_url = None;
+                }
+                if let Ok(bytes) = payload.to_json_bytes() {
                     selection.set(&nimble_tab_atom(), 8, &bytes);
                 }
             });
@@ -909,11 +987,7 @@ pub mod linux {
                     return true;
                 }
                 ctx.drag_status(gdk::DragAction::MOVE, time);
-                let tab_count = app_h
-                    .state::<ShellState>()
-                    .snapshot_for(&w)
-                    .map_or(0, |s| s.tabs.len());
-                let insert_index = compute_drop_tab_index(f64::from(x), tab_count);
+                let insert_index = drop_index(&app_h, &w, x, 0, false);
                 emit_drop_target(&app_h, &w, true, Some(insert_index));
                 true
             });
@@ -950,8 +1024,8 @@ pub mod linux {
             let app_h = app.clone();
             let w = win_label;
             content_wv.connect_drag_data_received(
-                move |_widget, ctx, x, _y, selection, _info, time| {
-                    handle_received_tab_drop(&app_h, &w, ctx, x, selection, time);
+                move |_widget, ctx, x, y, selection, _info, time| {
+                    handle_received_tab_drop(&app_h, &w, ctx, (x, y), false, selection, time);
                 },
             );
         }
@@ -965,6 +1039,8 @@ mod tests {
     #[test]
     fn roundtrips_and_sanitizes_cross_window_tab_drag_payloads() {
         let payload = TabDragPayload {
+            pinned: false,
+            muted: false,
             source_pid: 4242,
             source_window: "secondary".to_string(),
             tab_id: 7,

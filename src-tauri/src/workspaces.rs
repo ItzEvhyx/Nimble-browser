@@ -487,6 +487,8 @@ mod tests {
 
     fn web_tab(title: &str, url: &str) -> PersistedTab {
         PersistedTab {
+            pinned: false,
+            muted: false,
             title: title.to_string(),
             url: url.to_string(),
             page_kind: "web".to_string(),

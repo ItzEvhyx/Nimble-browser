@@ -21,6 +21,48 @@
           <p class="new-tab-hint">Double-press / or Super to toggle browser tools</p>
         </div>
       </main>
+      <main id="private-start" class="private-start" aria-labelledby="private-title" hidden>
+        <div class="private-welcome">
+          <header class="private-intro">
+            <img class="private-mark" src="/src/assets/brand/nimble-incognito-mark.png" width="120" height="120" alt="" />
+            <h1 id="private-title">You’re browsing privately</h1>
+            <p>Nimble keeps activity in this session separate from your regular browsing. Files you download stay on this device.</p>
+          </header>
+          <div class="private-disclosures">
+            <section aria-labelledby="private-cleared-title">
+              <h2 id="private-cleared-title">Cleared when all private windows close</h2>
+              <ul>
+                <li>Browsing history</li>
+                <li>Cookies and other site data</li>
+                <li>Information entered in forms</li>
+              </ul>
+            </section>
+            <section aria-labelledby="private-visible-title">
+              <h2 id="private-visible-title">Who can still see your activity</h2>
+              <ul>
+                <li>Websites you visit</li>
+                <li>Your employer or school</li>
+                <li>Your internet service provider</li>
+              </ul>
+            </section>
+          </div>
+          <div class="private-cookie-setting">
+            <div>
+              <label for="private-cookie-switch">Block third-party cookies</label>
+              <p id="private-cookie-description">Helps limit tracking across websites. Some sign-ins or embedded content may stop working.</p>
+            </div>
+            <button id="private-cookie-switch" class="private-cookie-switch" type="button" role="switch"
+              aria-label="Block third-party cookies" aria-describedby="private-cookie-description" aria-checked="true">
+              <span aria-hidden="true"></span>
+            </button>
+            <p id="private-cookie-status" class="private-cookie-status" role="status" hidden></p>
+          </div>
+          <details class="private-more">
+            <summary>Learn more about private sessions</summary>
+            <p>Private windows share site data. If you sign in to a website in one private window, that sign-in is available in the others.</p>
+          </details>
+        </div>
+      </main>
       <button class="wallpaper-trigger" id="btn-choose-wallpaper" type="button" aria-haspopup="dialog" aria-controls="wallpaper-dialog" aria-expanded="false" aria-label="Choose wallpaper" hidden>
         <span class="wallpaper-trigger-icon" aria-hidden="true"></span>
         Wallpaper
@@ -319,11 +361,24 @@
 
     <header class="tab-bar" aria-label="Browser tabs and window controls">
       <span class="tab-brand-mark" role="img" aria-label="Nimble"></span>
+      <span id="private-indicator" class="private-indicator" aria-label="Private window" title="Private window" hidden>
+        <img src="/src/assets/brand/nimble-incognito-mark.png" width="18" height="18" alt="" />
+        <span>Private</span>
+      </span>
+      <div class="rail-controls" aria-label="Tab rail tools">
+        <button id="rail-workspaces" type="button" aria-label="Toggle workspace panel" aria-expanded="false" aria-controls="nimble-sidebar-drawer" title="Workspaces">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M9 5v14"/></svg>
+        </button>
+        <button id="rail-address" class="rail-address" type="button" aria-label="Open address bar">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4" stroke-linecap="round"/></svg>
+          <span id="rail-address-label">Search or enter a URL</span>
+        </button>
+      </div>
       <div id="tab-strip" class="tab-strip" role="list" aria-label="Open tabs">
         <div id="tab-drop-marker" class="tab-drop-marker" hidden aria-hidden="true"></div>
       </div>
       <button id="btn-new-tab" class="chrome-button add-tab" type="button"
-        aria-label="New tab" title="New tab (Ctrl+T)"></button>
+        aria-label="New tab" title="New tab (Ctrl+T)"><span>New tab</span></button>
       <div id="window-drag" class="window-drag"></div>
       <div id="tab-detach-indicator" class="tab-detach-indicator" hidden aria-live="polite"></div>
       <div id="workspace-status" class="workspace-status" role="status">
@@ -332,6 +387,20 @@
           <path d="m5 8 2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
         <span id="workspace-status-message"></span>
+      </div>
+      <div id="inspector-header-controls" class="inspector-header-controls" role="group" aria-label="Web Inspector controls" hidden>
+        <button id="btn-responsive-view" class="inspector-button inspector-device-toggle" type="button" aria-controls="responsive-controls" aria-pressed="false" aria-label="Responsive view" title="Responsive view">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3M5 20h4"/>
+            <rect x="12" y="9" width="10" height="12" rx="2"/><path d="M16.5 18h1"/>
+          </svg>
+          <span>Responsive</span>
+        </button>
+        <button id="btn-close-inspector" class="inspector-button" type="button" aria-label="Close Web Inspector" title="Close Web Inspector (F12)">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="m4 4 8 8m0-8-8 8"/>
+          </svg>
+        </button>
       </div>
       <div class="window-controls" role="group" aria-label="Window controls">
         <button class="chrome-button window-button" data-window-action="minimize" type="button"
@@ -353,6 +422,7 @@
             </svg>
           </span>
           <span class="tab-title"></span>
+          <svg class="tab-muted" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true" hidden><path d="M4 9h4l5-4v14l-5-4H4zM16 10l4 4m0-4-4 4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <button class="chrome-button tab-close" type="button"></button>
       </div>
@@ -701,6 +771,13 @@
             </span>
             <span class="shortcut-hint">Ctrl+T</span>
           </button>
+          <button id="btn-menu-private" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+N">
+            <span class="menu-item-left">
+              <img src="/src/assets/brand/nimble-incognito-mark.png" class="private-menu-icon" width="16" height="16" alt="" />
+              <span>New private window</span>
+            </span>
+            <span class="shortcut-hint">Ctrl+Shift+N</span>
+          </button>
           <button id="btn-menu-downloads" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
               <img id="icon-menu-download" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
@@ -731,12 +808,12 @@
             </div>
           </div>
           <div class="menu-divider" role="separator"></div>
-          <button id="btn-menu-inspect" class="menu-item" type="button" role="menuitem">
+          <button id="btn-menu-inspect" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="F12 Control+Shift+I">
             <span class="menu-item-left">
               <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path fill-rule="evenodd" d="M8.7 6.3a1 1 0 0 1 0 1.4L4.42 12l4.29 4.3a1 1 0 0 1-1.42 1.4l-5-5a1 1 0 0 1 0-1.4l5-5a1 1 0 0 1 1.42 0Zm6.6 0a1 1 0 0 1 1.4 0l5 5a1 1 0 0 1 0 1.4l-5 5a1 1 0 1 1-1.4-1.4L19.58 12l-4.29-4.3a1 1 0 0 1 0-1.4Zm-1.95-1.25a1 1 0 0 1 .6 1.28l-3.4 12a1 1 0 1 1-1.92-.55l3.4-12a1 1 0 0 1 1.32-.73Z" clip-rule="evenodd" />
               </svg>
-              <span>Inspect</span>
+              <span id="menu-inspector-label">Web Inspector</span>
             </span>
             <span class="shortcut-hint">F12</span>
           </button>
@@ -864,6 +941,52 @@
       </section>
       <p id="wallpaper-status" class="nimble-dialog-status" role="status" hidden></p>
     </dialog>
+
+    <div id="tab-menu-layer" class="tab-menu-layer" hidden>
+      <div id="tab-context-menu" class="tab-context-menu" role="menu" aria-label="Tab actions"></div>
+    </div>
+    <dialog id="vertical-tabs-prompt" class="nimble-dialog vertical-tabs-prompt" aria-labelledby="vertical-tabs-title" aria-describedby="vertical-tabs-copy">
+      <svg width="44" height="44" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="7.5" width="35" height="29" rx="5"/><path d="M17 8v28M9 15h4m-4 6h4m-4 6h4" stroke-linecap="round"/></svg>
+      <h2 id="vertical-tabs-title">Switch to vertical tabs?</h2>
+      <p id="vertical-tabs-copy">With 10 or more tabs open, a left-side list gives titles more room.</p>
+      <div class="vertical-tabs-actions">
+        <button id="keep-horizontal-tabs" class="nimble-dialog-action" type="button" autofocus>Keep horizontal</button>
+        <button id="use-vertical-tabs" class="nimble-dialog-action vertical-tabs-confirm" type="button">Use vertical tabs</button>
+      </div>
+    </dialog>
+    <div id="inspector-divider" class="inspector-divider" role="separator" aria-label="Web Inspector width" aria-orientation="vertical" tabindex="0" hidden></div>
+    <section id="responsive-controls" class="responsive-controls" aria-label="Responsive viewport" hidden>
+      <div class="responsive-toolbar">
+        <div class="responsive-preset">
+          <select id="responsive-preset" aria-label="Viewport preset">
+            <option value="custom" disabled>Custom</option>
+          </select>
+        </div>
+        <form id="responsive-size" class="responsive-size" aria-label="Viewport dimensions">
+          <input id="responsive-width" type="number" required min="160" max="4096" step="1" inputmode="numeric" aria-label="Viewport width in CSS pixels" title="Width in CSS pixels" />
+          <span aria-hidden="true">×</span>
+          <input id="responsive-height" type="number" required min="160" max="4096" step="1" inputmode="numeric" aria-label="Viewport height in CSS pixels" title="Height in CSS pixels" />
+          <span class="responsive-unit" aria-hidden="true">CSS px</span>
+          <button id="btn-responsive-apply" class="inspector-button" type="submit" aria-label="Apply viewport dimensions" title="Apply dimensions" hidden>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m3.5 8 3 3 6-6"/>
+            </svg>
+          </button>
+        </form>
+        <span id="responsive-scroll-hint" class="responsive-unit" title="Scroll to see the full viewport at 1:1 scale" hidden>1:1 scroll</span>
+        <button id="btn-rotate-viewport" class="inspector-button responsive-rotate" type="button" aria-label="Rotate viewport" title="Rotate viewport">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15.5 9a5.7 5.7 0 1 0-1.2 4.8M15.6 5.4V9h-3.7"/>
+          </svg>
+        </button>
+      </div>
+    </section>
+    <p id="inspector-status" class="inspector-status" role="status" hidden></p>
+    <div id="split-divider" role="separator" aria-orientation="vertical" aria-label="Resize split view" tabindex="0" hidden></div>
+    <div id="split-blank-pane" hidden>
+      <button id="focus-blank-pane" type="button">Open a website in this pane</button>
+    </div>
+    <p id="tab-action-error" class="tab-action-error" role="status" hidden></p>
 
     <dialog id="qr-dialog" class="nimble-dialog qr-dialog" aria-labelledby="qr-dialog-title" aria-describedby="qr-dialog-destination">
       <header class="nimble-dialog-heading">

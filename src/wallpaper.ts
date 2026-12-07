@@ -298,14 +298,14 @@ export function createWallpaperControls(
 
   return {
     isOpen: () => dialog.open,
-    render(next: WallpaperState | null, tabId: number | null): void {
+    render(next: WallpaperState | null, tabId: number | null, allowPicker = true): void {
       if (tabId !== activeTabId) closePicker(false);
       activeTabId = tabId;
       const wasOnNewTab = state !== null;
       state = next;
-      trigger.hidden = !state;
+      trigger.hidden = !state || !allowPicker;
       if (state) {
-        renderPicker();
+        if (allowPicker) renderPicker();
         void updateBackground();
       } else if (wasOnNewTab) {
         closePicker(false);

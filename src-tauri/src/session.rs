@@ -20,6 +20,10 @@ pub struct PersistedTab {
     pub pdf_path: Option<String>,
     #[serde(default)]
     pub favicon_data_url: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl PersistedTab {
@@ -30,6 +34,8 @@ impl PersistedTab {
             page_kind: "new-tab".to_string(),
             pdf_path: None,
             favicon_data_url: None,
+            pinned: false,
+            muted: false,
         }
     }
 
@@ -89,6 +95,8 @@ impl PersistedSession {
             .collect();
         if sanitized.is_empty() {
             sanitized.push(PersistedTab {
+                pinned: false,
+                muted: false,
                 title: "New tab".to_string(),
                 url: String::new(),
                 page_kind: "new-tab".to_string(),
@@ -197,6 +205,8 @@ mod tests {
 
     fn web_tab(title: &str, url: &str) -> PersistedTab {
         PersistedTab {
+            pinned: false,
+            muted: false,
             title: title.to_string(),
             url: url.to_string(),
             page_kind: "web".to_string(),
@@ -207,12 +217,33 @@ mod tests {
 
     fn new_tab() -> PersistedTab {
         PersistedTab {
+            pinned: false,
+            muted: false,
             title: "New tab".to_string(),
             url: String::new(),
             page_kind: "new-tab".to_string(),
             pdf_path: None,
             favicon_data_url: None,
         }
+    }
+
+    #[test]
+    fn old_session_tabs_default_to_unpinned_and_unmuted() {
+        let tab: PersistedTab = serde_json::from_str(
+            r#"{"title":"Website","url":"https://example.com","pageKind":"web"}"#,
+        )
+        .unwrap();
+        assert!(!tab.pinned && !tab.muted);
+        let updated = PersistedTab {
+            pinned: true,
+            muted: true,
+            ..tab
+        };
+        assert_eq!(
+            serde_json::from_value::<PersistedTab>(serde_json::to_value(&updated).unwrap())
+                .unwrap(),
+            updated
+        );
     }
 
     #[test]
@@ -228,6 +259,8 @@ mod tests {
         assert!(stack.push(web_tab("Local Dev", "http://127.0.0.1:5173/"), 1));
         assert!(stack.push(
             PersistedTab {
+                pinned: false,
+                muted: false,
                 title: "Downloads".to_string(),
                 url: String::new(),
                 page_kind: "downloads".to_string(),

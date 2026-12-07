@@ -29,16 +29,18 @@ fn recording_callbacks(log: Rc<RefCell<Vec<&'static str>>>) -> LinkMenuCallbacks
     let l2 = Rc::clone(&log);
     let l3 = Rc::clone(&log);
     let l4 = Rc::clone(&log);
+    let private = Rc::clone(&log);
     LinkMenuCallbacks {
         open_in_new_tab: Box::new(move || l1.borrow_mut().push("new-tab")),
         open_in_new_window: Box::new(move || l2.borrow_mut().push("new-window")),
+        open_in_private_window: Box::new(move || private.borrow_mut().push("private-window")),
         copy_link_address: Box::new(move || l3.borrow_mut().push("copy-link")),
         create_qr: Box::new(move || l4.borrow_mut().push("create-qr")),
     }
 }
 
 #[test]
-fn verifies_native_gtk_link_menu_order_disabled_private_and_preserved_actions() {
+fn verifies_native_gtk_link_menu_order_enabled_private_and_preserved_actions() {
     assert_eq!(
         LINK_CONTEXT_MENU_LABELS,
         [
@@ -100,10 +102,10 @@ fn verifies_native_gtk_link_menu_order_disabled_private_and_preserved_actions() 
         ]
     );
 
-    // 3rd item ("Open in private window") MUST be visible and disabled.
+    // All link actions, including the private window action, are enabled.
     assert!(items[0].gaction().unwrap().is_enabled());
     assert!(items[1].gaction().unwrap().is_enabled());
-    assert!(!items[2].gaction().unwrap().is_enabled());
+    assert!(items[2].gaction().unwrap().is_enabled());
     assert!(items[3].gaction().unwrap().is_enabled());
     assert!(items[4].gaction().unwrap().is_enabled());
 
@@ -120,7 +122,7 @@ fn verifies_native_gtk_link_menu_order_disabled_private_and_preserved_actions() 
         ));
     }
 
-    // Activating each enabled item dispatches its exact handler; disabled private item does not.
+    // Each link action dispatches its own handler.
     items[0].gaction().unwrap().activate(None);
     items[1].gaction().unwrap().activate(None);
     items[2].gaction().unwrap().activate(None);
@@ -128,7 +130,13 @@ fn verifies_native_gtk_link_menu_order_disabled_private_and_preserved_actions() 
     items[4].gaction().unwrap().activate(None);
     assert_eq!(
         *calls.borrow(),
-        vec!["new-tab", "new-window", "copy-link", "create-qr"]
+        vec![
+            "new-tab",
+            "new-window",
+            "private-window",
+            "copy-link",
+            "create-qr"
+        ]
     );
 
     // 2. Linked image: keeps image actions below a separator after the 5 link items, plus Inspect.

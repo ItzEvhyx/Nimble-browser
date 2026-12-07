@@ -197,14 +197,18 @@ pub struct WallpaperStore {
 }
 
 impl WallpaperStore {
-    pub fn load_from_dir(root_dir: PathBuf) -> Self {
-        let mut store = Self {
+    pub(crate) fn with_defaults(root_dir: PathBuf) -> Self {
+        Self {
             root_dir,
             mode: WallpaperMode::Defaults,
             selected_custom_id: None,
             recent_uploads: Vec::new(),
             default_thumb_cache: HashMap::new(),
-        };
+        }
+    }
+
+    pub fn load_from_dir(root_dir: PathBuf) -> Self {
+        let mut store = Self::with_defaults(root_dir);
 
         let manifest_path = store.manifest_path();
         let Ok(raw) = fs::read_to_string(&manifest_path) else {

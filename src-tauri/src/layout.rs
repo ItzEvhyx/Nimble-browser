@@ -153,7 +153,7 @@ pub fn compute_popup_rect(
             extensions_right - extensions_width - gap * 2.0 - 1.0 - TOOLBAR_BUTTON_SIZE / 2.0,
         ),
         ActiveOverlay::Extensions => (260.0, 170.0, extensions_right - extensions_width / 2.0),
-        ActiveOverlay::Menu => (230.0, 268.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
+        ActiveOverlay::Menu => (250.0, 300.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
         ActiveOverlay::Sidebar => return compute_sidebar_rect(viewport_width, viewport_height),
     };
     anchored_panel_rect(
