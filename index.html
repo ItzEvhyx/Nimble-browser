@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>Nimble</title>
     <link rel="icon" type="image/svg+xml" href="/src/assets/brand/nimble-mark-black.svg" />
     <link rel="icon" type="image/svg+xml" href="/src/assets/brand/nimble-mark-white.svg" media="(prefers-color-scheme: dark)" />
@@ -63,9 +63,10 @@
           </details>
         </div>
       </main>
-      <button class="wallpaper-trigger" id="btn-choose-wallpaper" type="button" aria-haspopup="dialog" aria-controls="wallpaper-dialog" aria-expanded="false" aria-label="Choose wallpaper" hidden>
-        <span class="wallpaper-trigger-icon" aria-hidden="true"></span>
-        Wallpaper
+      <button class="wallpaper-trigger" id="btn-choose-wallpaper" type="button" aria-haspopup="dialog" aria-controls="wallpaper-dialog" aria-expanded="false" aria-label="Choose wallpaper" title="Choose wallpaper" hidden>
+        <svg class="wallpaper-trigger-svg" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path fill-rule="evenodd" clip-rule="evenodd" d="M6.5 3A3.5 3.5 0 0 0 3 6.5v11A3.5 3.5 0 0 0 6.5 21h11a3.5 3.5 0 0 0 3.5-3.5v-11A3.5 3.5 0 0 0 17.5 3h-11ZM8.75 7.25a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 0 0 0-3.5Zm9.62 9.48a1 1 0 0 1-.87 1.27H6.5a1 1 0 0 1-.83-1.56l2.6-3.84a1.15 1.15 0 0 1 1.84-.12l1.68 1.88 2.55-3.4a1.2 1.2 0 0 1 1.98.06l2.05 5.71Z" />
+        </svg>
       </button>
     </section>
 
@@ -324,6 +325,78 @@
               <p id="settings-dl-dir-error" class="settings-dir-error" role="alert" hidden></p>
             </form>
           </section>
+
+          <section id="settings-shields-card" class="settings-card" aria-labelledby="settings-shields-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-shields-heading" class="settings-card-title">Shields &amp; Ad Blocking</h2>
+              <p class="settings-card-copy">Block ads, trackers, and analytics natively across websites with WebKit content filters.</p>
+            </div>
+            <div class="settings-segment-group settings-shields-levels" role="radiogroup" aria-label="Default blocking level">
+              <button class="settings-choice-btn" type="button" role="radio" aria-checked="false" data-default-shields-level="off">
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Off</span>
+                  <span class="settings-choice-sub">Allow all ads &amp; trackers</span>
+                </span>
+              </button>
+              <button class="settings-choice-btn" type="button" role="radio" aria-checked="true" data-default-shields-level="standard">
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Standard</span>
+                  <span class="settings-choice-sub">Block ads, trackers &amp; YouTube ads</span>
+                </span>
+              </button>
+              <button class="settings-choice-btn" type="button" role="radio" aria-checked="false" data-default-shields-level="strict">
+                <span class="settings-choice-meta">
+                  <span class="settings-choice-title">Strict</span>
+                  <span class="settings-choice-sub">Aggressive trackers &amp; widgets</span>
+                </span>
+              </button>
+            </div>
+            <div class="settings-toggle-list">
+              <div class="settings-toggle-row">
+                <div class="settings-toggle-copy">
+                  <label for="pref-shields-https">Upgrade connections to HTTPS</label>
+                  <p>Automatically upgrade plain HTTP connections on public websites.</p>
+                </div>
+                <button id="pref-shields-https" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                  <span aria-hidden="true"></span>
+                </button>
+              </div>
+              <div class="settings-toggle-row">
+                <div class="settings-toggle-copy">
+                  <label for="pref-shields-3p-cookies">Block third-party cookies</label>
+                  <p>Prevent cross-site tracking cookies while keeping first-party logins working.</p>
+                </div>
+                <button id="pref-shields-3p-cookies" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                  <span aria-hidden="true"></span>
+                </button>
+              </div>
+              <div class="settings-toggle-row">
+                <div class="settings-toggle-copy">
+                  <label for="pref-shields-scripts">Block scripts by default</label>
+                  <p>Disable JavaScript globally unless allowed per site in Shields.</p>
+                </div>
+                <button id="pref-shields-scripts" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                  <span aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+            <form id="settings-custom-filters-form" class="settings-dir-row" novalidate>
+              <div class="settings-filters-head">
+                <label class="settings-dir-label" for="settings-custom-filters-input">Custom filter rules</label>
+                <span id="settings-custom-filters-count" class="settings-filters-count">0 active rules</span>
+              </div>
+              <textarea
+                id="settings-custom-filters-input"
+                class="settings-filters-textarea"
+                rows="5"
+                spellcheck="false"
+                placeholder="One rule per line:&#10;||ads.example.com^&#10;tracker.example.org&#10;##.sponsored-banner&#10;@@||allowed-site.com^"
+              ></textarea>
+              <div class="settings-dir-controls">
+                <button id="btn-save-custom-filters" class="settings-dir-btn" type="submit">Save filter list</button>
+              </div>
+            </form>
+          </section>
         </div>
       </main>
     </section>
@@ -365,15 +438,6 @@
         <img src="/src/assets/brand/nimble-incognito-mark.png" width="18" height="18" alt="" />
         <span>Private</span>
       </span>
-      <div class="rail-controls" aria-label="Tab rail tools">
-        <button id="rail-workspaces" type="button" aria-label="Toggle workspace panel" aria-expanded="false" aria-controls="nimble-sidebar-drawer" title="Workspaces">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M9 5v14"/></svg>
-        </button>
-        <button id="rail-address" class="rail-address" type="button" aria-label="Open address bar">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4" stroke-linecap="round"/></svg>
-          <span id="rail-address-label">Search or enter a URL</span>
-        </button>
-      </div>
       <div id="tab-strip" class="tab-strip" role="list" aria-label="Open tabs">
         <div id="tab-drop-marker" class="tab-drop-marker" hidden aria-hidden="true"></div>
       </div>
@@ -403,6 +467,12 @@
         </button>
       </div>
       <div class="window-controls" role="group" aria-label="Window controls">
+        <button id="btn-tab-search" class="chrome-button window-button tab-search-btn" type="button"
+          aria-label="Search tabs" title="Search tabs" aria-haspopup="dialog" aria-expanded="false" aria-controls="tab-search-popover">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6.25 8 10.25 12 6.25" />
+          </svg>
+        </button>
         <button class="chrome-button window-button" data-window-action="minimize" type="button"
           aria-label="Minimize" title="Minimize"></button>
         <button class="chrome-button window-button" data-window-action="maximize" type="button"
@@ -416,6 +486,7 @@
       <div class="browser-tab" role="listitem">
         <button class="tab-select" type="button">
           <span class="tab-symbol" aria-hidden="true">
+            <span class="tab-spinner" aria-hidden="true" hidden></span>
             <img class="tab-favicon" width="16" height="16" alt="" hidden />
             <svg class="tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
               <path fill-rule="evenodd" d="M5.2 4h13.6A3.2 3.2 0 0 1 22 7.2v9.6a3.2 3.2 0 0 1-3.2 3.2H5.2A3.2 3.2 0 0 1 2 16.8V7.2A3.2 3.2 0 0 1 5.2 4Zm0 5.6v7.2c0 .44.36.8.8.8h12c.44 0 .8-.36.8-.8V9.6H5.2Z" />
@@ -538,6 +609,23 @@
               aria-expanded="false"
             />
           </form>
+          <button
+            id="btn-shields"
+            class="omnibox-shields-btn"
+            type="button"
+            aria-label="Nimble Shields"
+            aria-expanded="false"
+            aria-controls="popup-panel"
+            aria-haspopup="dialog"
+            title="Nimble Shields (Ad & Tracker Blocker)"
+            hidden
+          >
+            <svg class="shields-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3 4.5 6.2v5.4c0 4.8 3.2 8.9 7.5 10.4 4.3-1.5 7.5-5.6 7.5-10.4V6.2L12 3Z" />
+              <path class="shields-check" d="m9 12.2 2 2 4.2-4.4" />
+            </svg>
+            <span id="shields-badge" class="shields-badge" hidden>0</span>
+          </button>
 
           <div class="load-progress-track" aria-hidden="true">
             <div id="load-progress-bar" class="load-progress-bar"></div>
@@ -564,7 +652,7 @@
       <span class="control-divider" aria-hidden="true"></span>
       <button
         id="btn-extensions"
-        class="glass-pill extensions-btn floating-glass"
+        class="glass-circle-btn extensions-btn floating-glass"
         data-chrome-control
         type="button"
         aria-label="Extensions"
@@ -573,8 +661,8 @@
         aria-haspopup="dialog"
         title="Extensions"
       >
-        <img id="icon-puzzle" class="icon-img" width="18" height="18" alt="" aria-hidden="true" />
-        <span class="tool-label">Ext</span>
+        <span class="circle-inner-ring" aria-hidden="true"></span>
+        <img id="icon-puzzle" class="icon-img" width="20" height="20" alt="" aria-hidden="true" />
       </button>
 
       <button
@@ -653,46 +741,6 @@
 
         <div class="drawer-divider" role="separator"></div>
 
-        <section class="sidebar-local-projects" aria-label="Pinned local projects">
-          <div class="local-projects-header">
-            <h2 class="drawer-heading">Local projects</h2>
-            <button
-              id="btn-pin-project"
-              class="local-projects-add-btn"
-              type="button"
-              title="Pin a localhost or local dev URL"
-            >+ Pin</button>
-          </div>
-          <form id="pin-project-form" class="pin-project-form" hidden novalidate>
-            <input
-              id="pin-project-url"
-              class="pin-project-input"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="localhost:5173"
-              aria-label="Local project URL"
-            />
-            <div class="pin-project-row">
-              <input
-                id="pin-project-label"
-                class="pin-project-input"
-                type="text"
-                maxlength="48"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="Label (optional)"
-                aria-label="Local project label"
-              />
-              <button id="btn-submit-pin-project" class="pin-project-submit" type="submit">Save</button>
-            </div>
-            <p id="pin-project-error" class="pin-project-error" role="alert" hidden></p>
-          </form>
-          <div id="pinned-projects-list" class="pinned-projects-list" role="list" aria-label="Pinned local project URLs"></div>
-        </section>
-
-        <div class="drawer-divider" role="separator"></div>
-
         <button
           id="btn-disposable-mode"
           class="disposable-mode-btn"
@@ -722,6 +770,84 @@
       aria-hidden="true"
       hidden
     >
+      <div id="view-shields" class="popup-view shields-popup-view" hidden>
+        <header class="popup-header shields-popup-header">
+          <div class="shields-header-meta">
+            <h2 class="popup-title">Nimble Shields</h2>
+            <span id="shields-host-label" class="shields-host-label">No active site</span>
+          </div>
+          <button
+            id="shields-site-toggle"
+            class="nimble-switch"
+            type="button"
+            role="switch"
+            aria-label="Toggle Shields for this site"
+            aria-checked="true"
+          >
+            <span aria-hidden="true"></span>
+          </button>
+        </header>
+
+        <div class="shields-stats-card">
+          <div class="shields-stats-primary">
+            <span id="shields-blocked-count" class="shields-blocked-count">0</span>
+            <div class="shields-stats-copy">
+              <span class="shields-stats-label">Trackers &amp; ads blocked</span>
+              <span id="shields-status-line" class="shields-stats-sub">Shields are UP for this site</span>
+            </div>
+          </div>
+          <span id="shields-lifetime-pill" class="shields-lifetime-pill">0 total</span>
+        </div>
+
+        <div id="shields-controls-body" class="shields-controls-body">
+          <div class="shields-control-group">
+            <span class="shields-group-label">Blocking mode</span>
+            <div class="shields-level-segment" role="radiogroup" aria-label="Site blocking mode">
+              <button class="shields-level-btn" type="button" role="radio" aria-checked="false" data-site-shields-level="off">Off</button>
+              <button class="shields-level-btn" type="button" role="radio" aria-checked="true" data-site-shields-level="standard">Standard</button>
+              <button class="shields-level-btn" type="button" role="radio" aria-checked="false" data-site-shields-level="strict">Strict</button>
+            </div>
+          </div>
+
+          <div class="shields-toggle-list">
+            <div class="shields-toggle-row">
+              <label for="shields-https-toggle">Upgrade connections to HTTPS</label>
+              <button id="shields-https-toggle" class="nimble-switch is-compact" type="button" role="switch" aria-checked="false">
+                <span aria-hidden="true"></span>
+              </button>
+            </div>
+            <div class="shields-toggle-row">
+              <label for="shields-scripts-toggle">Block scripts</label>
+              <button id="shields-scripts-toggle" class="nimble-switch is-compact" type="button" role="switch" aria-checked="false">
+                <span aria-hidden="true"></span>
+              </button>
+            </div>
+            <div class="shields-toggle-row">
+              <label for="shields-cookies-toggle">Block third-party cookies</label>
+              <button id="shields-cookies-toggle" class="nimble-switch is-compact" type="button" role="switch" aria-checked="false">
+                <span aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+
+          <details id="shields-blocked-details" class="shields-blocked-details" hidden>
+            <summary id="shields-blocked-summary">Blocked domains</summary>
+            <ul id="shields-blocked-list" class="shields-blocked-list"></ul>
+          </details>
+        </div>
+
+        <footer class="downloads-popup-footer">
+          <button id="btn-shields-settings" class="downloads-footer-btn" type="button">
+            <span>Global defaults &amp; custom filters</span>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.5 2.5h4v4" />
+              <path d="M7.5 8.5 13.5 2.5" />
+              <path d="M13.5 9.5v3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3" />
+            </svg>
+          </button>
+        </footer>
+      </div>
+
       <div id="view-downloads" class="popup-view" hidden>
         <header class="popup-header downloads-popup-header">
           <h2 class="popup-title">Recent download history</h2>
@@ -773,7 +899,7 @@
           </button>
           <button id="btn-menu-private" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+N">
             <span class="menu-item-left">
-              <img src="/src/assets/brand/nimble-incognito-mark.png" class="private-menu-icon" width="16" height="16" alt="" />
+              <img src="/src/assets/icons/private-menu.png" class="private-menu-icon" width="16" height="16" alt="" aria-hidden="true" />
               <span>New private window</span>
             </span>
             <span class="shortcut-hint">Ctrl+Shift+N</span>
@@ -982,6 +1108,35 @@
       </div>
     </section>
     <p id="inspector-status" class="inspector-status" role="status" hidden></p>
+    <div id="tab-search-layer" class="tab-search-layer" hidden>
+      <section id="tab-search-popover" class="tab-search-popover" role="dialog" aria-label="Search tabs">
+        <div class="tab-search-header">
+          <svg class="tab-search-magnifier" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input id="tab-search-input" class="tab-search-input" type="text" placeholder="Search Tabs" autocomplete="off" spellcheck="false" aria-label="Search tabs" />
+          <kbd class="tab-search-shortcut">Ctrl+Shift+A</kbd>
+        </div>
+        <div class="tab-search-body">
+          <div id="tab-search-open-section" class="tab-search-section">
+            <div class="tab-search-section-label">Open Tabs</div>
+            <div id="tab-search-open-list" class="tab-search-list" role="listbox" aria-label="Open tabs"></div>
+          </div>
+          <div id="tab-search-closed-section" class="tab-search-section" hidden>
+            <button id="tab-search-closed-toggle" class="tab-search-section-toggle" type="button" aria-expanded="true" aria-controls="tab-search-closed-list">
+              <span>Recently Closed</span>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 9.75 8 5.75 12 9.75" />
+              </svg>
+            </button>
+            <div id="tab-search-closed-list" class="tab-search-list" role="listbox" aria-label="Recently closed tabs"></div>
+          </div>
+          <p id="tab-search-empty" class="tab-search-empty" hidden>No matching tabs</p>
+        </div>
+      </section>
+    </div>
+
     <div id="split-divider" role="separator" aria-orientation="vertical" aria-label="Resize split view" tabindex="0" hidden></div>
     <div id="split-blank-pane" hidden>
       <button id="focus-blank-pane" type="button">Open a website in this pane</button>

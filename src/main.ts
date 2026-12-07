@@ -6,6 +6,7 @@ import { alignBackdrop } from "./glassBackdrop";
 import { createInspectorControls } from "./inspectorControls";
 import { createQrDialog } from "./qrDialog";
 import { createTabLayout } from "./tabLayout";
+import { createTabSearch } from "./tabSearch";
 import { createWallpaperControls } from "./wallpaper";
 
 import { invoke } from "@tauri-apps/api/core";
@@ -41,7 +42,6 @@ import {
   groupDownloadsByDate,
   groupHistoryByDate,
   inferWorkspaceIcon,
-  isLocalDevUrl,
   type DownloadFileKind,
   type TabSlotRect,
 } from "./overlayCoordinator";
@@ -50,9 +50,9 @@ import type {
   AddressSuggestion,
   AddressSuggestionsResult,
   AppearanceMode,
+  BlockingLevel,
   BrowserTab,
   ConnectionSecurity,
-  DetachSide,
   DownloadBehavior,
   DownloadRecord,
   FindAction,
@@ -60,11 +60,12 @@ import type {
   FocusDirective,
   HistoryEntry,
   LogicalRect,
-  PinnedProject,
   QuickSiteRecord,
   SearchProvider,
   ShellPage,
   ShellSnapshot,
+  ShieldsSnapshot,
+  SiteShieldsPatch,
   StartupPreference,
   TabAction,
   TabPageKind,
@@ -74,7 +75,6 @@ import type {
 
 const toolsScrimEl = document.getElementById("tools-scrim") as HTMLElement;
 const topRowEl = document.getElementById("top-row") as HTMLElement;
-const railWorkspacesBtn = document.querySelector<HTMLButtonElement>("#rail-workspaces")!;
 const sidebarToggleBtn = document.getElementById("btn-sidebar-toggle") as HTMLButtonElement;
 const downloadsBtn = document.getElementById("btn-downloads") as HTMLButtonElement;
 const downloadsProgressFill = document.getElementById("downloads-progress-fill") as HTMLElement;
@@ -153,12 +153,7 @@ const findPrevBtn = document.getElementById("btn-find-prev") as HTMLButtonElemen
 const findNextBtn = document.getElementById("btn-find-next") as HTMLButtonElement;
 const findCloseBtn = document.getElementById("btn-find-close") as HTMLButtonElement;
 
-const pinProjectBtn = document.getElementById("btn-pin-project") as HTMLButtonElement;
-const pinProjectForm = document.getElementById("pin-project-form") as HTMLFormElement;
-const pinProjectUrlInput = document.getElementById("pin-project-url") as HTMLInputElement;
-const pinProjectLabelInput = document.getElementById("pin-project-label") as HTMLInputElement;
-const pinProjectError = document.getElementById("pin-project-error") as HTMLElement;
-const pinnedProjectsListEl = document.getElementById("pinned-projects-list") as HTMLElement;
+// Quick sites grid and sidebar controls
 
 const pdfViewerStage = document.getElementById("pdf-viewer-stage") as HTMLElement;
 const pdfViewerFilename = document.getElementById("pdf-viewer-filename") as HTMLElement;
@@ -188,9 +183,31 @@ const workspaceMoveSelect = document.getElementById("workspace-move-select") as 
 const cancelDeleteWsBtn = document.getElementById("btn-cancel-delete-ws") as HTMLButtonElement;
 const confirmDeleteWsBtn = document.getElementById("btn-confirm-delete-ws") as HTMLButtonElement;
 const popupPanelEl = document.getElementById("popup-panel") as HTMLElement;
+const viewShields = document.getElementById("view-shields") as HTMLElement;
 const viewDownloads = document.getElementById("view-downloads") as HTMLElement;
 const viewExtensions = document.getElementById("view-extensions") as HTMLElement;
 const viewMenu = document.getElementById("view-menu") as HTMLElement;
+const shieldsBtn = document.getElementById("btn-shields") as HTMLButtonElement;
+const shieldsBadge = document.getElementById("shields-badge") as HTMLElement;
+const shieldsHostLabel = document.getElementById("shields-host-label") as HTMLElement;
+const shieldsSiteToggle = document.getElementById("shields-site-toggle") as HTMLButtonElement;
+const shieldsBlockedCountEl = document.getElementById("shields-blocked-count") as HTMLElement;
+const shieldsStatusLineEl = document.getElementById("shields-status-line") as HTMLElement;
+const shieldsLifetimePill = document.getElementById("shields-lifetime-pill") as HTMLElement;
+const shieldsControlsBody = document.getElementById("shields-controls-body") as HTMLElement;
+const shieldsHttpsToggle = document.getElementById("shields-https-toggle") as HTMLButtonElement;
+const shieldsScriptsToggle = document.getElementById("shields-scripts-toggle") as HTMLButtonElement;
+const shieldsCookiesToggle = document.getElementById("shields-cookies-toggle") as HTMLButtonElement;
+const shieldsBlockedDetails = document.getElementById("shields-blocked-details") as HTMLDetailsElement;
+const shieldsBlockedSummary = document.getElementById("shields-blocked-summary") as HTMLElement;
+const shieldsBlockedList = document.getElementById("shields-blocked-list") as HTMLUListElement;
+const shieldsSettingsBtn = document.getElementById("btn-shields-settings") as HTMLButtonElement;
+const prefShieldsHttpsBtn = document.getElementById("pref-shields-https") as HTMLButtonElement;
+const prefShields3pCookiesBtn = document.getElementById("pref-shields-3p-cookies") as HTMLButtonElement;
+const prefShieldsScriptsBtn = document.getElementById("pref-shields-scripts") as HTMLButtonElement;
+const settingsCustomFiltersForm = document.getElementById("settings-custom-filters-form") as HTMLFormElement;
+const settingsCustomFiltersInput = document.getElementById("settings-custom-filters-input") as HTMLTextAreaElement;
+const settingsCustomFiltersCount = document.getElementById("settings-custom-filters-count") as HTMLElement;
 const downloadsList = document.getElementById("downloads-list") as HTMLElement;
 const downloadsEmpty = document.getElementById("downloads-empty") as HTMLElement;
 const closeDownloadsBtn = document.getElementById("btn-close-downloads") as HTMLButtonElement;
@@ -250,6 +267,17 @@ const tabLayout = createTabLayout({
   restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
   anotherDialogOpen: () => wallpaperControls.isOpen() || qrDialog.isOpen() || Boolean(latestSnapshot?.qrDialog),
 });
+const tabSearch = createTabSearch({
+  state: () => latestSnapshot,
+  run: runTabAction,
+  syncInput: syncChromeInput,
+  restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
+  beforeOpen: () => {
+    if (latestSnapshot?.toolsVisible || latestSnapshot?.activeOverlay) {
+      void invoke<ShellSnapshot>("dismiss_tools_outside").then(render).catch(() => {});
+    }
+  },
+});
 const inspectorControls = createInspectorControls({
   run: async (action) => {
     if ((action.kind === "toggle" && latestSnapshot?.activeOverlay === "menu") ||
@@ -262,9 +290,11 @@ const inspectorControls = createInspectorControls({
 });
 let lastShellSlashTapMs = 0;
 
-// Tab drag state
+// Tab drag & animation state
 let isTabDragging = false;
+let hasRenderedTabs = false;
 let suppressClickTabId: number | null = null;
+let pointerSelectedTabId: number | null = null;
 let pendingTabSelection: { id: number } | null = null;
 
 // Sidebar workspace inline editing state
@@ -361,7 +391,7 @@ function syncChromeInput(force = false): void {
     const high = Math.min(end, visibleEnd);
     return low < high ? [{ index, midpoint: Math.round((low + high) / 2) }] : [];
   });
-  const region = { rects, suggestionsOpen, tabUi: tabLayout.surface(), tabDropSlots };
+  const region = { rects, suggestionsOpen, tabUi: tabSearch.isOpen() ? "search" : tabLayout.surface(), tabDropSlots };
   const key = JSON.stringify(region);
   if (!force && key === previousInputRegion) return;
   previousInputRegion = key;
@@ -445,6 +475,10 @@ async function runTabAction(action: TabAction): Promise<void> {
     return;
   }
 
+  if (!pendingTabSelection && latestSnapshot?.activeTab === action.id) {
+    return;
+  }
+
   pendingTabSelection = action;
   try {
     for (const [id, item] of tabItems) {
@@ -505,12 +539,54 @@ function setTabIcon(iconEl: SVGSVGElement, pageKind: TabPageKind): void {
   }
 }
 
+const tabSpinUntil = new Map<number, number>();
+const tabSpinTimers = new Map<number, number>();
+const MIN_TAB_SPIN_MS = 340;
+
+function markTabSpinning(tabId: number): void {
+  const until = performance.now() + MIN_TAB_SPIN_MS;
+  tabSpinUntil.set(tabId, until);
+  const existing = tabSpinTimers.get(tabId);
+  if (existing !== undefined) window.clearTimeout(existing);
+  tabSpinTimers.set(
+    tabId,
+    window.setTimeout(() => {
+      tabSpinTimers.delete(tabId);
+      tabSpinUntil.delete(tabId);
+      if (latestSnapshot) renderTabs(latestSnapshot);
+    }, MIN_TAB_SPIN_MS + 20)
+  );
+}
+
+function clearTabSpinning(tabId: number): void {
+  const existing = tabSpinTimers.get(tabId);
+  if (existing !== undefined) window.clearTimeout(existing);
+  tabSpinTimers.delete(tabId);
+  tabSpinUntil.delete(tabId);
+}
+
+function isTabVisuallyLoading(tab: BrowserTab): boolean {
+  if (tab.pageKind !== "web") return false;
+  if (tab.isLoading) return true;
+  const until = tabSpinUntil.get(tab.id);
+  return until !== undefined && performance.now() < until;
+}
+
 function applyTabFaviconOrFallback(
+  spinnerEl: HTMLElement | null,
   faviconEl: HTMLImageElement,
   iconEl: SVGSVGElement,
   tab: BrowserTab,
+  loading: boolean,
 ): void {
   setTabIcon(iconEl, tab.pageKind);
+  if (loading) {
+    if (spinnerEl) spinnerEl.hidden = false;
+    faviconEl.hidden = true;
+    iconEl.toggleAttribute("hidden", true);
+    return;
+  }
+  if (spinnerEl) spinnerEl.hidden = true;
   if (tab.pageKind === "web" && tab.faviconDataUrl) {
     if (faviconEl.src !== tab.faviconDataUrl) {
       faviconEl.src = tab.faviconDataUrl;
@@ -528,6 +604,15 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
     if (startEvent.button !== 0) return;
     if ((startEvent.target as HTMLElement | null)?.closest(".tab-close")) return;
     if (!latestSnapshot) return;
+
+    // Activate immediately on pointerdown (like Brave/Chrome) instead of waiting for mouseup/click.
+    const currentDisplayed = pendingTabSelection?.id ?? latestSnapshot.activeTab;
+    if (tabId !== currentDisplayed) {
+      pointerSelectedTabId = tabId;
+      void runTabAction({ kind: "select", id: tabId });
+    } else {
+      pointerSelectedTabId = null;
+    }
 
     const initialTabs = latestSnapshot.tabs;
     const vertical = latestSnapshot.preferences.verticalTabs;
@@ -549,7 +634,6 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
     let dragging = false;
     let handedOffToNative = false;
     let targetIndex = startIndex;
-    let detachSide: DetachSide | null = null;
 
     const clearSiblingTransforms = () => {
       for (const { id, el } of orderedNodes) {
@@ -579,7 +663,7 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
       const dy = moveEvent.clientY - startY;
 
       if (!dragging) {
-        if (Math.hypot(dx, dy) < 6) return;
+        if (Math.hypot(dx, dy) < 4) return;
         tabBarRect = tabBarEl.getBoundingClientRect();
         orderedNodes = initialTabs.flatMap(({ id }) => {
           const el = tabItems.get(id);
@@ -590,7 +674,8 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
           return { id, left: axis(rect.left, rect.top), width: axis(rect.width, rect.height) };
         });
         draggedSlot = slots.find(({ id }) => id === tabId);
-        slotStep = draggedSlot ? draggedSlot.width + (vertical ? 3 : 6) : 36;
+        const tabGap = 6;
+        slotStep = draggedSlot ? draggedSlot.width + tabGap : (vertical ? 44 : 202);
         void invoke("prepare_tab_drag", { id: tabId }).catch(() => {});
         dragging = true;
         isTabDragging = true;
@@ -604,10 +689,14 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
         }
       }
 
-      const outsideVertical =
-        moveEvent.clientY > tabBarRect.bottom + 18 || moveEvent.clientY < tabBarRect.top - 14;
-      const outsideHorizontal = moveEvent.clientX < -8
-        || moveEvent.clientX > (vertical ? tabBarRect.right + 14 : window.innerWidth + 8);
+      // Generous Brave-like tear-out threshold so dragging inside the tab row stays fluid
+      // and never accidentally snaps or auto-detaches on slight perpendicular pointer drift.
+      const outsideVertical = vertical
+        ? moveEvent.clientY > tabBarRect.bottom + 42 || moveEvent.clientY < tabBarRect.top - 36
+        : moveEvent.clientY > tabBarRect.bottom + 48 || moveEvent.clientY < tabBarRect.top - 36;
+      const outsideHorizontal = vertical
+        ? moveEvent.clientX < -24 || moveEvent.clientX > tabBarRect.right + 48
+        : moveEvent.clientX < -24 || moveEvent.clientX > window.innerWidth + 24;
 
       if (outsideVertical || outsideHorizontal) {
         // Hand off to native GTK3 cross-window drag with live miniature page preview ghost!
@@ -637,20 +726,26 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
         return;
       }
 
-      detachSide = null;
       item.classList.remove("is-detaching");
       tabDetachIndicator.hidden = true;
-      const firstLeft = slots[0]?.left ?? 0;
-      const lastSlot = slots[slots.length - 1];
-      const lastRight = lastSlot ? lastSlot.left + lastSlot.width : axis(window.innerWidth, window.innerHeight);
-      const minDx = draggedSlot ? firstLeft - draggedSlot.left : -500;
-      const maxDx = draggedSlot ? lastRight - (draggedSlot.left + draggedSlot.width) : 500;
-      const offset = Math.max(minDx - 12, Math.min(maxDx + 12, axis(dx, dy)));
+      const pinnedCount = initialTabs.filter((tab) => tab.pinned).length;
+      const isPinned = initialTabs[startIndex].pinned;
+      const groupStart = isPinned ? 0 : pinnedCount;
+      const groupEnd = isPinned ? Math.max(0, pinnedCount - 1) : slots.length - 1;
+      const firstBound = slots[groupStart]?.left ?? 0;
+      const lastSlot = slots[groupEnd];
+      const lastBound = lastSlot ? lastSlot.left + lastSlot.width : axis(window.innerWidth, window.innerHeight);
+      const minDelta = draggedSlot ? firstBound - draggedSlot.left : -500;
+      const maxDelta = draggedSlot ? lastBound - (draggedSlot.left + draggedSlot.width) : 500;
+      const offset = Math.max(minDelta - 8, Math.min(maxDelta + 8, axis(dx, dy)));
       item.style.transform = transform(offset);
 
-      const pinnedCount = initialTabs.filter((tab) => tab.pinned).length;
-      const destination = computeTabDropIndex(axis(moveEvent.clientX, moveEvent.clientY), slots, tabId);
-      const nextTarget = initialTabs[startIndex].pinned
+      // Use the dragged tab's live visual center for physical Brave-style slot crossing.
+      const draggedCenter = draggedSlot
+        ? draggedSlot.left + draggedSlot.width / 2 + offset
+        : axis(moveEvent.clientX, moveEvent.clientY);
+      const destination = computeTabDropIndex(draggedCenter, slots, tabId);
+      const nextTarget = isPinned
         ? Math.min(pinnedCount - 1, destination)
         : Math.max(pinnedCount, destination);
       if (nextTarget !== targetIndex) {
@@ -674,6 +769,10 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
         // Ignore release errors.
       }
 
+      // Measure live visual position before clearing transforms so the dropped tab can
+      // smoothly glide into its settled slot instead of snapping abruptly.
+      const beforeRect = commit && !reducedMotionQuery.matches ? item.getBoundingClientRect() : null;
+
       isTabDragging = false;
       tabStrip.classList.remove("is-reordering");
       item.classList.remove("is-dragging", "is-detaching");
@@ -689,17 +788,28 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
 
       if (!commit) return;
 
-      if (detachSide !== null) {
-        const sideToOpen = detachSide;
-        void runTabAction({ kind: "detach", id: tabId, side: sideToOpen });
-      } else if (targetIndex !== startIndex) {
-        // Optimistically move DOM element into target slot for instant zero-flicker placement.
+      if (targetIndex !== startIndex) {
         const siblings = Array.from(tabStrip.querySelectorAll<HTMLElement>(".browser-tab")).filter(
           (child) => child !== item,
         );
         const anchor = siblings[targetIndex] ?? null;
         tabStrip.insertBefore(item, anchor);
         void runTabAction({ kind: "reorder", id: tabId, toIndex: targetIndex });
+      }
+
+      if (beforeRect) {
+        const afterRect = item.getBoundingClientRect();
+        const settleDx = beforeRect.left - afterRect.left;
+        const settleDy = beforeRect.top - afterRect.top;
+        if (Math.abs(settleDx) > 0.5 || Math.abs(settleDy) > 0.5) {
+          item.animate(
+            [
+              { transform: `translate3d(${settleDx}px, ${settleDy}px, 0)` },
+              { transform: "translate3d(0, 0, 0)" },
+            ],
+            { duration: 165, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          );
+        }
       }
     };
 
@@ -719,10 +829,26 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
   });
 }
 
-function renderTabs(state: ShellSnapshot): void {
+function renderTabs(state: ShellSnapshot, animateChanges = false): void {
   const tabIds = new Set(state.tabs.map((tab) => tab.id));
   const pendingId = pendingTabSelection?.id;
   const displayedActiveTab = pendingId !== undefined && tabIds.has(pendingId) ? pendingId : state.activeTab;
+  const shouldAnimate = animateChanges && hasRenderedTabs && !isTabDragging && !reducedMotionQuery.matches;
+  const vertical = state.preferences.verticalTabs;
+
+  // Capture pre-mutation positions for smooth FLIP sibling sliding on tab open/close/move.
+  const beforeRects = new Map<number, DOMRect>();
+  let hadRemovals = false;
+  if (shouldAnimate) {
+    for (const [id, node] of tabItems) {
+      if (tabIds.has(id)) {
+        beforeRects.set(id, node.getBoundingClientRect());
+      } else {
+        hadRemovals = true;
+      }
+    }
+  }
+
   for (const [id, node] of tabItems) {
     if (!tabIds.has(id)) {
       node.remove();
@@ -730,6 +856,7 @@ function renderTabs(state: ShellSnapshot): void {
     }
   }
 
+  const newlyCreated: HTMLElement[] = [];
   let nextNode = tabDropMarker.nextElementSibling;
   for (const tab of state.tabs) {
     let item = tabItems.get(tab.id);
@@ -738,6 +865,12 @@ function renderTabs(state: ShellSnapshot): void {
       item.dataset.tabId = String(tab.id);
       item.querySelector(".tab-select")!.addEventListener("click", () => {
         if (suppressClickTabId === tab.id) return;
+        if (pointerSelectedTabId === tab.id) {
+          pointerSelectedTabId = null;
+          return;
+        }
+        const currentDisplayed = pendingTabSelection?.id ?? latestSnapshot?.activeTab;
+        if (currentDisplayed === tab.id) return;
         void runTabAction({ kind: "select", id: tab.id });
       });
       item.querySelector(".tab-close")!.addEventListener("click", () => {
@@ -758,6 +891,9 @@ function renderTabs(state: ShellSnapshot): void {
       });
       attachTabDragHandler(item, tab.id);
       tabItems.set(tab.id, item);
+      if (shouldAnimate) {
+        newlyCreated.push(item);
+      }
     }
 
     if (!isTabDragging) {
@@ -768,16 +904,22 @@ function renderTabs(state: ShellSnapshot): void {
     }
 
     const active = tab.id === displayedActiveTab;
+    if (tab.isLoading && tab.pageKind === "web") {
+      markTabSpinning(tab.id);
+    }
+    const loading = isTabVisuallyLoading(tab);
     item.classList.toggle("is-active", active);
+    item.classList.toggle("is-loading", loading);
     item.classList.toggle("is-unloaded", tab.isUnloaded);
     item.classList.toggle("is-pinned", tab.pinned);
     item.classList.toggle("is-split-member", state.splitView?.left === tab.id || state.splitView?.right === tab.id);
     item.querySelector(".tab-muted")?.toggleAttribute("hidden", !tab.muted && !tab.siteMuted);
     const select = item.querySelector(".tab-select") as HTMLButtonElement;
     const close = item.querySelector(".tab-close") as HTMLButtonElement;
+    const spinner = item.querySelector(".tab-spinner") as HTMLElement | null;
     const favicon = item.querySelector(".tab-favicon") as HTMLImageElement;
     const icon = item.querySelector(".tab-icon") as SVGSVGElement;
-    applyTabFaviconOrFallback(favicon, icon, tab);
+    applyTabFaviconOrFallback(spinner, favicon, icon, tab, loading);
     select.setAttribute("aria-current", active ? "page" : "false");
     select.setAttribute("aria-label", [tab.title, tab.pinned && "Pinned", (tab.muted || tab.siteMuted) && "Muted"].filter(Boolean).join(", "));
     const tooltipBase = tab.url ? `${tab.title}\n${tab.url}` : tab.title;
@@ -787,6 +929,47 @@ function renderTabs(state: ShellSnapshot): void {
     const label = item.querySelector(".tab-title")!;
     if (label.textContent !== tab.title) label.textContent = tab.title;
   }
+
+  if (shouldAnimate && (newlyCreated.length > 0 || hadRemovals)) {
+    for (const item of newlyCreated) {
+      const targetRect = item.getBoundingClientRect();
+      item.classList.add("is-entering");
+      const keyframes = vertical
+        ? [
+            { height: "0px", flexBasis: "0px", opacity: 0, transform: "translate3d(0, -10px, 0)" },
+            { height: `${Math.max(30, targetRect.height)}px`, flexBasis: `${Math.max(30, targetRect.height)}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ]
+        : [
+            { maxWidth: "0px", minWidth: "0px", flexBasis: "0px", opacity: 0, transform: "translate3d(-14px, 0, 0)" },
+            { maxWidth: `${Math.max(39, targetRect.width)}px`, minWidth: `${Math.min(132, targetRect.width)}px`, flexBasis: `${Math.max(39, targetRect.width)}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ];
+      const anim = item.animate(keyframes, {
+        duration: 210,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      });
+      const cleanup = () => item.classList.remove("is-entering");
+      anim.addEventListener("finish", cleanup, { once: true });
+      anim.addEventListener("cancel", cleanup, { once: true });
+    }
+
+    for (const [id, before] of beforeRects) {
+      const node = tabItems.get(id);
+      if (!node) continue;
+      const after = node.getBoundingClientRect();
+      const dx = before.left - after.left;
+      const dy = before.top - after.top;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        node.animate(
+          [
+            { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+            { transform: "translate3d(0, 0, 0)" },
+          ],
+          { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+      }
+    }
+  }
+  hasRenderedTabs = true;
 
   if (latestSnapshot?.activeTab !== state.activeTab || latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs) {
     const active = tabItems.get(state.activeTab);
@@ -873,7 +1056,13 @@ function shortQuickSiteName(site: QuickSiteRecord): string {
   }
 }
 
+let lastQuickSitesKey = "";
+
 function renderQuickSites(sites: QuickSiteRecord[]): void {
+  const key = JSON.stringify(sites);
+  if (key === lastQuickSitesKey) return;
+  lastQuickSitesKey = key;
+
   const slots: HTMLElement[] = [];
   for (let i = 0; i < 6; i += 1) {
     const site = sites[i];
@@ -911,11 +1100,6 @@ function renderQuickSites(sites: QuickSiteRecord[]): void {
       mono.textContent = shortQuickSiteName(site).charAt(0).toUpperCase();
       btn.append(mono);
     }
-
-    const label = document.createElement("span");
-    label.className = "quick-site-label";
-    label.textContent = shortQuickSiteName(site);
-    btn.append(label);
 
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
@@ -1284,8 +1468,14 @@ async function handleOpenDownload(id: number): Promise<void> {
   }
 }
 
+let lastRecentDownloadsKey = "";
+
 function renderRecentDownloadsPopup(items: DownloadRecord[]): void {
   const recent = items.slice(0, 8);
+  const key = JSON.stringify(recent);
+  if (key === lastRecentDownloadsKey) return;
+  lastRecentDownloadsKey = key;
+
   if (recent.length === 0) {
     downloadsEmpty.hidden = false;
     downloadsList.hidden = true;
@@ -1395,7 +1585,13 @@ function createActionIconButton(
   return btn;
 }
 
+let lastDownloadsPageKey = "";
+
 function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
+  const key = `${downloadsSearchQuery}\0${JSON.stringify(items)}`;
+  if (key === lastDownloadsPageKey) return;
+  lastDownloadsPageKey = key;
+
   const hasFinished = items.some((item) => item.status !== "in-progress");
   clearAllDownloadsBtn.disabled = !hasFinished;
 
@@ -1700,72 +1896,6 @@ function renderQuickSettingsMenu(state: ShellSnapshot): void {
   menuInspectorLabel.textContent = inspecting ? "Close Web Inspector" : "Web Inspector";
 }
 
-let lastPinnedProjectsKey = "";
-
-function renderPinnedProjects(projects: PinnedProject[]): void {
-  const key = JSON.stringify(projects);
-  if (key === lastPinnedProjectsKey) return;
-  lastPinnedProjectsKey = key;
-
-  pinnedProjectsListEl.replaceChildren();
-  if (projects.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "pinned-project-empty";
-    empty.textContent = "Pin localhost URLs for quick dev access.";
-    pinnedProjectsListEl.append(empty);
-    return;
-  }
-
-  for (const project of projects) {
-    const row = document.createElement("div");
-    row.className = "pinned-project-item";
-    row.setAttribute("role", "listitem");
-
-    const openBtn = document.createElement("button");
-    openBtn.className = "pinned-project-open";
-    openBtn.type = "button";
-    openBtn.title = `${project.label}\n${project.url}`;
-
-    const dot = document.createElement("span");
-    dot.className = "pinned-project-dot";
-    dot.setAttribute("aria-hidden", "true");
-
-    const meta = document.createElement("span");
-    meta.className = "pinned-project-meta";
-
-    const labelEl = document.createElement("span");
-    labelEl.className = "pinned-project-label";
-    labelEl.textContent = project.label;
-
-    const urlEl = document.createElement("span");
-    urlEl.className = "pinned-project-url";
-    urlEl.textContent = project.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
-
-    meta.append(labelEl, urlEl);
-    openBtn.append(dot, meta);
-    openBtn.addEventListener("click", async () => {
-      const next = await invoke<ShellSnapshot>("open_pinned_project", { id: project.id });
-      render(next);
-    });
-
-    const removeBtn = document.createElement("button");
-    removeBtn.className = "pinned-project-remove";
-    removeBtn.type = "button";
-    removeBtn.setAttribute("aria-label", `Unpin ${project.label}`);
-    removeBtn.title = "Unpin project";
-    removeBtn.innerHTML =
-      '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>';
-    removeBtn.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      const next = await invoke<ShellSnapshot>("remove_pinned_project", { id: project.id });
-      render(next);
-    });
-
-    row.append(openBtn, removeBtn);
-    pinnedProjectsListEl.append(row);
-  }
-}
-
 function renderFindBar(find: FindInPageState): boolean {
   const visibilityChanged = findBarEl.hidden === find.visible;
   findBarEl.hidden = !find.visible;
@@ -1804,7 +1934,13 @@ function focusFindInput(): void {
   });
 }
 
+let lastHistoryPageKey = "";
+
 function renderHistoryPage(entries: HistoryEntry[]): void {
+  const key = `${historySearchQuery}\0${JSON.stringify(entries)}`;
+  if (key === lastHistoryPageKey) return;
+  lastHistoryPageKey = key;
+
   const query = historySearchQuery.trim().toLowerCase();
   const filtered = query
     ? entries.filter(
@@ -1914,7 +2050,7 @@ function renderHistoryPage(entries: HistoryEntry[]): void {
   historyPageGroups.replaceChildren(...groupNodes);
 }
 
-function renderSettingsPage(prefs: UserPreferences): void {
+function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): void {
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-appearance]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.prefAppearance === prefs.appearance));
   }
@@ -1929,6 +2065,129 @@ function renderSettingsPage(prefs: UserPreferences): void {
   }
   if (document.activeElement !== settingsDlDirInput) {
     settingsDlDirInput.value = prefs.downloadDir ?? "";
+  }
+  if (shields) {
+    const defs = shields.defaults;
+    for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-default-shields-level]")) {
+      btn.setAttribute("aria-checked", String(btn.dataset.defaultShieldsLevel === defs.level));
+    }
+    prefShieldsHttpsBtn.setAttribute("aria-checked", String(defs.httpsUpgrade));
+    prefShields3pCookiesBtn.setAttribute("aria-checked", String(defs.blockThirdPartyCookies));
+    prefShieldsScriptsBtn.setAttribute("aria-checked", String(defs.blockScripts));
+    settingsCustomFiltersCount.textContent =
+      shields.customRuleCount === 1 ? "1 active rule" : `${shields.customRuleCount} active rules`;
+    if (document.activeElement !== settingsCustomFiltersInput) {
+      settingsCustomFiltersInput.value = shields.customRules;
+    }
+  }
+}
+
+function renderShieldsTrigger(state: ShellSnapshot): void {
+  const shields = state.shields;
+  const show = state.activePage.kind === "web" && Boolean(shields?.host);
+  shieldsBtn.hidden = !show;
+  if (!show || !shields) return;
+
+  const isUp = shields.effective.enabled && shields.effective.level !== "off";
+  shieldsBtn.classList.toggle("is-shields-down", !isUp);
+  shieldsBtn.title = isUp
+    ? `Nimble Shields UP · ${shields.blockedCount} blocked on ${shields.host}`
+    : `Nimble Shields DOWN on ${shields.host}`;
+  shieldsBtn.setAttribute(
+    "aria-label",
+    isUp
+      ? `Nimble Shields up, ${shields.blockedCount} items blocked`
+      : "Nimble Shields down for this site",
+  );
+  if (shields.blockedCount > 0 && isUp) {
+    shieldsBadge.textContent = shields.blockedCount > 99 ? "99+" : String(shields.blockedCount);
+    shieldsBadge.hidden = false;
+  } else {
+    shieldsBadge.hidden = true;
+  }
+}
+
+let lastShieldsPopupKey = "";
+
+function renderShieldsPopup(state: ShellSnapshot): void {
+  const shields = state.shields;
+  if (!shields) return;
+  const key = JSON.stringify({
+    host: shields.host,
+    effective: shields.effective,
+    blockedCount: shields.blockedCount,
+    blockedDomains: shields.blockedDomains,
+    totalBlocked: shields.totalBlocked,
+    privateMode: state.privateMode,
+  });
+  if (key === lastShieldsPopupKey) return;
+  lastShieldsPopupKey = key;
+
+  const hasHost = Boolean(shields.host);
+  const eff = shields.effective;
+  const isUp = eff.enabled && eff.level !== "off";
+
+  shieldsHostLabel.textContent = shields.host ?? "Internal page";
+  shieldsSiteToggle.disabled = !hasHost;
+  shieldsSiteToggle.setAttribute("aria-checked", String(eff.enabled));
+  shieldsBlockedCountEl.textContent = String(shields.blockedCount);
+  shieldsStatusLineEl.textContent = !hasHost
+    ? "Navigate to a website to customize Shields"
+    : isUp
+      ? `Shields UP (${eff.level})`
+      : "Shields are DOWN for this site";
+  shieldsLifetimePill.textContent = `${shields.totalBlocked.toLocaleString()} total`;
+  shieldsLifetimePill.hidden = Boolean(state.privateMode);
+
+  shieldsControlsBody.classList.toggle("is-disabled", !hasHost || !eff.enabled);
+  for (const btn of viewShields.querySelectorAll<HTMLButtonElement>("[data-site-shields-level]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.siteShieldsLevel === eff.level));
+    btn.disabled = !hasHost || !eff.enabled;
+  }
+  shieldsHttpsToggle.setAttribute("aria-checked", String(eff.httpsUpgrade));
+  shieldsHttpsToggle.disabled = !hasHost || !eff.enabled;
+  shieldsScriptsToggle.setAttribute("aria-checked", String(eff.blockScripts));
+  shieldsScriptsToggle.disabled = !hasHost || !eff.enabled;
+  shieldsCookiesToggle.setAttribute("aria-checked", String(eff.blockThirdPartyCookies));
+  shieldsCookiesToggle.disabled = !hasHost || !eff.enabled;
+
+  shieldsSettingsBtn.hidden = Boolean(state.privateMode);
+
+  if (shields.blockedDomains.length > 0) {
+    shieldsBlockedDetails.hidden = false;
+    shieldsBlockedSummary.textContent = `Blocked domains (${shields.blockedDomains.length})`;
+    const items = shields.blockedDomains.map((domain) => {
+      const li = document.createElement("li");
+      li.textContent = domain;
+      li.title = domain;
+      return li;
+    });
+    shieldsBlockedList.replaceChildren(...items);
+  } else {
+    shieldsBlockedDetails.hidden = true;
+    shieldsBlockedDetails.open = false;
+    shieldsBlockedList.replaceChildren();
+  }
+}
+
+async function patchSiteShields(patch: SiteShieldsPatch): Promise<void> {
+  const host = latestSnapshot?.shields?.host;
+  if (!host) return;
+  try {
+    const next = await invoke<ShellSnapshot>("update_site_shields", { host, patch });
+    render(next);
+  } catch (err) {
+    console.warn("update_site_shields failed:", err);
+  }
+}
+
+async function patchDefaultShields(patch: SiteShieldsPatch): Promise<void> {
+  try {
+    const next = await invoke<ShellSnapshot>("update_shields_defaults", { patch });
+    render(next);
+    flashSettingsSaved();
+  } catch (err) {
+    console.warn("update_shields_defaults failed:", err);
   }
 }
 
@@ -1973,11 +2232,15 @@ function renderPopupKind(kind: ActiveOverlay | null): void {
   }
 
   popupPanelEl.dataset.kind = effectiveKind ?? "none";
+  viewShields.hidden = effectiveKind !== "shields";
   viewDownloads.hidden = effectiveKind !== "downloads";
   viewExtensions.hidden = effectiveKind !== "extensions";
   viewMenu.hidden = effectiveKind !== "menu";
 
   switch (effectiveKind) {
+    case "shields":
+      popupPanelEl.setAttribute("aria-label", "Nimble Shields");
+      break;
     case "downloads":
       popupPanelEl.setAttribute("aria-label", "Recent download history");
       break;
@@ -2019,11 +2282,17 @@ function mountIcons(): void {
   }
 }
 
+let lastConnectionBadgeKey = "";
+
 function renderConnectionBadge(
   security: ConnectionSecurity,
   errorSummary: string | null,
   inputError: string | null,
 ): void {
+  const key = `${security}\0${errorSummary ?? ""}\0${inputError ?? ""}`;
+  if (key === lastConnectionBadgeKey) return;
+  lastConnectionBadgeKey = key;
+
   if (inputError) {
     connectionBadge.hidden = false;
     connectionBadge.dataset.variant = "error";
@@ -2219,7 +2488,7 @@ function resetAddressEditing(state: ShellSnapshot | null): void {
 }
 
 function render(state: ShellSnapshot): void {
-  if (latestSnapshot && state.revision < latestSnapshot.revision) return;
+  if (latestSnapshot && state !== latestSnapshot && state.revision <= latestSnapshot.revision) return;
   const changedTab = latestSnapshot !== null && latestSnapshot.activeTab !== state.activeTab;
   const tabGeometryChanged = !latestSnapshot || state.preferences.verticalTabs !== latestSnapshot.preferences.verticalTabs
     || state.tabs.length !== latestSnapshot.tabs.length
@@ -2234,10 +2503,10 @@ function render(state: ShellSnapshot): void {
   const sidebarMoved = latestSnapshot?.sidebarRect.x !== state.sidebarRect.x;
 
   document.body.dataset.tabLayout = state.preferences.verticalTabs ? "vertical" : "horizontal";
-  renderTabs(state);
+  const layoutChanged = latestSnapshot !== null && latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs;
+  renderTabs(state, !changedWorkspace && !layoutChanged);
   if (state.sidebarOpen) {
     renderQuickSites(state.quickSites);
-    renderPinnedProjects(state.pinnedProjects);
   }
   if (state.sidebarOpen || latestSnapshot?.sidebarOpen) renderWorkspaces(state);
   latestSnapshot = state;
@@ -2309,10 +2578,11 @@ function render(state: ShellSnapshot): void {
   };
 
   setTriggerState(sidebarToggleBtn, state.activeOverlay === "sidebar");
-  railWorkspacesBtn.setAttribute("aria-expanded", String(state.sidebarOpen));
+  setTriggerState(shieldsBtn, state.activeOverlay === "shields");
   setTriggerState(downloadsBtn, state.activeOverlay === "downloads");
   setTriggerState(extensionsBtn, state.activeOverlay === "extensions");
   setTriggerState(menuBtn, state.activeOverlay === "menu");
+  renderShieldsTrigger(state);
 
   // Blue bottom-to-top background fill inside Downloads button while downloading.
   downloadsBtn.classList.toggle("is-downloading", state.hasActiveDownload);
@@ -2328,17 +2598,32 @@ function render(state: ShellSnapshot): void {
     sidebarDrawerEl.style.setProperty("--sidebar-surface-x", `${state.sidebarRect.x}px`);
   }
   renderPopupKind(state.activePopup);
-  renderQuickSettingsMenu(state);
+  if (state.activePopup === "shields") {
+    renderShieldsPopup(state);
+  } else {
+    lastShieldsPopupKey = "";
+  }
+  if (state.activePopup === "menu") {
+    renderQuickSettingsMenu(state);
+  }
   const findVisibilityChanged = renderFindBar(state.findInPage);
-  renderRecentDownloadsPopup(state.downloads);
+  if (state.activePopup === "downloads") {
+    renderRecentDownloadsPopup(state.downloads);
+  } else {
+    lastRecentDownloadsKey = "";
+  }
   if (state.activePage.kind === "downloads") {
     renderDownloadsHistoryPage(state.downloads);
+  } else {
+    lastDownloadsPageKey = "";
   }
   if (state.activePage.kind === "history") {
     renderHistoryPage(state.history);
+  } else {
+    lastHistoryPageKey = "";
   }
   if (state.activePage.kind === "settings") {
-    renderSettingsPage(state.preferences);
+    renderSettingsPage(state.preferences, state.shields);
   }
   renderDownloadDetailsPopover(state.downloads);
 
@@ -2349,7 +2634,10 @@ function render(state: ShellSnapshot): void {
   forwardBtn.disabled = nextInternal || !nav.canGoForward;
 
   const isLoading = !nextInternal && nav.isLoading;
-  reloadIcon.src = isLoading ? stopIconUrl : reloadIconUrl;
+  const nextReloadSrc = isLoading ? stopIconUrl : reloadIconUrl;
+  if (reloadIcon.getAttribute("src") !== nextReloadSrc) {
+    reloadIcon.src = nextReloadSrc;
+  }
   reloadBtn.disabled = nextInternal;
   reloadBtn.setAttribute("aria-label", isLoading ? "Stop loading" : "Reload");
   reloadBtn.title = nextInternal
@@ -2395,6 +2683,7 @@ function render(state: ShellSnapshot): void {
     syncChromeInput(changedInternal || findVisibilityChanged);
   }
   tabLayout.render(state, changedWorkspace);
+  tabSearch.render(state, changedWorkspace);
   if (tabGeometryChanged && !isTabDragging) syncChromeInput();
 }
 
@@ -2696,7 +2985,11 @@ async function init(): Promise<void> {
   });
 
   await currentWebview.listen<FocusDirective>("shell:focus", (event) => {
-    if (tabLayout.surface()) return;
+    if (event.payload.target === "tab-search") {
+      tabSearch.toggle();
+      return;
+    }
+    if (tabLayout.surface() || tabSearch.isOpen()) return;
     switch (event.payload.target) {
       case "sidebar-toggle":
         sidebarToggleBtn.focus();
@@ -2710,6 +3003,9 @@ async function init(): Promise<void> {
         } else {
           popupPanelEl.focus({ preventScroll: true });
         }
+        break;
+      case "shields-btn":
+        shieldsBtn.focus();
         break;
       case "downloads-btn":
         downloadsBtn.focus();
@@ -2732,11 +3028,41 @@ async function init(): Promise<void> {
   });
 
   sidebarToggleBtn.addEventListener("click", () => void triggerOverlay("sidebar"));
-  railWorkspacesBtn.addEventListener("click", () => void triggerOverlay("sidebar"));
-  document.querySelector("#rail-address")!.addEventListener("click", () => void runTabAction({ kind: "focus-address" }));
+  shieldsBtn.addEventListener("click", () => void triggerOverlay("shields"));
   downloadsBtn.addEventListener("click", () => void triggerOverlay("downloads"));
   extensionsBtn.addEventListener("click", () => void triggerOverlay("extensions"));
   menuBtn.addEventListener("click", () => void triggerOverlay("menu"));
+
+  // Nimble Shields popup controls
+  shieldsSiteToggle.addEventListener("click", () => {
+    const enabled = shieldsSiteToggle.getAttribute("aria-checked") === "true";
+    void patchSiteShields({ enabled: !enabled });
+  });
+  for (const btn of viewShields.querySelectorAll<HTMLButtonElement>("[data-site-shields-level]")) {
+    btn.addEventListener("click", () => {
+      const level = btn.dataset.siteShieldsLevel as BlockingLevel;
+      void patchSiteShields({ level });
+    });
+  }
+  shieldsHttpsToggle.addEventListener("click", () => {
+    const on = shieldsHttpsToggle.getAttribute("aria-checked") === "true";
+    void patchSiteShields({ httpsUpgrade: !on });
+  });
+  shieldsScriptsToggle.addEventListener("click", () => {
+    const on = shieldsScriptsToggle.getAttribute("aria-checked") === "true";
+    void patchSiteShields({ blockScripts: !on });
+  });
+  shieldsCookiesToggle.addEventListener("click", () => {
+    const on = shieldsCookiesToggle.getAttribute("aria-checked") === "true";
+    void patchSiteShields({ blockThirdPartyCookies: !on });
+  });
+  shieldsSettingsBtn.addEventListener("click", async () => {
+    const next = await invoke<ShellSnapshot>("open_settings_tab");
+    render(next);
+    window.requestAnimationFrame(() => {
+      document.getElementById("settings-shields-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
 
   // Quick Settings dropdown actions (M3)
   menuPrivateBtn.addEventListener("click", () => {
@@ -2790,59 +3116,6 @@ async function init(): Promise<void> {
   findPrevBtn.addEventListener("click", () => void runFindAction({ kind: "previous" }));
   findNextBtn.addEventListener("click", () => void runFindAction({ kind: "next" }));
   findCloseBtn.addEventListener("click", () => void runFindAction({ kind: "close" }));
-
-  // Sidebar Pinned Local Projects controls (M5)
-  pinProjectBtn.addEventListener("click", () => {
-    const opening = pinProjectForm.hidden;
-    pinProjectForm.hidden = !opening;
-    pinProjectError.hidden = true;
-    pinProjectError.textContent = "";
-    if (opening) {
-      const activeUrl = latestSnapshot?.navigation.url ?? "";
-      if (isLocalDevUrl(activeUrl)) {
-        pinProjectUrlInput.value = activeUrl;
-        pinProjectLabelInput.value =
-          latestSnapshot?.navigation.title && latestSnapshot.navigation.title !== "New tab"
-            ? latestSnapshot.navigation.title.slice(0, 48)
-            : "";
-      } else {
-        pinProjectUrlInput.value = "";
-        pinProjectLabelInput.value = "";
-      }
-      pinProjectUrlInput.focus();
-      pinProjectUrlInput.select();
-    }
-  });
-
-  pinProjectForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    pinProjectError.hidden = true;
-    pinProjectError.textContent = "";
-    const rawUrl = pinProjectUrlInput.value.trim();
-    const rawLabel = pinProjectLabelInput.value.trim();
-    try {
-      const next = await invoke<ShellSnapshot>("pin_local_project", {
-        url: rawUrl,
-        label: rawLabel || null,
-      });
-      pinProjectForm.hidden = true;
-      pinProjectUrlInput.value = "";
-      pinProjectLabelInput.value = "";
-      render(next);
-    } catch (error) {
-      pinProjectError.textContent = String(error);
-      pinProjectError.hidden = false;
-    }
-  });
-
-  pinProjectForm.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      pinProjectForm.hidden = true;
-      pinProjectError.hidden = true;
-    }
-  });
 
   quickSettingsMenu.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -2908,6 +3181,38 @@ async function init(): Promise<void> {
     void patchPreferences({ downloadDir: "" });
   });
 
+  // Settings: global Shields defaults & custom filter rules
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-default-shields-level]")) {
+    btn.addEventListener("click", () => {
+      const level = btn.dataset.defaultShieldsLevel as BlockingLevel;
+      void patchDefaultShields({ level });
+    });
+  }
+  prefShieldsHttpsBtn.addEventListener("click", () => {
+    const on = prefShieldsHttpsBtn.getAttribute("aria-checked") === "true";
+    void patchDefaultShields({ httpsUpgrade: !on });
+  });
+  prefShields3pCookiesBtn.addEventListener("click", () => {
+    const on = prefShields3pCookiesBtn.getAttribute("aria-checked") === "true";
+    void patchDefaultShields({ blockThirdPartyCookies: !on });
+  });
+  prefShieldsScriptsBtn.addEventListener("click", () => {
+    const on = prefShieldsScriptsBtn.getAttribute("aria-checked") === "true";
+    void patchDefaultShields({ blockScripts: !on });
+  });
+  settingsCustomFiltersForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const next = await invoke<ShellSnapshot>("update_shields_custom_rules", {
+        rules: settingsCustomFiltersInput.value,
+      });
+      render(next);
+      flashSettingsSaved("Filters compiled");
+    } catch (err) {
+      console.warn("update_shields_custom_rules failed:", err);
+    }
+  });
+
   backBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("navigate_back");
     render(next);
@@ -2918,8 +3223,18 @@ async function init(): Promise<void> {
     render(next);
   });
 
-  reloadBtn.addEventListener("click", async () => {
-    const next = await invoke<ShellSnapshot>("reload_or_stop");
+  reloadBtn.addEventListener("click", async (event) => {
+    if (latestSnapshot && latestSnapshot.activePage.kind === "web") {
+      if (latestSnapshot.navigation.isLoading && !event.shiftKey) {
+        clearTabSpinning(latestSnapshot.activeTab);
+      } else {
+        markTabSpinning(latestSnapshot.activeTab);
+        renderTabs(latestSnapshot);
+      }
+    }
+    const next = event.shiftKey
+      ? await invoke<ShellSnapshot>("reload_tab", { tabId: null, bypassCache: true })
+      : await invoke<ShellSnapshot>("reload_or_stop");
     render(next);
   });
 
@@ -3028,6 +3343,12 @@ async function init(): Promise<void> {
     }
     lastShellSlashTapMs = 0;
 
+    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      tabSearch.toggle();
+      return;
+    }
+
     if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
       event.preventDefault();
       void invoke("window_action", { action: "new-private" }).catch(console.error);
@@ -3130,6 +3451,31 @@ async function init(): Promise<void> {
       render(next);
     }
   });
+
+  // Never allow Ctrl+wheel or touchpad pinch gestures to zoom the trusted shell UI.
+  let lastWheelZoomMs = 0;
+  window.addEventListener(
+    "wheel",
+    (event) => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      if (latestSnapshot?.activePage.kind !== "web" || Math.abs(event.deltaY) < 1) return;
+      const now = performance.now();
+      if (now - lastWheelZoomMs < 90) return;
+      lastWheelZoomMs = now;
+      void runZoom(event.deltaY < 0 ? "in" : "out");
+    },
+    { passive: false }
+  );
+  for (const gestureEvent of ["gesturestart", "gesturechange", "gestureend"]) {
+    window.addEventListener(
+      gestureEvent,
+      (event) => {
+        event.preventDefault();
+      },
+      { passive: false }
+    );
+  }
 
   const initial = await invoke<ShellSnapshot>("get_shell_state");
   render(initial);

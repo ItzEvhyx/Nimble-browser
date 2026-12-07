@@ -56,6 +56,9 @@
     "allow-pin-local-project",
     "allow-remove-pinned-project",
     "allow-open-pinned-project",
-    "allow-render-pdf-page"
+    "allow-render-pdf-page",
+    "allow-update-site-shields",
+    "allow-update-shields-defaults",
+    "allow-update-shields-custom-rules"
   ]
 }

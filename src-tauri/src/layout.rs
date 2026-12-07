@@ -23,6 +23,7 @@ const PANEL_PADDING: f64 = 22.0;
 #[serde(rename_all = "kebab-case")]
 pub enum ActiveOverlay {
     Sidebar,
+    Shields,
     Downloads,
     Extensions,
     Menu,
@@ -30,12 +31,16 @@ pub enum ActiveOverlay {
 
 impl ActiveOverlay {
     pub fn is_toolbar_popup(self) -> bool {
-        matches!(self, Self::Downloads | Self::Extensions | Self::Menu)
+        matches!(
+            self,
+            Self::Shields | Self::Downloads | Self::Extensions | Self::Menu
+        )
     }
 
     pub fn trigger_focus_target(self) -> &'static str {
         match self {
             Self::Sidebar => "sidebar-toggle",
+            Self::Shields => "shields-btn",
             Self::Downloads => "downloads-btn",
             Self::Extensions => "extensions-btn",
             Self::Menu => "menu-btn",
@@ -143,17 +148,22 @@ pub fn compute_popup_rect(
     let toolbar_right = toolbar.x + toolbar.width - TOOLBAR_HOVER_PAD;
     let compact = viewport_width <= 760.0;
     let gap = if compact { 6.0 } else { 8.0 };
-    let extensions_width = if compact { TOOLBAR_BUTTON_SIZE } else { 80.0 };
+    let extensions_width = TOOLBAR_BUTTON_SIZE;
     let extensions_right = toolbar_right - TOOLBAR_BUTTON_SIZE - gap;
     let (panel_width, panel_height, anchor_x) = match overlay {
         // The one-pixel divider sits between Downloads and Extensions, with a gap on each side.
+        ActiveOverlay::Shields => {
+            let downloads_left =
+                extensions_right - extensions_width - gap * 2.0 - 1.0 - TOOLBAR_BUTTON_SIZE;
+            (336.0, 440.0, (downloads_left - gap - 22.0).max(0.0))
+        }
         ActiveOverlay::Downloads => (
             338.0,
             410.0,
             extensions_right - extensions_width - gap * 2.0 - 1.0 - TOOLBAR_BUTTON_SIZE / 2.0,
         ),
         ActiveOverlay::Extensions => (260.0, 170.0, extensions_right - extensions_width / 2.0),
-        ActiveOverlay::Menu => (250.0, 300.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
+        ActiveOverlay::Menu => (312.0, 410.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
         ActiveOverlay::Sidebar => return compute_sidebar_rect(viewport_width, viewport_height),
     };
     anchored_panel_rect(
@@ -265,8 +275,8 @@ mod tests {
         let ext = compute_popup_rect(1920.0, 1080.0, ActiveOverlay::Extensions);
         let menu = compute_popup_rect(1920.0, 1080.0, ActiveOverlay::Menu);
 
-        assert_eq!(dl.x + dl.width / 2.0, 1418.0);
-        assert_eq!(ext.x + ext.width / 2.0, 1498.0);
+        assert_eq!(dl.x + dl.width / 2.0, 1452.0);
+        assert_eq!(ext.x + ext.width / 2.0, 1515.0);
         assert_eq!(menu.x + menu.width / 2.0, 1569.0);
         assert_eq!(menu.y + PANEL_PADDING, PANEL_TOP);
         let sidebar = compute_sidebar_rect(1920.0, 1080.0);

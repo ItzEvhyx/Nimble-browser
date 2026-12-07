@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-shields-custom-rules"
+description = "Enables the update_shields_custom_rules command without any pre-configured scope."
+commands.allow = ["update_shields_custom_rules"]
+
+[[permission]]
+identifier = "deny-update-shields-custom-rules"
+description = "Denies the update_shields_custom_rules command without any pre-configured scope."
+commands.deny = ["update_shields_custom_rules"]

@@ -328,9 +328,6 @@ export function createTabLayout(options: TabLayoutOptions) {
         }
       }
       blankPane.hidden = blankId === null;
-      document.querySelector("#rail-address-label")!.textContent = state.navigation.url
-        ? (URL.canParse(state.navigation.url) ? new URL(state.navigation.url).host || state.navigation.title : state.navigation.title)
-        : "Search or enter a URL";
       renderMenu(state);
 
       if (prompt.open && (state.preferences.verticalTabs || workspaceChanged || state.tabs.length < 10)) closePrompt();

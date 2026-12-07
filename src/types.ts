@@ -91,7 +91,37 @@ export type FindAction =
   | { kind: "previous" }
   | { kind: "close" };
 
-export type ActiveOverlay = "sidebar" | "downloads" | "extensions" | "menu";
+export type ActiveOverlay = "sidebar" | "shields" | "downloads" | "extensions" | "menu";
+
+export type BlockingLevel = "off" | "standard" | "strict";
+
+export interface SiteShieldsConfig {
+  enabled: boolean;
+  level: BlockingLevel;
+  httpsUpgrade: boolean;
+  blockScripts: boolean;
+  blockThirdPartyCookies: boolean;
+}
+
+export interface SiteShieldsPatch {
+  enabled?: boolean;
+  level?: BlockingLevel;
+  httpsUpgrade?: boolean;
+  blockScripts?: boolean;
+  blockThirdPartyCookies?: boolean;
+}
+
+export interface ShieldsSnapshot {
+  host: string | null;
+  effective: SiteShieldsConfig;
+  defaults: SiteShieldsConfig;
+  hasSiteOverride: boolean;
+  blockedCount: number;
+  blockedDomains: string[];
+  totalBlocked: number;
+  customRules: string;
+  customRuleCount: number;
+}
 
 export type DownloadStatus = "in-progress" | "completed" | "cancelled" | "failed";
 
@@ -187,6 +217,14 @@ export interface BrowserTab {
   committedUrl: string | null;
 }
 
+export interface ClosedTabSummary {
+  title: string;
+  url: string;
+  pageKind: TabPageKind;
+  faviconDataUrl: string | null;
+  closedAtMs: number;
+}
+
 export interface ShellSnapshot {
   privateMode?: boolean;
   blockThirdPartyCookies?: boolean;
@@ -196,6 +234,7 @@ export interface ShellSnapshot {
   activeTab: number;
   tabs: BrowserTab[];
   canReopenClosedTab: boolean;
+  closedTabs?: ClosedTabSummary[];
   workspaces: WorkspaceSummary[];
   activeWorkspaceId: string | null;
   quickSites: QuickSiteRecord[];
@@ -224,6 +263,7 @@ export interface ShellSnapshot {
   qrDialog: LinkQrDialogState | null;
   splitView: { left: number; right: number; ratio: number } | null;
   inspector: InspectorSnapshot | null;
+  shields?: ShieldsSnapshot;
 }
 
 export interface ResponsiveViewport {
@@ -253,6 +293,7 @@ export interface FocusDirective {
 
 export type TabAction =
   | { kind: "new" | "reopen-closed" | "toggle-vertical" | "focus-address" }
+  | { kind: "reopen-closed-at"; index: number }
   | { kind: "select" | "close" | "new-after" | "move-to-new-window" | "duplicate"
     | "toggle-pin" | "toggle-mute-tab" | "toggle-mute-site" | "close-duplicates"
     | "close-others" | "separate-split"; id: number }

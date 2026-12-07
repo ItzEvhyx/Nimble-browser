@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -139,10 +140,18 @@ impl PersistedSession {
     }
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedTabEntry {
     pub tab: PersistedTab,
     pub previous_index: usize,
+    pub closed_at_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +168,7 @@ impl ClosedTabStack {
         self.entries.push(ClosedTabEntry {
             tab: sanitized,
             previous_index,
+            closed_at_ms: now_epoch_ms(),
         });
         if self.entries.len() > MAX_CLOSED_TAB_STACK {
             let overflow = self.entries.len() - MAX_CLOSED_TAB_STACK;
@@ -167,8 +177,21 @@ impl ClosedTabStack {
         true
     }
 
+    #[cfg(test)]
     pub fn pop(&mut self) -> Option<ClosedTabEntry> {
         self.entries.pop()
+    }
+
+    pub fn remove_from_top(&mut self, index_from_top: usize) -> Option<ClosedTabEntry> {
+        if index_from_top >= self.entries.len() {
+            return None;
+        }
+        let vec_index = self.entries.len() - 1 - index_from_top;
+        Some(self.entries.remove(vec_index))
+    }
+
+    pub fn recent(&self) -> Vec<&ClosedTabEntry> {
+        self.entries.iter().rev().collect()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -25,13 +25,15 @@ export interface VerticalTabSlotRect {
 }
 
 export function isToolbarPopup(overlay: ActiveOverlay | null): boolean {
-  return overlay === "downloads" || overlay === "extensions" || overlay === "menu";
+  return overlay === "shields" || overlay === "downloads" || overlay === "extensions" || overlay === "menu";
 }
 
 export function getOverlayTriggerTarget(overlay: ActiveOverlay): string {
   switch (overlay) {
     case "sidebar":
       return "sidebar-toggle";
+    case "shields":
+      return "shields-btn";
     case "downloads":
       return "downloads-btn";
     case "extensions":

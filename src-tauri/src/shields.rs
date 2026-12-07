@@ -1,0 +1,2249 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+const SHIELDS_VERSION: u32 = 1;
+const MAX_CUSTOM_RULES: usize = 2000;
+const MAX_BLOCKED_DOMAINS_PER_TAB: usize = 32;
+
+// Bump version suffixes whenever bundled rules change so cached WebKit DFAs recompile cleanly.
+pub const FILTER_ID_STANDARD: &str = "nimble-shields-standard-v2";
+pub const FILTER_ID_STRICT: &str = "nimble-shields-strict-v2";
+pub const FILTER_ID_HTTPS: &str = "nimble-shields-https-v1";
+pub const FILTER_ID_SCRIPTS: &str = "nimble-shields-scripts-v1";
+pub const FILTER_ID_3P_COOKIES: &str = "nimble-shields-3p-cookies-v1";
+pub const FILTER_ID_CUSTOM: &str = "nimble-shields-custom-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockingLevel {
+    Off,
+    #[default]
+    Standard,
+    Strict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteShieldsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub level: BlockingLevel,
+    #[serde(default)]
+    pub https_upgrade: bool,
+    #[serde(default)]
+    pub block_scripts: bool,
+    #[serde(default)]
+    pub block_third_party_cookies: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for SiteShieldsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            level: BlockingLevel::Standard,
+            https_upgrade: false,
+            block_scripts: false,
+            block_third_party_cookies: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteShieldsPatch {
+    pub enabled: Option<bool>,
+    pub level: Option<BlockingLevel>,
+    pub https_upgrade: Option<bool>,
+    pub block_scripts: Option<bool>,
+    pub block_third_party_cookies: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldsStore {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub defaults: SiteShieldsConfig,
+    #[serde(default)]
+    pub sites: HashMap<String, SiteShieldsConfig>,
+    #[serde(default)]
+    pub custom_rules: String,
+    #[serde(default)]
+    pub total_blocked: u64,
+}
+
+fn default_version() -> u32 {
+    SHIELDS_VERSION
+}
+
+impl Default for ShieldsStore {
+    fn default() -> Self {
+        Self {
+            version: SHIELDS_VERSION,
+            defaults: SiteShieldsConfig::default(),
+            sites: HashMap::new(),
+            custom_rules: String::new(),
+            total_blocked: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TabShieldsStats {
+    pub blocked_count: u32,
+    pub blocked_domains: Vec<String>,
+}
+
+impl TabShieldsStats {
+    pub fn record(&mut self, domain: &str) {
+        self.blocked_count = self.blocked_count.saturating_add(1);
+        let clean = normalize_host(domain);
+        if !clean.is_empty()
+            && self.blocked_domains.len() < MAX_BLOCKED_DOMAINS_PER_TAB
+            && !self.blocked_domains.iter().any(|d| d == &clean)
+        {
+            self.blocked_domains.push(clean);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.blocked_count = 0;
+        self.blocked_domains.clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldsSnapshot {
+    pub host: Option<String>,
+    pub effective: SiteShieldsConfig,
+    pub defaults: SiteShieldsConfig,
+    pub has_site_override: bool,
+    pub blocked_count: u32,
+    pub blocked_domains: Vec<String>,
+    pub total_blocked: u64,
+    pub custom_rules: String,
+    pub custom_rule_count: usize,
+}
+
+pub fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let no_dot = trimmed.trim_end_matches('.');
+    no_dot.strip_prefix("www.").unwrap_or(no_dot).to_string()
+}
+
+pub fn host_from_url(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let norm = normalize_host(host);
+    (!norm.is_empty()).then_some(norm)
+}
+
+impl ShieldsStore {
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(mut store) = serde_json::from_str::<Self>(&raw) else {
+            return Self::default();
+        };
+        store.version = SHIELDS_VERSION;
+        let normalized_sites = store
+            .sites
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let norm = normalize_host(&k);
+                (!norm.is_empty()).then_some((norm, v))
+            })
+            .collect();
+        store.sites = normalized_sites;
+        store
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create shields dir: {err}"))?;
+        }
+        let payload = serde_json::to_vec_pretty(self)
+            .map_err(|err| format!("failed to serialize shields config: {err}"))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, payload).map_err(|err| format!("failed to write temp shields: {err}"))?;
+        fs::rename(&tmp, path).map_err(|err| format!("failed to commit shields config: {err}"))?;
+        Ok(())
+    }
+
+    pub fn effective_for_host(&self, host: Option<&str>) -> SiteShieldsConfig {
+        let Some(host) = host.map(normalize_host).filter(|h| !h.is_empty()) else {
+            return self.defaults.clone();
+        };
+        self.sites
+            .get(&host)
+            .cloned()
+            .unwrap_or_else(|| self.defaults.clone())
+    }
+
+    pub fn update_site(&mut self, host: &str, patch: SiteShieldsPatch) -> SiteShieldsConfig {
+        let key = normalize_host(host);
+        if key.is_empty() {
+            return self.defaults.clone();
+        }
+        let mut cfg = self
+            .sites
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| self.defaults.clone());
+        apply_patch(&mut cfg, patch);
+        if cfg == self.defaults {
+            self.sites.remove(&key);
+        } else {
+            self.sites.insert(key, cfg.clone());
+        }
+        cfg
+    }
+
+    pub fn update_defaults(&mut self, patch: SiteShieldsPatch) -> SiteShieldsConfig {
+        apply_patch(&mut self.defaults, patch);
+        self.defaults.clone()
+    }
+
+    pub fn set_custom_rules(&mut self, raw: String) -> usize {
+        self.custom_rules = raw;
+        compile_custom_rules_json(&self.custom_rules).rule_count
+    }
+
+    pub fn snapshot_for(
+        &self,
+        host: Option<&str>,
+        tab_stats: Option<&TabShieldsStats>,
+    ) -> ShieldsSnapshot {
+        let normalized_host = host.map(normalize_host).filter(|h| !h.is_empty());
+        let has_site_override = normalized_host
+            .as_deref()
+            .is_some_and(|h| self.sites.contains_key(h));
+        let effective = self.effective_for_host(normalized_host.as_deref());
+        let custom_rule_count = compile_custom_rules_json(&self.custom_rules).rule_count;
+        ShieldsSnapshot {
+            host: normalized_host,
+            effective,
+            defaults: self.defaults.clone(),
+            has_site_override,
+            blocked_count: tab_stats.map_or(0, |s| s.blocked_count),
+            blocked_domains: tab_stats.map_or_else(Vec::new, |s| s.blocked_domains.clone()),
+            total_blocked: self.total_blocked,
+            custom_rules: self.custom_rules.clone(),
+            custom_rule_count,
+        }
+    }
+}
+
+fn apply_patch(cfg: &mut SiteShieldsConfig, patch: SiteShieldsPatch) {
+    if let Some(enabled) = patch.enabled {
+        cfg.enabled = enabled;
+    }
+    if let Some(level) = patch.level {
+        cfg.level = level;
+    }
+    if let Some(https_upgrade) = patch.https_upgrade {
+        cfg.https_upgrade = https_upgrade;
+    }
+    if let Some(block_scripts) = patch.block_scripts {
+        cfg.block_scripts = block_scripts;
+    }
+    if let Some(block_3p) = patch.block_third_party_cookies {
+        cfg.block_third_party_cookies = block_3p;
+    }
+}
+
+/// Curated Standard ad, tracker, analytics, telemetry, YouTube ad, and Pinterest ad domains.
+pub const STANDARD_BLOCKED_DOMAINS: &[&str] = &[
+    // Google Ads / DoubleClick / Analytics / Tag Manager
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "tpc.googlesyndication.com",
+    "fundingchoicesmessages.google.com",
+    "imasdk.googleapis.com",
+    "analytics.google.com",
+    "stats.g.doubleclick.net",
+    // Meta / Facebook / Instagram Ads & Pixels
+    "connect.facebook.net",
+    "an.facebook.com",
+    "pixel.facebook.com",
+    "graph.instagram.com",
+    // Amazon Ads & Measurement
+    "amazon-adsystem.com",
+    "aax.amazon-adsystem.com",
+    "fls-na.amazon.com",
+    "fls-eu.amazon.com",
+    // Pinterest Ads & Tracking Beacons
+    "ct.pinterest.com",
+    "trk.pinterest.com",
+    "trk2.pinterest.com",
+    "log.pinterest.com",
+    "widgets.pinterest.com",
+    // YouTube / Google Video Ads
+    "s0.2mdn.net",
+    "2mdn.net",
+    "static.doubleclick.net",
+    "ad.doubleclick.net",
+    "pubads.g.doubleclick.net",
+    "securepubads.g.doubleclick.net",
+    // Major Programmatic Ad Exchanges & Networks
+    "adnxs.com",
+    "adsrvr.org",
+    "advertising.com",
+    "adform.net",
+    "adroll.com",
+    "adcolony.com",
+    "admob.com",
+    "adsafeprotected.com",
+    "adsystem.com",
+    "adtechus.com",
+    "bidswitch.net",
+    "bluekai.com",
+    "casalemedia.com",
+    "contextweb.com",
+    "criteo.com",
+    "criteo.net",
+    "demdex.net",
+    "doubleverify.com",
+    "exelator.com",
+    "exoclick.com",
+    "eyeota.net",
+    "flashtalking.com",
+    "gumgum.com",
+    "id5-sync.com",
+    "indexww.com",
+    "innovid.com",
+    "integralads.com",
+    "ipredictive.com",
+    "krxd.net",
+    "lijit.com",
+    "liadm.com",
+    "liveintent.com",
+    "lotame.com",
+    "mathtag.com",
+    "media.net",
+    "mediavine.com",
+    "mgid.com",
+    "moatads.com",
+    "mookie1.com",
+    "narrativ.com",
+    "nexac.com",
+    "openx.net",
+    "outbrain.com",
+    "outbrainimg.com",
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    // Streaming, Popunder, Push-Ad & Affiliate Redirect Networks (Adcash, Monetag, Adsterra, HilltopAds, Clickadu, etc.)
+    "acscdn.com",
+    "usrpubtrck.com",
+    "adcash.com",
+    "adcash.net",
+    "ufpcdn.com",
+    "youradexchange.com",
+    "onclickalgo.com",
+    "onclickmax.com",
+    "onclickperformance.com",
+    "onclicksuper.com",
+    "dolohen.com",
+    "monetag.com",
+    "alwingulla.com",
+    "tzegilo.com",
+    "glizauvo.net",
+    "propu.sh",
+    "pushame.com",
+    "wpushsdk.com",
+    "in-page-push.com",
+    "notifpush.com",
+    "adsterra.com",
+    "highperformanceformat.com",
+    "effectivegatecpm.com",
+    "profitablegatecpm.com",
+    "topcreativeformat.com",
+    "hilltopads.net",
+    "hilltopads.com",
+    "clickadu.com",
+    "clickadilla.com",
+    "galaksion.com",
+    "juicyads.com",
+    "trafficjunky.net",
+    "trafficstars.com",
+    "tsyndicate.com",
+    "magsrv.com",
+    "realsrv.com",
+    "pemsrv.com",
+    "exosrv.com",
+    "adxadserv.com",
+    "doublepimp.com",
+    "bidgear.com",
+    "dtscout.com",
+    "betteradsystem.com",
+    "a-ads.com",
+    "popunderjs.com",
+    "popmyads.com",
+    "adspyglass.com",
+    "admaven.com",
+    "whos.amung.us",
+    "histats.com",
+    "statcounter.com",
+    "pubmatic.com",
+    "quantcount.com",
+    "quantserve.com",
+    "revcontent.com",
+    "rfihub.com",
+    "richaudience.com",
+    "rlcdn.com",
+    "rubiconproject.com",
+    "scorecardresearch.com",
+    "sharethrough.com",
+    "simpli.fi",
+    "sitescout.com",
+    "smartadserver.com",
+    "sonobi.com",
+    "spotxchange.com",
+    "stickyadstv.com",
+    "taboola.com",
+    "taboolasyndication.com",
+    "tapad.com",
+    "teads.tv",
+    "tremorhub.com",
+    "tribalfusion.com",
+    "triplelift.com",
+    "turn.com",
+    "undertone.com",
+    "unrulymedia.com",
+    "yieldmo.com",
+    "zemanta.com",
+    "33across.com",
+    "3lift.com",
+    // Social / Platform Ad Trackers
+    "ads-twitter.com",
+    "static.ads-twitter.com",
+    "analytics.twitter.com",
+    "ads.linkedin.com",
+    "px.ads.linkedin.com",
+    "snap.licdn.com",
+    "analytics.tiktok.com",
+    "ads.tiktok.com",
+    "business-api.tiktok.com",
+    "sc-static.net",
+    "tr.snapchat.com",
+    "events.reddit.com",
+    "events.redditmedia.com",
+    "alb.reddit.com",
+    "ads.yahoo.com",
+    "analytics.yahoo.com",
+    "bat.bing.com",
+    "clarity.ms",
+    "c.bing.com",
+    "browser.events.data.microsoft.com",
+    // Analytics, Session Replay & Telemetry
+    "hotjar.com",
+    "hotjar.io",
+    "fullstory.com",
+    "mouseflow.com",
+    "crazyegg.com",
+    "luckyorange.com",
+    "smartlook.com",
+    "logrocket.com",
+    "mixpanel.com",
+    "api-js.mixpanel.com",
+    "segment.io",
+    "segment.com",
+    "api.segment.io",
+    "cdn.segment.com",
+    "amplitude.com",
+    "api.amplitude.com",
+    "api2.amplitude.com",
+    "heapanalytics.com",
+    "kissmetrics.com",
+    "chartbeat.com",
+    "chartbeat.net",
+    "parsely.com",
+    "omtrdc.net",
+    "2o7.net",
+    "newrelic.com",
+    "nr-data.net",
+    "bam.nr-data.net",
+    "js-agent.newrelic.com",
+    "browser-intake-datadoghq.com",
+    "rum.browser-intake-datadoghq.com",
+    "sentry.io",
+    "bugsnag.com",
+    "rollbar.com",
+    "branch.io",
+    "app.link",
+    "appsflyer.com",
+    "adjust.com",
+    "kochava.com",
+    "singular.net",
+    "braze.com",
+    "onesignal.com",
+    "intercom.io",
+    "hubspot.com",
+    "hs-analytics.net",
+    "hsadspixel.net",
+    "hs-banner.com",
+    "marketo.net",
+    "mktoresp.com",
+    "pardot.com",
+    "drift.com",
+    "optimizely.com",
+    "vwo.com",
+    "abtasty.com",
+    "kameleoon.eu",
+    "permutive.com",
+    "pippio.com",
+    "crwdcntrl.net",
+    "agkn.com",
+    "everesttech.net",
+    "serving-sys.com",
+    "sizmek.com",
+    "fls.doubleclick.net",
+    "moatpixel.com",
+    "imrworldwide.com",
+    "nielsen.com",
+    "comscore.com",
+    "cedexis.com",
+    "mxpnl.com",
+    "plausible.io",
+    "matomo.cloud",
+    "posthog.com",
+    "us.i.posthog.com",
+    "eu.i.posthog.com",
+    // Carbon / Ethical / Misc Ad Networks
+    "srv.carbonads.net",
+    "cdn.carbonads.com",
+    "buysellads.com",
+    "s3.buysellads.com",
+    "codefund.io",
+    "adzerk.net",
+    "e-planning.net",
+    "smartclip.net",
+    "springserve.com",
+    "connatix.com",
+    "jwpltx.com",
+    "p.typekit.net",
+];
+
+/// Additional Strict-mode domains (aggressive third-party trackers, fingerprinters, social widgets).
+pub const STRICT_EXTRA_DOMAINS: &[&str] = &[
+    "fpjs.io",
+    "fingerprintjs.com",
+    "cdn.jsdelivr.net/npm/@fingerprintjs",
+    "collector.github.com",
+    "api.github.com/_private/browser/stats",
+    "metrics.icloud.com",
+    "px.moatads.com",
+    "beacon.krxd.net",
+    "pixel.quantserve.com",
+    "sb.scorecardresearch.com",
+    "pixel.wp.com",
+    "stats.wp.com",
+    "pixel.rubiconproject.com",
+    "sync.outbrain.com",
+    "trc.taboola.com",
+    "addthis.com",
+    "sharethis.com",
+    "disqus.com",
+    "disquscdn.com",
+    "gravatar.com",
+    "cdn.cookielaw.org",
+    "geolocation.onetrust.com",
+    "consent.cookiebot.com",
+    "cdn.privacy-mgmt.com",
+    "trustarc.com",
+    "quantcast.mgr.consensu.org",
+    "browser-update.org",
+    "static.cloudflareinsights.com",
+    "cloudflareinsights.com",
+];
+
+/// First-party ad/tracking URL path patterns (YouTube, Pinterest, generic ad endpoints).
+const STANDARD_URL_PATTERNS: &[&str] = &[
+    "^https?://([a-z0-9-]+\\.)*youtube\\.com/pagead/",
+    "^https?://([a-z0-9-]+\\.)*youtube\\.com/ptracking",
+    "^https?://([a-z0-9-]+\\.)*youtube\\.com/api/stats/ads",
+    "^https?://([a-z0-9-]+\\.)*youtube\\.com/api/stats/qoe\\?.*adformat=",
+    "^https?://([a-z0-9-]+\\.)*youtube\\.com/youtubei/v1/log_event",
+    "^https?://([a-z0-9-]+\\.)*youtube\\.com/get_midroll_info",
+    "^https?://([a-z0-9-]+\\.)*pinterest\\.com/ct\\.html",
+    "^https?://([a-z0-9-]+\\.)*pinterest\\.com/v3/offsite/",
+    "^https?://([a-z0-9-]+\\.)*pinterest\\.com/resource/Tracking",
+    "^https?://[^/]+/ads/adframe",
+    "^https?://[^/]+/pagead/",
+    "^https?://[^/]+/adserver/",
+    "^https?://[^/]+/prebid(\\.min)?\\.js",
+    "^https?://[^/]+/gpt\\.js",
+    "^https?://[^/]+/script/aclib\\.js",
+    "^https?://[^/]+/script/suv[0-9]+\\.js",
+    "^https?://[^/]+/popunder(\\.min)?\\.js",
+    "^https?://[^/]+/afu\\.php",
+    "^https?://[^/]+/ut/hb\\.php",
+];
+
+/// Safe cosmetic CSS selectors for native WebKit `css-display-none`.
+const STANDARD_COSMETIC_SELECTORS: &[(&str, Option<&str>)] = &[
+    (
+        "ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer, ytd-statement-banner-renderer, ytd-display-ad-renderer, ytd-promoted-sparkles-web-renderer, ytd-promoted-video-renderer, ytd-compact-promoted-video-renderer, ytd-action-companion-ad-renderer, #masthead-ad, #player-ads, .ytp-ad-overlay-container, .ytp-ad-text-overlay, .ytd-merch-shelf-renderer",
+        Some("*youtube.com"),
+    ),
+    (
+        "[data-test-id='pin-promoted'], [data-test-id='promoted-pin'], [data-test-id='ad-pin']",
+        Some("*pinterest.com"),
+    ),
+    (
+        "ins.adsbygoogle, [id^='google_ads_iframe_'], [id^='div-gpt-ad-'], .taboola-container, #taboola-below-article-thumbnails, .OUTBRAIN, [data-ad-slot], [data-google-query-id]",
+        None,
+    ),
+];
+
+const STRICT_COSMETIC_SELECTORS: &[(&str, Option<&str>)] = &[(
+    ".ad-banner, .ad-container, .ad-wrapper, .ad-slot, .sponsored-post, .sponsored-content, [aria-label='Advertisement'], [aria-label='Sponsored']",
+    None,
+)];
+
+fn escape_ascii_regex(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len() + 8);
+    for ch in literal.chars() {
+        if !ch.is_ascii() {
+            continue;
+        }
+        match ch {
+            '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn domain_url_filter(domain: &str) -> String {
+    format!(
+        "^https?://([a-z0-9-]+\\.)*{}[:/?#]",
+        escape_ascii_regex(domain)
+    )
+}
+
+fn build_domain_rules_json(
+    domains: &[&str],
+    url_patterns: &[&str],
+    cosmetic: &[(&str, Option<&str>)],
+    third_party_only: bool,
+) -> Vec<u8> {
+    let mut rules: Vec<serde_json::Value> =
+        Vec::with_capacity(domains.len() + url_patterns.len() + cosmetic.len());
+
+    for domain in domains {
+        if domain.contains('/') {
+            let escaped = escape_ascii_regex(domain);
+            let mut trigger = serde_json::json!({
+                "url-filter": format!("^https?://([a-z0-9-]+\\.)*{escaped}"),
+            });
+            if third_party_only {
+                trigger["load-type"] = serde_json::json!(["third-party"]);
+            }
+            rules.push(serde_json::json!({
+                "trigger": trigger,
+                "action": { "type": "block" }
+            }));
+        } else {
+            let mut trigger = serde_json::json!({
+                "url-filter": domain_url_filter(domain),
+            });
+            if third_party_only {
+                trigger["load-type"] = serde_json::json!(["third-party"]);
+            }
+            rules.push(serde_json::json!({
+                "trigger": trigger,
+                "action": { "type": "block" }
+            }));
+        }
+    }
+
+    for pattern in url_patterns {
+        rules.push(serde_json::json!({
+            "trigger": { "url-filter": pattern },
+            "action": { "type": "block" }
+        }));
+    }
+
+    for (selector, if_domain) in cosmetic {
+        let mut trigger = serde_json::json!({ "url-filter": ".*" });
+        if let Some(dom) = if_domain {
+            trigger["if-domain"] = serde_json::json!([dom]);
+        }
+        rules.push(serde_json::json!({
+            "trigger": trigger,
+            "action": {
+                "type": "css-display-none",
+                "selector": selector
+            }
+        }));
+    }
+
+    serde_json::to_vec(&rules).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+pub fn standard_filter_json() -> Vec<u8> {
+    build_domain_rules_json(
+        STANDARD_BLOCKED_DOMAINS,
+        STANDARD_URL_PATTERNS,
+        STANDARD_COSMETIC_SELECTORS,
+        false,
+    )
+}
+
+pub fn strict_filter_json() -> Vec<u8> {
+    build_domain_rules_json(STRICT_EXTRA_DOMAINS, &[], STRICT_COSMETIC_SELECTORS, true)
+}
+
+pub fn https_upgrade_filter_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([
+        {
+            "trigger": {
+                "url-filter": "^http://",
+                "unless-domain": ["localhost", "127.0.0.1", "*.localhost", "*.local"]
+            },
+            "action": {
+                "type": "make-https"
+            }
+        }
+    ]))
+    .unwrap_or_else(|_| b"[]".to_vec())
+}
+
+pub fn block_scripts_filter_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([
+        {
+            "trigger": {
+                "url-filter": ".*",
+                "resource-type": ["script"]
+            },
+            "action": {
+                "type": "block"
+            }
+        }
+    ]))
+    .unwrap_or_else(|_| b"[]".to_vec())
+}
+
+pub fn block_3p_cookies_filter_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!([
+        {
+            "trigger": {
+                "url-filter": ".*",
+                "load-type": ["third-party"]
+            },
+            "action": {
+                "type": "block-cookies"
+            }
+        }
+    ]))
+    .unwrap_or_else(|_| b"[]".to_vec())
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledCustomRules {
+    pub json: Vec<u8>,
+    pub rule_count: usize,
+    pub blocked_domains: HashSet<String>,
+}
+
+fn is_valid_ascii_domain(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.contains('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+}
+
+/// Converts user-supplied EasyList / Adblock-Plus rules or plain domain lines into valid
+/// WebKit Content Blocker JSON.
+pub fn compile_custom_rules_json(raw: &str) -> CompiledCustomRules {
+    let mut rules: Vec<serde_json::Value> = Vec::new();
+    let mut blocked_domains = HashSet::new();
+
+    for line in raw.lines() {
+        if rules.len() >= MAX_CUSTOM_RULES {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('!')
+            || trimmed.starts_with('[')
+            || (trimmed.starts_with('#') && !trimmed.starts_with("##"))
+        {
+            continue;
+        }
+
+        // Cosmetic hiding: `##selector` or `domain.com##selector`
+        if let Some((dom_part, selector)) = trimmed.split_once("##") {
+            let sel = selector.trim();
+            if sel.is_empty() || !sel.is_ascii() {
+                continue;
+            }
+            let mut trigger = serde_json::json!({ "url-filter": ".*" });
+            let dom_clean = normalize_host(dom_part);
+            if !dom_clean.is_empty() {
+                if !is_valid_ascii_domain(&dom_clean) {
+                    continue;
+                }
+                trigger["if-domain"] = serde_json::json!([format!("*{dom_clean}")]);
+            }
+            rules.push(serde_json::json!({
+                "trigger": trigger,
+                "action": {
+                    "type": "css-display-none",
+                    "selector": sel
+                }
+            }));
+            continue;
+        }
+
+        // Exception rule: `@@||domain.com^`
+        if let Some(rest) = trimmed.strip_prefix("@@") {
+            let body = rest.trim_start_matches("||");
+            let domain_part = body
+                .split(['^', '/', '$'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_valid_ascii_domain(&domain_part) {
+                rules.push(serde_json::json!({
+                    "trigger": {
+                        "url-filter": ".*",
+                        "if-domain": [format!("*{domain_part}")]
+                    },
+                    "action": { "type": "ignore-previous-rules" }
+                }));
+            }
+            continue;
+        }
+
+        // Parse optional `$third-party` / `$script` / `$image` modifiers.
+        let (pattern_part, options_part) = match trimmed.split_once('$') {
+            Some((p, o)) => (p.trim(), Some(o.trim())),
+            None => (trimmed, None),
+        };
+        let mut third_party = false;
+        let mut resource_types: Vec<&'static str> = Vec::new();
+        if let Some(opts) = options_part {
+            for opt in opts.split(',') {
+                match opt.trim().to_ascii_lowercase().as_str() {
+                    "third-party" | "3p" => third_party = true,
+                    "script" => resource_types.push("script"),
+                    "image" => resource_types.push("image"),
+                    "stylesheet" => resource_types.push("style-sheet"),
+                    "xmlhttprequest" | "xhr" | "fetch" => resource_types.push("raw"),
+                    "media" => resource_types.push("media"),
+                    "font" => resource_types.push("font"),
+                    _ => {}
+                }
+            }
+        }
+
+        // ABP domain syntax `||domain.com^` or `||domain.com/path` or plain `domain.com`
+        let stripped = pattern_part.strip_prefix("||").unwrap_or(pattern_part);
+        let without_caret = stripped.trim_end_matches('^');
+        let lower = without_caret.to_ascii_lowercase();
+
+        let url_filter = if is_valid_ascii_domain(&lower) {
+            blocked_domains.insert(normalize_host(&lower));
+            domain_url_filter(&lower)
+        } else if let Some((host_part, path_part)) = lower.split_once('/')
+            && is_valid_ascii_domain(host_part)
+            && path_part.is_ascii()
+        {
+            blocked_domains.insert(normalize_host(host_part));
+            format!(
+                "^https?://([a-z0-9-]+\\.)*{}/{}",
+                escape_ascii_regex(host_part),
+                escape_ascii_regex(path_part)
+            )
+        } else if pattern_part.is_ascii() && pattern_part.len() >= 4 {
+            escape_ascii_regex(pattern_part)
+        } else {
+            continue;
+        };
+
+        let mut trigger = serde_json::json!({ "url-filter": url_filter });
+        if third_party {
+            trigger["load-type"] = serde_json::json!(["third-party"]);
+        }
+        if !resource_types.is_empty() {
+            trigger["resource-type"] = serde_json::json!(resource_types);
+        }
+        rules.push(serde_json::json!({
+            "trigger": trigger,
+            "action": { "type": "block" }
+        }));
+    }
+
+    let rule_count = rules.len();
+    let json = serde_json::to_vec(&rules).unwrap_or_else(|_| b"[]".to_vec());
+    CompiledCustomRules {
+        json,
+        rule_count,
+        blocked_domains,
+    }
+}
+
+/// Fast Rust-side domain check matching our bundled rules (used to accurately attribute
+/// blocked subresources to Shields when WebKit cancels a content-blocked load).
+pub fn matched_blocked_domain(
+    resource_url: &str,
+    level: BlockingLevel,
+    custom_domains: &HashSet<String>,
+) -> Option<String> {
+    if level == BlockingLevel::Off {
+        return None;
+    }
+    let parsed = Url::parse(resource_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+
+    let check_domain_suffix = |target: &str| {
+        host == target
+            || (host.len() > target.len()
+                && host.ends_with(target)
+                && host.as_bytes()[host.len() - target.len() - 1] == b'.')
+    };
+
+    for &domain in STANDARD_BLOCKED_DOMAINS {
+        if !domain.contains('/') && check_domain_suffix(domain) {
+            return Some(domain.to_string());
+        }
+    }
+    if level == BlockingLevel::Strict {
+        for &domain in STRICT_EXTRA_DOMAINS {
+            if !domain.contains('/') && check_domain_suffix(domain) {
+                return Some(domain.to_string());
+            }
+        }
+    }
+    for domain in custom_domains {
+        if check_domain_suffix(domain) {
+            return Some(domain.clone());
+        }
+    }
+
+    // Check first-party YouTube / Pinterest ad paths and generic ad endpoints.
+    let path = parsed.path();
+    if (host.ends_with("youtube.com")
+        && (path.starts_with("/pagead/")
+            || path.starts_with("/ptracking")
+            || path.starts_with("/api/stats/ads")
+            || path.starts_with("/youtubei/v1/log_event")
+            || path.starts_with("/get_midroll_info")))
+        || (host.ends_with("pinterest.com")
+            && (path.starts_with("/ct.html")
+                || path.starts_with("/v3/offsite/")
+                || path.starts_with("/resource/Tracking")))
+        || path.starts_with("/pagead/")
+        || path.starts_with("/adserver/")
+        || path.starts_with("/ads/adframe")
+        || path.starts_with("/prebid.js")
+        || path.starts_with("/prebid.min.js")
+        || path.starts_with("/gpt.js")
+        || path.starts_with("/script/aclib.js")
+        || (path.starts_with("/script/suv") && path.ends_with(".js"))
+        || path.starts_with("/popunder.js")
+        || path.starts_with("/popunder.min.js")
+        || path.starts_with("/afu.php")
+        || path.starts_with("/ut/hb.php")
+    {
+        return Some(normalize_host(&host));
+    }
+    None
+}
+
+/// Extracts a best-effort registrable site (eTLD+1) for same-site comparisons.
+pub fn registrable_site(host: &str) -> String {
+    let norm = normalize_host(host);
+    let parts: Vec<&str> = norm.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return norm;
+    }
+    let last = parts[parts.len() - 1];
+    let second_last = parts[parts.len() - 2];
+    let is_compound_cc = last.len() == 2
+        && matches!(
+            second_last,
+            "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "ne" | "or"
+        );
+    if is_compound_cc && parts.len() >= 3 {
+        format!("{}.{}.{}", parts[parts.len() - 3], second_last, last)
+    } else {
+        format!("{second_last}.{last}")
+    }
+}
+
+fn is_same_site(a: Option<&str>, b: &str) -> bool {
+    let Some(opener_host) = a.and_then(host_from_url) else {
+        return false;
+    };
+    let Some(target_host) = host_from_url(b) else {
+        return false;
+    };
+    registrable_site(&opener_host) == registrable_site(&target_host)
+}
+
+/// Returns true for trusted OAuth/SSO/payment/captcha flows that legitimately spawn popups.
+pub fn is_oauth_or_identity_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let host = normalize_host(parsed.host_str().unwrap_or(""));
+    let path = parsed.path().to_ascii_lowercase();
+    let query = parsed.query().unwrap_or("").to_ascii_lowercase();
+
+    let trusted_identity_host = matches!(
+        host.as_str(),
+        "accounts.google.com"
+            | "appleid.apple.com"
+            | "login.microsoftonline.com"
+            | "login.live.com"
+            | "github.com"
+            | "facebook.com"
+            | "m.facebook.com"
+            | "web.facebook.com"
+            | "discord.com"
+            | "pinterest.com"
+            | "challenges.cloudflare.com"
+            | "checkout.stripe.com"
+            | "paypal.com"
+            | "pay.google.com"
+    ) || host.ends_with(".auth0.com")
+        || host.ends_with(".okta.com")
+        || host.ends_with(".onelogin.com")
+        || host.ends_with(".facebook.com");
+
+    if trusted_identity_host {
+        return true;
+    }
+
+    path.contains("/oauth")
+        || path.contains("/authorize")
+        || query.contains("response_type=code")
+        || query.contains("response_type=token")
+        || (query.contains("client_id=") && query.contains("redirect_uri="))
+}
+
+fn is_trusted_navigation_opener(opener_url: Option<&str>) -> bool {
+    let Some(host) = opener_url.and_then(host_from_url) else {
+        return false;
+    };
+    let site = registrable_site(&host);
+    matches!(
+        site.as_str(),
+        "google.com"
+            | "google.com.ph"
+            | "google.co.uk"
+            | "bing.com"
+            | "duckduckgo.com"
+            | "yahoo.com"
+            | "brave.com"
+            | "ecosia.org"
+            | "kagi.com"
+            | "startpage.com"
+            | "github.com"
+            | "reddit.com"
+            | "facebook.com"
+            | "x.com"
+            | "twitter.com"
+            | "youtube.com"
+            | "instagram.com"
+            | "tiktok.com"
+            | "pinterest.com"
+            | "discord.com"
+    )
+}
+
+/// Detects cross-site affiliate redirectors and popunder ad-hop URLs even on rotating domains.
+pub fn is_ad_redirect_url(raw_url: &str, opener_url: Option<&str>) -> bool {
+    if is_same_site(opener_url, raw_url) || is_oauth_or_identity_url(raw_url) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let host = normalize_host(parsed.host_str().unwrap_or(""));
+    let path = parsed.path().to_ascii_lowercase();
+    let query = parsed.query().unwrap_or("").to_ascii_lowercase();
+
+    // Known cross-site affiliate / popunder shorteners and tracking hops.
+    if host == "shope.ee"
+        || host.starts_with("s.shopee.")
+        || host == "invl.io"
+        || host == "invol.co"
+        || host == "go.skimresources.com"
+        || host == "click.linksynergy.com"
+        || host == "prf.hn"
+        || host == "rstyle.me"
+        || host == "clk.omgt5.com"
+        || host == "c.lazada.com.ph"
+        || host == "s.lazada.com.ph"
+        || host.starts_with("go.ad2up")
+        || host.starts_with("track.")
+        || host.starts_with("clk.")
+        || host.starts_with("pop.")
+    {
+        return true;
+    }
+
+    // Popunder / ad-network redirect path & query signatures on cross-site URLs.
+    if path.contains("/afu.php")
+        || path.contains("/popunder")
+        || path.contains("/pop.php")
+        || path.contains("/script/aclib")
+        || path.contains("/script/suv")
+        || path.contains("/ut/hb.php")
+    {
+        return true;
+    }
+
+    let has_ad_query = query.contains("zoneid=")
+        || query.contains("zone_id=")
+        || query.contains("clickid=")
+        || query.contains("click_id=")
+        || query.contains("bannerid=")
+        || query.contains("popunder=")
+        || query.contains("utm_source=pop")
+        || (query.contains("subid=")
+            && (path.contains("redirect") || path.contains("click") || path.contains("go")));
+
+    has_ad_query
+}
+
+/// Detects cross-site popunder landing destinations (e.g. e-commerce affiliate spam / gambling
+/// popunders like Shopee/Lazada/Temu/1xBet) spawned via script popups from unrelated sites.
+fn is_unsolicited_popunder_landing(raw_url: &str, opener_url: Option<&str>) -> bool {
+    if is_same_site(opener_url, raw_url) || is_trusted_navigation_opener(opener_url) {
+        return false;
+    }
+    let Some(host) = host_from_url(raw_url) else {
+        return false;
+    };
+    let site = registrable_site(&host);
+    site.starts_with("shopee.")
+        || site.starts_with("lazada.")
+        || site == "temu.com"
+        || site.starts_with("aliexpress.")
+        || site.starts_with("1xbet.")
+        || site.starts_with("melbet.")
+        || site.starts_with("mostbet.")
+        || site.starts_with("bet365.")
+        || site == "stake.com"
+        || host.starts_with("s.shopee.")
+        || host == "shope.ee"
+}
+
+/// Evaluates whether `WebView::create` (new tab / popup request) should be blocked by Shields.
+/// Returns `Some(blocked_domain)` if blocked, or `None` if allowed.
+pub fn should_block_popup_request(
+    target_url: &str,
+    opener_url: Option<&str>,
+    is_link_click: bool,
+    is_user_gesture: bool,
+    config: &SiteShieldsConfig,
+    custom_domains: &HashSet<String>,
+) -> Option<String> {
+    if !config.enabled || config.level == BlockingLevel::Off {
+        return None;
+    }
+
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        if !is_user_gesture {
+            let domain = opener_url
+                .and_then(host_from_url)
+                .unwrap_or_else(|| "popup".to_string());
+            return Some(domain);
+        }
+        return None;
+    }
+
+    if let Some(domain) = matched_blocked_domain(trimmed, config.level, custom_domains) {
+        return Some(domain);
+    }
+
+    let target_host = host_from_url(trimmed).unwrap_or_else(|| "popup".to_string());
+    if is_ad_redirect_url(trimmed, opener_url) {
+        return Some(target_host);
+    }
+
+    let same_site = is_same_site(opener_url, trimmed);
+    let oauth = is_oauth_or_identity_url(trimmed);
+
+    // Block unsolicited background/timer/unload popups unless same-site or OAuth/SSO.
+    if !is_user_gesture && !same_site && !oauth {
+        return Some(target_host);
+    }
+
+    // Block script-triggered cross-site popunders landing on affiliate/gambling spam targets.
+    if !is_link_click && is_unsolicited_popunder_landing(trimmed, opener_url) {
+        return Some(target_host);
+    }
+
+    // In Strict mode, block all cross-site script-opened popups except OAuth/payment flows.
+    if config.level == BlockingLevel::Strict && !is_link_click && !same_site && !oauth {
+        return Some(target_host);
+    }
+
+    None
+}
+
+/// Evaluates follow-up navigations/redirects inside a newly spawned child popup WebView
+/// (catches `window.open("about:blank")` -> JS redirect -> ad/Shopee popunder chains).
+pub fn should_block_child_popup_navigation(
+    target_url: &str,
+    opener_url: Option<&str>,
+    is_link_click: bool,
+    config: &SiteShieldsConfig,
+    custom_domains: &HashSet<String>,
+) -> Option<String> {
+    if !config.enabled || config.level == BlockingLevel::Off {
+        return None;
+    }
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return None;
+    }
+    if let Some(domain) = matched_blocked_domain(trimmed, config.level, custom_domains) {
+        return Some(domain);
+    }
+    let target_host = host_from_url(trimmed).unwrap_or_else(|| "popup".to_string());
+    if is_ad_redirect_url(trimmed, opener_url) {
+        return Some(target_host);
+    }
+    if !is_link_click && is_unsolicited_popunder_landing(trimmed, opener_url) {
+        return Some(target_host);
+    }
+    None
+}
+
+/// Lightweight DocumentStart scriptlet for anti-popunder/click-hijack defense (all frames) plus
+/// first-party ad pruning on YouTube & Pinterest (top frame). Only injected when Shields are UP.
+pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
+  if (window.__nimbleShieldsInstalled) return;
+  window.__nimbleShieldsInstalled = true;
+
+  const isTopFrame = (function() {
+    try { return window === window.top; } catch (_) { return false; }
+  })();
+  const host = (location.hostname || '').toLowerCase();
+  const isYouTube = isTopFrame && (host === 'youtube.com' || host.endsWith('.youtube.com'));
+  const isPinterest = isTopFrame && (host === 'pinterest.com' || host.endsWith('.pinterest.com'));
+
+  let reportedCount = 0;
+  function postMsg(payload) {
+    if (reportedCount >= 120) return;
+    reportedCount += 1;
+    try {
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleShields;
+      if (handler) handler.postMessage(String(payload));
+    } catch (_) {}
+  }
+  function reportBlock(domain) {
+    postMsg('domain:' + (domain || host));
+  }
+
+  // Zero-overhead capture listener to report subresources cancelled by WebKit's native
+  // C++ Content Blocker back to Rust (which verifies each URL against the active filter list).
+  window.addEventListener('error', function(ev) {
+    const el = ev && ev.target;
+    if (!el || el === window) return;
+    const raw = el.src || el.href;
+    if (typeof raw === 'string' && raw.length > 0 && raw.length <= 2048) {
+      postMsg('url:' + raw);
+    }
+  }, true);
+
+  // Neutralize Adcash (`aclib.runPop`) and common popunder loader globals cleanly at DocumentStart.
+  try {
+    const noopPop = function() { reportBlock('acscdn.com'); };
+    const aclibStub = Object.freeze({
+      runPop: noopPop,
+      runAutoTag: noopPop,
+      runBanner: noopPop,
+      runInterstitial: noopPop,
+      runInPagePush: noopPop,
+      runVideoSlider: noopPop,
+      runPopunder: noopPop,
+    });
+    if (!('aclib' in window)) {
+      Object.defineProperty(window, 'aclib', {
+        configurable: false,
+        enumerable: false,
+        get: function() { return aclibStub; },
+        set: function() { reportBlock('acscdn.com'); },
+      });
+    }
+  } catch (_) {}
+
+  // Helper checks for safe anti-popunder & click-hijack defense.
+  const AD_POP_RE = /(?:acscdn\.com|adcash\.|usrpubtrck\.com|popads\.net|popcash\.net|propellerads\.com|onclickalgo\.com|onclickmax\.com|dolohen\.com|monetag\.com|alwingulla\.com|tzegilo\.com|glizauvo\.net|propu\.sh|adsterra\.com|highperformanceformat\.com|effectivegatecpm\.com|profitablegatecpm\.com|hilltopads\.|clickadu\.com|clickadilla\.com|galaksion\.com|exoclick\.com|tsyndicate\.com|magsrv\.com|realsrv\.com|pemsrv\.com|bidgear\.com|doublepimp\.com|s\.shopee\.|shope\.ee|invl\.io|invol\.co|\/afu\.php|\/popunder|\/pop\.php|[?&](?:zoneid|zone_id|clickid|click_id|bannerid)=)/i;
+  const OAUTH_RE = /(?:accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|login\.live\.com|github\.com|facebook\.com|discord\.com|pinterest\.com|auth0\.com|okta\.com|stripe\.com|paypal\.com|\/oauth|\/authorize|response_type=)/i;
+
+  function parseUrlSafe(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    try { return new URL(raw, location.href); } catch (_) { return null; }
+  }
+  function isSameOriginUrl(parsed) {
+    if (!parsed) return true;
+    return parsed.origin === location.origin || parsed.protocol === 'about:' || parsed.protocol === 'blob:' || parsed.protocol === 'data:';
+  }
+
+  let lastTrustedTarget = null;
+  let lastTrustedAt = 0;
+  function recordInteraction(ev) {
+    if (!ev || ev.isTrusted === false) return;
+    lastTrustedTarget = ev.target || null;
+    lastTrustedAt = Date.now();
+
+    // Neutralize invisible full-screen click-hijack overlays (common on streaming sites).
+    const el = ev.target;
+    if (el && el.nodeType === 1 && el !== document.body && el !== document.documentElement) {
+      try {
+        const tag = el.tagName;
+        if (tag === 'A' || tag === 'DIV' || tag === 'INS') {
+          const style = window.getComputedStyle(el);
+          const pos = style.position;
+          const z = parseInt(style.zIndex, 10) || 0;
+          const opacity = parseFloat(style.opacity);
+          if ((pos === 'fixed' || pos === 'absolute') && z >= 999) {
+            const rect = el.getBoundingClientRect();
+            const coversViewport = rect.width >= window.innerWidth * 0.45 && rect.height >= window.innerHeight * 0.45;
+            const isTransparent = opacity <= 0.05 || (style.backgroundColor === 'rgba(0, 0, 0, 0)' && (el.innerText || '').trim().length === 0 && el.children.length === 0);
+            if (coversViewport && isTransparent && (tag === 'A' || el.children.length === 0)) {
+              const href = el.getAttribute && el.getAttribute('href');
+              const parsed = parseUrlSafe(href);
+              if (tag === 'A' && parsed && !isSameOriginUrl(parsed) && !OAUTH_RE.test(parsed.href)) {
+                ev.preventDefault();
+                ev.stopImmediatePropagation();
+                el.remove();
+                reportBlock(parsed.hostname || host);
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+  window.addEventListener('pointerdown', recordInteraction, true);
+  window.addEventListener('click', recordInteraction, true);
+
+  function clickedInteractiveElement(targetHost) {
+    if (!lastTrustedTarget || Date.now() - lastTrustedAt > 2000) return false;
+    try {
+      const el = lastTrustedTarget.nodeType === 1 ? lastTrustedTarget : lastTrustedTarget.parentElement;
+      if (!el || !el.closest) return false;
+      const anchor = el.closest('a[href]');
+      if (anchor) {
+        const aUrl = parseUrlSafe(anchor.getAttribute('href'));
+        if (aUrl && (!targetHost || aUrl.hostname === targetHost)) return true;
+      }
+      return !!el.closest('button, [role="button"], [role="link"], input[type="button"], input[type="submit"]');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Wrap window.open to block ad/popunder scripts while preserving OAuth and genuine buttons/links.
+  try {
+    const origOpen = window.open;
+    if (typeof origOpen === 'function') {
+      window.open = function(url, target, features) {
+        const raw = url == null ? '' : String(url).trim();
+        if (raw && AD_POP_RE.test(raw)) {
+          const parsed = parseUrlSafe(raw);
+          reportBlock((parsed && parsed.hostname) || host);
+          return null;
+        }
+        const parsed = parseUrlSafe(raw);
+        if (parsed && !isSameOriginUrl(parsed) && !OAUTH_RE.test(parsed.href)) {
+          if (!clickedInteractiveElement(parsed.hostname)) {
+            reportBlock(parsed.hostname || host);
+            return null;
+          }
+        }
+        return origOpen.apply(this, arguments);
+      };
+    }
+  } catch (_) {}
+
+  // Block synthetic detached/invisible `<a target="_blank">.click()` popunders (suv5/Monetag trick).
+  try {
+    const origAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function() {
+      try {
+        if (!this.hasAttribute('download')) {
+          const raw = this.getAttribute('href') || this.href || '';
+          const parsed = parseUrlSafe(raw);
+          if (parsed && !isSameOriginUrl(parsed) && !OAUTH_RE.test(parsed.href)) {
+            if (AD_POP_RE.test(parsed.href)) {
+              reportBlock(parsed.hostname || host);
+              return;
+            }
+            const opensNewTab = (this.target || '').toLowerCase() === '_blank';
+            const detached = !this.isConnected;
+            let invisible = false;
+            if (!detached) {
+              const r = this.getBoundingClientRect();
+              invisible = r.width < 2 || r.height < 2;
+            }
+            if (opensNewTab && (detached || invisible) && !clickedInteractiveElement(parsed.hostname)) {
+              reportBlock(parsed.hostname || host);
+              return;
+            }
+          }
+        }
+      } catch (_) {}
+      return origAnchorClick.apply(this, arguments);
+    };
+  } catch (_) {}
+
+  if (!isYouTube && !isPinterest) return;
+
+  if (isYouTube) {
+    const pruneAdKeys = (obj) => {
+      if (!obj || typeof obj !== 'object') return false;
+      let removed = false;
+      for (const key of ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams']) {
+        if (key in obj) {
+          delete obj[key];
+          removed = true;
+        }
+      }
+      return removed;
+    };
+
+    // Prune ytInitialPlayerResponse as soon as YouTube defines it.
+    let initialResp;
+    try {
+      Object.defineProperty(window, 'ytInitialPlayerResponse', {
+        configurable: true,
+        get() { return initialResp; },
+        set(val) {
+          if (pruneAdKeys(val)) reportBlock('youtube.com');
+          initialResp = val;
+        }
+      });
+    } catch (_) {}
+
+    // Prune ads from /youtubei/v1/player JSON responses fetched dynamically during SPA navigation.
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function(input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const resPromise = origFetch.apply(this, arguments);
+        if (url.includes('/youtubei/v1/player') || url.includes('/youtubei/v1/next')) {
+          return resPromise.then((res) => {
+            try {
+              const cloned = res.clone();
+              return cloned.json().then((data) => {
+                if (!pruneAdKeys(data)) return res;
+                reportBlock('youtube.com');
+                return new Response(JSON.stringify(data), {
+                  status: res.status,
+                  statusText: res.statusText,
+                  headers: res.headers,
+                });
+              }).catch(() => res);
+            } catch (_) {
+              return res;
+            }
+          });
+        }
+        return resPromise;
+      };
+    }
+
+    // Fallback: if a video ad still enters the player, mute + seek to end + click Skip immediately.
+    const checkVideoAd = () => {
+      const player = document.querySelector('.html5-video-player');
+      if (!player || !player.classList.contains('ad-showing')) return;
+      const video = player.querySelector('video');
+      if (video && Number.isFinite(video.duration) && video.duration > 0) {
+        video.muted = true;
+        try { video.currentTime = video.duration; } catch (_) {}
+      }
+      const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+      if (skip) skip.click();
+      reportBlock('youtube.com');
+    };
+    const observer = new MutationObserver(checkVideoAd);
+    const startObserver = () => {
+      if (document.body) {
+        observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['class'] });
+        checkVideoAd();
+      }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+    } else {
+      startObserver();
+    }
+  }
+
+  if (isPinterest) {
+    const hidePromoted = () => {
+      const badges = document.querySelectorAll('[data-test-id="promoted-badge"], [data-test-id="pin-promoted"]');
+      for (const el of badges) {
+        const card = el.closest('[data-test-id="pin"], [role="listitem"]') || el;
+        if (card.style.display !== 'none') {
+          card.style.display = 'none';
+          reportBlock('ads.pinterest.com');
+        }
+      }
+    };
+    const observer = new MutationObserver(hidePromoted);
+    const startObserver = () => {
+      if (document.body) {
+        observer.observe(document.body, { childList: true, subtree: true });
+        hidePromoted();
+      }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+    } else {
+      startObserver();
+    }
+  }
+})();"#;
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use super::*;
+    use glib::translate::{FromGlibPtrFull, ToGlibPtr};
+    use std::cell::RefCell;
+    use std::ffi::{CStr, CString};
+    use std::path::PathBuf;
+    use std::ptr::{self, NonNull};
+    use std::rc::Rc;
+    use webkit2gtk::{
+        UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
+        UserScriptInjectionTime, ffi,
+    };
+
+    /// Safe refcounted wrapper around `WebKitUserContentFilter`.
+    pub struct ContentFilter(NonNull<ffi::WebKitUserContentFilter>);
+
+    impl Clone for ContentFilter {
+        fn clone(&self) -> Self {
+            unsafe {
+                let ptr = ffi::webkit_user_content_filter_ref(self.0.as_ptr());
+                Self(NonNull::new(ptr).expect("webkit_user_content_filter_ref returned null"))
+            }
+        }
+    }
+
+    impl Drop for ContentFilter {
+        fn drop(&mut self) {
+            unsafe {
+                ffi::webkit_user_content_filter_unref(self.0.as_ptr());
+            }
+        }
+    }
+
+    /// Safe wrapper around `WebKitUserContentFilterStore`.
+    pub struct ContentFilterStore(NonNull<ffi::WebKitUserContentFilterStore>);
+
+    impl Drop for ContentFilterStore {
+        fn drop(&mut self) {
+            unsafe {
+                glib::gobject_ffi::g_object_unref(self.0.as_ptr() as *mut _);
+            }
+        }
+    }
+
+    impl ContentFilterStore {
+        pub fn new(storage_dir: &Path) -> Result<Self, String> {
+            let _ = fs::create_dir_all(storage_dir);
+            let c_path = CString::new(storage_dir.to_string_lossy().as_bytes())
+                .map_err(|err| format!("invalid content filter store path: {err}"))?;
+            let raw = unsafe { ffi::webkit_user_content_filter_store_new(c_path.as_ptr()) };
+            NonNull::new(raw)
+                .map(Self)
+                .ok_or_else(|| "webkit_user_content_filter_store_new returned null".to_string())
+        }
+
+        pub fn load_sync(&self, identifier: &str) -> Result<ContentFilter, String> {
+            let c_id = CString::new(identifier)
+                .map_err(|err| format!("invalid filter identifier: {err}"))?;
+            let result_slot: Rc<RefCell<Option<Result<ContentFilter, String>>>> =
+                Rc::new(RefCell::new(None));
+            let user_data = Box::into_raw(Box::new(Rc::clone(&result_slot)));
+
+            unsafe extern "C" fn on_load_ready(
+                source: *mut glib::gobject_ffi::GObject,
+                res: *mut gio::ffi::GAsyncResult,
+                user_data: glib::ffi::gpointer,
+            ) {
+                let slot = unsafe {
+                    Box::from_raw(
+                        user_data as *mut Rc<RefCell<Option<Result<ContentFilter, String>>>>,
+                    )
+                };
+                let mut err: *mut glib::ffi::GError = ptr::null_mut();
+                let filter_ptr = unsafe {
+                    ffi::webkit_user_content_filter_store_load_finish(
+                        source as *mut ffi::WebKitUserContentFilterStore,
+                        res,
+                        &mut err,
+                    )
+                };
+                let outcome = if !err.is_null() {
+                    let gerr = unsafe { glib::Error::from_glib_full(err) };
+                    Err(gerr.to_string())
+                } else if let Some(nn) = NonNull::new(filter_ptr) {
+                    Ok(ContentFilter(nn))
+                } else {
+                    Err("load_finish returned null filter".to_string())
+                };
+                *slot.borrow_mut() = Some(outcome);
+            }
+
+            unsafe {
+                ffi::webkit_user_content_filter_store_load(
+                    self.0.as_ptr(),
+                    c_id.as_ptr(),
+                    ptr::null_mut(),
+                    Some(on_load_ready),
+                    user_data as glib::ffi::gpointer,
+                );
+            }
+
+            let main = glib::MainContext::default();
+            while result_slot.borrow().is_none() {
+                main.iteration(true);
+            }
+            result_slot
+                .borrow_mut()
+                .take()
+                .expect("filter load result present")
+        }
+
+        pub fn save_sync(
+            &self,
+            identifier: &str,
+            json_bytes: &[u8],
+        ) -> Result<ContentFilter, String> {
+            let c_id = CString::new(identifier)
+                .map_err(|err| format!("invalid filter identifier: {err}"))?;
+            let gbytes = glib::Bytes::from(json_bytes);
+            let result_slot: Rc<RefCell<Option<Result<ContentFilter, String>>>> =
+                Rc::new(RefCell::new(None));
+            let user_data = Box::into_raw(Box::new(Rc::clone(&result_slot)));
+
+            unsafe extern "C" fn on_save_ready(
+                source: *mut glib::gobject_ffi::GObject,
+                res: *mut gio::ffi::GAsyncResult,
+                user_data: glib::ffi::gpointer,
+            ) {
+                let slot = unsafe {
+                    Box::from_raw(
+                        user_data as *mut Rc<RefCell<Option<Result<ContentFilter, String>>>>,
+                    )
+                };
+                let mut err: *mut glib::ffi::GError = ptr::null_mut();
+                let filter_ptr = unsafe {
+                    ffi::webkit_user_content_filter_store_save_finish(
+                        source as *mut ffi::WebKitUserContentFilterStore,
+                        res,
+                        &mut err,
+                    )
+                };
+                let outcome = if !err.is_null() {
+                    let gerr = unsafe { glib::Error::from_glib_full(err) };
+                    Err(gerr.to_string())
+                } else if let Some(nn) = NonNull::new(filter_ptr) {
+                    Ok(ContentFilter(nn))
+                } else {
+                    Err("save_finish returned null filter".to_string())
+                };
+                *slot.borrow_mut() = Some(outcome);
+            }
+
+            unsafe {
+                ffi::webkit_user_content_filter_store_save(
+                    self.0.as_ptr(),
+                    c_id.as_ptr(),
+                    gbytes.to_glib_none().0,
+                    ptr::null_mut(),
+                    Some(on_save_ready),
+                    user_data as glib::ffi::gpointer,
+                );
+            }
+
+            let main = glib::MainContext::default();
+            while result_slot.borrow().is_none() {
+                main.iteration(true);
+            }
+            result_slot
+                .borrow_mut()
+                .take()
+                .expect("filter save result present")
+        }
+
+        pub fn load_or_save_sync(
+            &self,
+            identifier: &str,
+            json_bytes: &[u8],
+        ) -> Result<ContentFilter, String> {
+            self.load_sync(identifier)
+                .or_else(|_| self.save_sync(identifier, json_bytes))
+        }
+    }
+
+    pub fn add_filter_to_manager(manager: &UserContentManager, filter: &ContentFilter) {
+        unsafe {
+            ffi::webkit_user_content_manager_add_filter(
+                manager.to_glib_none().0,
+                filter.0.as_ptr(),
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn filter_identifier(filter: &ContentFilter) -> Option<String> {
+        unsafe {
+            let ptr = ffi::webkit_user_content_filter_get_identifier(filter.0.as_ptr());
+            if ptr.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    pub struct CompiledShieldsEngine {
+        store_dir: PathBuf,
+        store: ContentFilterStore,
+        standard: ContentFilter,
+        strict: ContentFilter,
+        https_upgrade: ContentFilter,
+        block_scripts: ContentFilter,
+        block_3p_cookies: ContentFilter,
+        custom: Option<ContentFilter>,
+        custom_domains: HashSet<String>,
+        custom_source: String,
+        cosmetic_script: UserScript,
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<Option<CompiledShieldsEngine>> = const { RefCell::new(None) };
+    }
+
+    impl CompiledShieldsEngine {
+        pub fn build(store_dir: &Path, custom_rules: &str) -> Result<Self, String> {
+            let store = ContentFilterStore::new(store_dir)?;
+            let standard = store.load_or_save_sync(FILTER_ID_STANDARD, &standard_filter_json())?;
+            let strict = store.load_or_save_sync(FILTER_ID_STRICT, &strict_filter_json())?;
+            let https_upgrade =
+                store.load_or_save_sync(FILTER_ID_HTTPS, &https_upgrade_filter_json())?;
+            let block_scripts =
+                store.load_or_save_sync(FILTER_ID_SCRIPTS, &block_scripts_filter_json())?;
+            let block_3p_cookies =
+                store.load_or_save_sync(FILTER_ID_3P_COOKIES, &block_3p_cookies_filter_json())?;
+
+            let compiled_custom = compile_custom_rules_json(custom_rules);
+            let custom = if compiled_custom.rule_count > 0 {
+                store
+                    .save_sync(FILTER_ID_CUSTOM, &compiled_custom.json)
+                    .ok()
+            } else {
+                None
+            };
+
+            let cosmetic_script = UserScript::new(
+                COSMETIC_AND_VIDEO_ADBLOCK_JS,
+                UserContentInjectedFrames::AllFrames,
+                UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            );
+
+            Ok(Self {
+                store_dir: store_dir.to_path_buf(),
+                store,
+                standard,
+                strict,
+                https_upgrade,
+                block_scripts,
+                block_3p_cookies,
+                custom,
+                custom_domains: compiled_custom.blocked_domains,
+                custom_source: custom_rules.to_string(),
+                cosmetic_script,
+            })
+        }
+
+        pub fn update_custom_rules(&mut self, custom_rules: &str) -> Result<usize, String> {
+            let compiled = compile_custom_rules_json(custom_rules);
+            self.custom_source = custom_rules.to_string();
+            self.custom_domains = compiled.blocked_domains;
+            if compiled.rule_count > 0 {
+                let filter = self.store.save_sync(FILTER_ID_CUSTOM, &compiled.json)?;
+                self.custom = Some(filter);
+            } else {
+                self.custom = None;
+            }
+            Ok(compiled.rule_count)
+        }
+
+        pub fn apply_to_manager(&self, manager: &UserContentManager, config: &SiteShieldsConfig) {
+            manager.remove_all_filters();
+            manager.remove_all_scripts();
+
+            if !config.enabled {
+                return;
+            }
+
+            match config.level {
+                BlockingLevel::Off => {}
+                BlockingLevel::Standard => {
+                    add_filter_to_manager(manager, &self.standard);
+                    if let Some(ref custom) = self.custom {
+                        add_filter_to_manager(manager, custom);
+                    }
+                    manager.add_script(&self.cosmetic_script);
+                }
+                BlockingLevel::Strict => {
+                    add_filter_to_manager(manager, &self.standard);
+                    add_filter_to_manager(manager, &self.strict);
+                    if let Some(ref custom) = self.custom {
+                        add_filter_to_manager(manager, custom);
+                    }
+                    manager.add_script(&self.cosmetic_script);
+                }
+            }
+
+            if config.https_upgrade {
+                add_filter_to_manager(manager, &self.https_upgrade);
+            }
+            if config.block_scripts {
+                add_filter_to_manager(manager, &self.block_scripts);
+            }
+            if config.block_third_party_cookies {
+                add_filter_to_manager(manager, &self.block_3p_cookies);
+            }
+        }
+    }
+
+    pub fn ensure_engine(store_dir: &Path, custom_rules: &str) -> Result<(), String> {
+        ENGINE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(engine) = slot.as_mut()
+                && engine.store_dir == store_dir
+            {
+                if engine.custom_source != custom_rules {
+                    let _ = engine.update_custom_rules(custom_rules);
+                }
+                return Ok(());
+            }
+            let engine = CompiledShieldsEngine::build(store_dir, custom_rules)?;
+            *slot = Some(engine);
+            Ok(())
+        })
+    }
+
+    pub fn apply_site_config_to_manager(
+        store_dir: &Path,
+        custom_rules: &str,
+        manager: &UserContentManager,
+        config: &SiteShieldsConfig,
+    ) {
+        if ensure_engine(store_dir, custom_rules).is_err() {
+            return;
+        }
+        ENGINE.with(|slot| {
+            if let Some(engine) = slot.borrow().as_ref() {
+                engine.apply_to_manager(manager, config);
+            }
+        });
+    }
+
+    pub fn update_custom_rules_in_engine(
+        store_dir: &Path,
+        custom_rules: &str,
+    ) -> Result<usize, String> {
+        ensure_engine(store_dir, custom_rules)?;
+        ENGINE.with(|slot| {
+            if let Some(engine) = slot.borrow_mut().as_mut() {
+                engine.update_custom_rules(custom_rules)
+            } else {
+                Ok(0)
+            }
+        })
+    }
+
+    pub fn match_blocked_resource(resource_url: &str, level: BlockingLevel) -> Option<String> {
+        ENGINE.with(|slot| {
+            if let Some(engine) = slot.borrow().as_ref() {
+                matched_blocked_domain(resource_url, level, &engine.custom_domains)
+            } else {
+                matched_blocked_domain(resource_url, level, &HashSet::new())
+            }
+        })
+    }
+
+    pub fn evaluate_popup_request(
+        target_url: &str,
+        opener_url: Option<&str>,
+        is_link_click: bool,
+        is_user_gesture: bool,
+        config: &SiteShieldsConfig,
+    ) -> Option<String> {
+        ENGINE.with(|slot| {
+            if let Some(engine) = slot.borrow().as_ref() {
+                should_block_popup_request(
+                    target_url,
+                    opener_url,
+                    is_link_click,
+                    is_user_gesture,
+                    config,
+                    &engine.custom_domains,
+                )
+            } else {
+                should_block_popup_request(
+                    target_url,
+                    opener_url,
+                    is_link_click,
+                    is_user_gesture,
+                    config,
+                    &HashSet::new(),
+                )
+            }
+        })
+    }
+
+    pub fn evaluate_child_popup_navigation(
+        target_url: &str,
+        opener_url: Option<&str>,
+        is_link_click: bool,
+        config: &SiteShieldsConfig,
+    ) -> Option<String> {
+        ENGINE.with(|slot| {
+            if let Some(engine) = slot.borrow().as_ref() {
+                should_block_child_popup_navigation(
+                    target_url,
+                    opener_url,
+                    is_link_click,
+                    config,
+                    &engine.custom_domains,
+                )
+            } else {
+                should_block_child_popup_navigation(
+                    target_url,
+                    opener_url,
+                    is_link_click,
+                    config,
+                    &HashSet::new(),
+                )
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nimble-shields-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn normalizes_hosts_and_persists_per_site_overrides() {
+        let dir = temp_dir("store");
+        let path = dir.join("shields.json");
+        let mut store = ShieldsStore::default();
+        assert_eq!(
+            host_from_url("https://www.YouTube.com/watch?v=1").as_deref(),
+            Some("youtube.com")
+        );
+        assert!(host_from_url("about:blank").is_none());
+
+        store.update_site(
+            "www.youtube.com",
+            SiteShieldsPatch {
+                level: Some(BlockingLevel::Strict),
+                https_upgrade: Some(true),
+                ..Default::default()
+            },
+        );
+        store.save_to_path(&path).expect("save shields");
+
+        let reloaded = ShieldsStore::load_from_path(&path);
+        let yt = reloaded.effective_for_host(Some("youtube.com"));
+        assert_eq!(yt.level, BlockingLevel::Strict);
+        assert!(yt.https_upgrade);
+        let gh = reloaded.effective_for_host(Some("github.com"));
+        assert_eq!(gh.level, BlockingLevel::Standard);
+        assert!(!gh.https_upgrade);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiles_custom_easylist_and_domain_rules_into_valid_webkit_json() {
+        let raw = "\
+! Comment line
+# Another comment
+||ads.example.com^
+||tracker.test.org^$third-party,script
+plain-tracker.net
+##.annoying-banner
+youtube.com##.promo-slot
+@@||allowed-partner.com^
+";
+        let compiled = compile_custom_rules_json(raw);
+        assert_eq!(compiled.rule_count, 6);
+        assert!(compiled.blocked_domains.contains("ads.example.com"));
+        assert!(compiled.blocked_domains.contains("tracker.test.org"));
+        assert!(compiled.blocked_domains.contains("plain-tracker.net"));
+        let parsed: serde_json::Value = serde_json::from_slice(&compiled.json).expect("valid json");
+        assert_eq!(parsed.as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn matches_standard_strict_and_custom_blocked_domains() {
+        let mut custom = HashSet::new();
+        custom.insert("my-custom-ad.example".to_string());
+
+        assert_eq!(
+            matched_blocked_domain(
+                "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+                BlockingLevel::Standard,
+                &custom
+            )
+            .as_deref(),
+            Some("googlesyndication.com")
+        );
+        assert_eq!(
+            matched_blocked_domain(
+                "https://ct.pinterest.com/v3/?event=pagevisit",
+                BlockingLevel::Standard,
+                &custom
+            )
+            .as_deref(),
+            Some("ct.pinterest.com")
+        );
+        assert_eq!(
+            matched_blocked_domain(
+                "https://www.youtube.com/pagead/viewthroughconversion",
+                BlockingLevel::Standard,
+                &custom
+            )
+            .as_deref(),
+            Some("youtube.com")
+        );
+        assert_eq!(
+            matched_blocked_domain(
+                "https://sub.my-custom-ad.example/banner.js",
+                BlockingLevel::Standard,
+                &custom
+            )
+            .as_deref(),
+            Some("my-custom-ad.example")
+        );
+        assert!(
+            matched_blocked_domain(
+                "https://github.com/ItzEvhyx/Nimble-browser",
+                BlockingLevel::Strict,
+                &custom
+            )
+            .is_none()
+        );
+        assert!(
+            matched_blocked_domain("https://doubleclick.net/ad", BlockingLevel::Off, &custom)
+                .is_none()
+        );
+        assert_eq!(
+            matched_blocked_domain(
+                "https://acscdn.com/script/aclib.js",
+                BlockingLevel::Standard,
+                &custom
+            )
+            .as_deref(),
+            Some("acscdn.com")
+        );
+        assert_eq!(
+            matched_blocked_domain(
+                "https://usrpubtrck.com/ut/hb.php?v=1",
+                BlockingLevel::Standard,
+                &custom
+            )
+            .as_deref(),
+            Some("usrpubtrck.com")
+        );
+    }
+
+    #[test]
+    fn blocks_popunders_and_affiliate_redirects_while_preserving_oauth_and_legit_links() {
+        let custom = HashSet::new();
+        let std_cfg = SiteShieldsConfig::default();
+        let strict_cfg = SiteShieldsConfig {
+            level: BlockingLevel::Strict,
+            ..SiteShieldsConfig::default()
+        };
+        let off_cfg = SiteShieldsConfig {
+            enabled: false,
+            ..SiteShieldsConfig::default()
+        };
+
+        // Adcash / affiliate / Shopee popunder from anipm.pk -> BLOCKED
+        assert!(
+            should_block_popup_request(
+                "https://acscdn.com/script/suv5.js",
+                Some("https://anipm.pk/watch/123"),
+                false,
+                true,
+                &std_cfg,
+                &custom,
+            )
+            .is_some()
+        );
+        assert!(
+            should_block_popup_request(
+                "https://random-rotator.xyz/afu.php?zoneid=12291522",
+                Some("https://anipm.pk/watch/123"),
+                false,
+                true,
+                &std_cfg,
+                &custom,
+            )
+            .is_some()
+        );
+        assert!(
+            should_block_popup_request(
+                "https://s.shopee.ph/abc123",
+                Some("https://anipm.pk/watch/123"),
+                false,
+                true,
+                &std_cfg,
+                &custom,
+            )
+            .is_some()
+        );
+        assert!(
+            should_block_child_popup_navigation(
+                "https://shopee.ph/buyer/login?next=https://shopee.ph/promo",
+                Some("https://anipm.pk/watch/123"),
+                false,
+                &std_cfg,
+                &custom,
+            )
+            .is_some()
+        );
+        // Unsolicited non-user-gesture cross-origin popup -> BLOCKED
+        assert!(
+            should_block_popup_request(
+                "https://unknown-promo.example/landing",
+                Some("https://anipm.pk/"),
+                false,
+                false,
+                &std_cfg,
+                &custom,
+            )
+            .is_some()
+        );
+
+        // Async OAuth popup (even without live user gesture) -> ALLOWED
+        assert!(
+            should_block_popup_request(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&redirect_uri=https://anipm.pk/cb",
+                Some("https://anipm.pk/"),
+                false,
+                false,
+                &strict_cfg,
+                &custom,
+            )
+            .is_none()
+        );
+        assert!(
+            should_block_popup_request(
+                "https://www.facebook.com/v18.0/dialog/oauth?client_id=999",
+                Some("https://pinterest.com/"),
+                false,
+                false,
+                &strict_cfg,
+                &custom,
+            )
+            .is_none()
+        );
+
+        // Legitimate user link click from Google to Shopee -> ALLOWED
+        assert!(
+            should_block_popup_request(
+                "https://shopee.ph/search?keyword=keyboard",
+                Some("https://www.google.com/search?q=shopee"),
+                true,
+                true,
+                &std_cfg,
+                &custom,
+            )
+            .is_none()
+        );
+        assert!(
+            should_block_child_popup_navigation(
+                "https://shopee.ph/search?keyword=keyboard",
+                Some("https://www.google.com/search?q=shopee"),
+                true,
+                &std_cfg,
+                &custom,
+            )
+            .is_none()
+        );
+
+        // Shields DOWN -> popups allowed
+        assert!(
+            should_block_popup_request(
+                "https://s.shopee.ph/abc123",
+                Some("https://anipm.pk/"),
+                false,
+                true,
+                &off_cfg,
+                &custom,
+            )
+            .is_none()
+        );
+    }
+}

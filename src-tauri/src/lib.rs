@@ -13,6 +13,8 @@ mod qr;
 mod quick_sites;
 mod security;
 mod session;
+pub mod shields;
+pub mod storage;
 mod suggestions;
 mod tab_actions;
 mod tab_drag;
@@ -78,6 +80,10 @@ use crate::security::{
 use crate::session::{
     ClosedTabStack, PersistedSession, PersistedTab, select_replacement_index_after_close,
 };
+use crate::shields::{
+    ShieldsSnapshot, ShieldsStore, SiteShieldsConfig, SiteShieldsPatch, TabShieldsStats,
+    host_from_url,
+};
 use crate::suggestions::{
     AddressSuggestionsResponse, SuggestionTabCandidate, build_address_suggestions,
 };
@@ -114,10 +120,15 @@ struct ResponsiveStage {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_WARM_TABS: usize = 6;
+
+#[cfg(target_os = "linux")]
 struct ContentLayer {
+    #[allow(dead_code)]
     root_fixed: gtk::Fixed,
     content_host: gtk::EventBox,
     content_fixed: gtk::Fixed,
+    last_host_size: Option<(i32, i32)>,
     inspector_dock: gtk::Box,
     inspector_dock_rect: Option<LogicalRect>,
     inspector_dock_tab: Option<u64>,
@@ -125,6 +136,7 @@ struct ContentLayer {
     topbar: webkit2gtk::WebView,
     content_views: HashMap<u64, webkit2gtk::WebView>,
     content_bounds: HashMap<u64, LogicalRect>,
+    warm_tabs: Vec<u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -140,6 +152,7 @@ thread_local! {
     static INSPECTOR_FORCE_DETACH_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static INSPECTOR_VIEW_HOOKED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     static BYPASS_RELOAD_ON_COMMIT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static CONTEXT_MENU_CSS: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -240,6 +253,7 @@ pub struct ShellSnapshot {
     pub has_active_download: bool,
     pub aggregate_download_progress: f64,
     pub can_reopen_closed_tab: bool,
+    pub closed_tabs: Vec<ClosedTabSummary>,
     pub workspaces: Vec<WorkspaceSummary>,
     pub active_workspace_id: Option<String>,
     pub quick_sites: Vec<QuickSiteRecord>,
@@ -249,6 +263,7 @@ pub struct ShellSnapshot {
     pub qr_dialog: Option<QrDialogState>,
     pub split_view: Option<SplitView>,
     pub inspector: Option<InspectorSnapshot>,
+    pub shields: ShieldsSnapshot,
     #[serde(skip)]
     tab_ui: Option<TabUi>,
 }
@@ -257,6 +272,16 @@ pub struct ShellSnapshot {
 #[serde(rename_all = "camelCase")]
 struct FocusDirective {
     target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedTabSummary {
+    pub title: String,
+    pub url: String,
+    pub page_kind: String,
+    pub favicon_data_url: Option<String>,
+    pub closed_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -338,6 +363,9 @@ enum TabAction {
         id: u64,
     },
     ReopenClosed,
+    ReopenClosedAt {
+        index: usize,
+    },
     Reorder {
         id: u64,
         #[serde(rename = "toIndex")]
@@ -390,6 +418,7 @@ struct ShellInner {
     tab_pages: HashMap<u64, ShellPage>,
     tab_favicons: HashMap<u64, String>,
     tab_zooms: HashMap<u64, u32>,
+    tab_shields: HashMap<u64, TabShieldsStats>,
     pending_restore_urls: HashMap<u64, Url>,
     tab_last_active: HashMap<u64, Instant>,
     closed_tabs: ClosedTabStack,
@@ -415,6 +444,7 @@ struct BrowserState {
     history: HistoryStore,
     preferences: UserPreferences,
     wallpapers: WallpaperStore,
+    shields: ShieldsStore,
     windows: HashMap<String, ShellInner>,
 }
 
@@ -528,6 +558,8 @@ struct ShellState {
     pinned_projects_path: PathBuf,
     history_path: PathBuf,
     preferences_path: PathBuf,
+    shields_path: PathBuf,
+    content_filters_dir: PathBuf,
     persist_session: bool,
     wallpaper_count: usize,
     browser: Mutex<BrowserState>,
@@ -849,7 +881,7 @@ fn init_linux_shell_layers(
 
         let topbar_wv = platform.inner();
 
-        // Keep the trusted shell renderer lean: no page cache, WebGL, media, or DNS prefetching.
+        // Keep the trusted shell renderer lean: no page cache, WebGL, media, media streams, or DNS prefetching.
         if let Some(ctx) = topbar_wv.context() {
             ctx.set_cache_model(CacheModel::DocumentViewer);
         }
@@ -858,8 +890,80 @@ fn init_linux_shell_layers(
             settings.set_enable_webgl(false);
             settings.set_enable_webaudio(false);
             settings.set_enable_media(false);
+            settings.set_enable_media_stream(false);
+            settings.set_enable_webrtc(false);
             settings.set_enable_dns_prefetching(false);
             settings.set_enable_developer_extras(false);
+        }
+
+        // Permanently lock the trusted shell chrome at 1.0x zoom & 1.0x magnification so
+        // touchpad pinch-zoom (`GtkGestureZoom`) or Ctrl+scroll can never scale the toolbar/tabs.
+        {
+            use glib::object::ObjectExt;
+            use std::cell::Cell;
+
+            topbar_wv.set_zoom_level(1.0);
+            topbar_wv.connect_zoom_level_notify(|view| {
+                if (view.zoom_level() - 1.0).abs() > 0.001 {
+                    view.set_zoom_level(1.0);
+                }
+            });
+            if topbar_wv.find_property("magnification").is_some() {
+                topbar_wv.set_property("magnification", 1.0_f64);
+                topbar_wv.connect_notify_local(Some("magnification"), |view, _| {
+                    let mag: f64 = view.property("magnification");
+                    if (mag - 1.0).abs() > 0.001 {
+                        view.set_property("magnification", 1.0_f64);
+                    }
+                });
+            }
+
+            let app_for_scroll = app_for_realize.clone();
+            let win_for_scroll = win_label.clone();
+            let last_wheel_zoom = Cell::new(None::<Instant>);
+            topbar_wv.connect_event(move |_, ev| {
+                if ev.event_type() == gdk::EventType::TouchpadPinch {
+                    return glib::Propagation::Stop;
+                }
+                if ev.event_type() == gdk::EventType::Scroll
+                    && let Some(scroll) = ev.downcast_ref::<gdk::EventScroll>()
+                    && scroll.state().contains(gdk::ModifierType::CONTROL_MASK)
+                {
+                    let action = match scroll.direction() {
+                        gdk::ScrollDirection::Up => Some(ZoomAction::In),
+                        gdk::ScrollDirection::Down => Some(ZoomAction::Out),
+                        gdk::ScrollDirection::Smooth => {
+                            let (_, dy) = scroll.delta();
+                            if dy < -0.05 {
+                                Some(ZoomAction::In)
+                            } else if dy > 0.05 {
+                                Some(ZoomAction::Out)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        let now = Instant::now();
+                        let allow = last_wheel_zoom.get().is_none_or(|prev| {
+                            now.duration_since(prev) >= Duration::from_millis(85)
+                        });
+                        if allow {
+                            last_wheel_zoom.set(Some(now));
+                            let shell_state = app_for_scroll.state::<ShellState>();
+                            let _ = apply_tab_zoom(
+                                &app_for_scroll,
+                                &shell_state,
+                                &win_for_scroll,
+                                action,
+                            );
+                        }
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
         }
 
         let Some(root_fixed) = topbar_wv
@@ -976,6 +1080,7 @@ fn init_linux_shell_layers(
                     root_fixed,
                     content_host,
                     content_fixed,
+                    last_host_size: Some((vw, vh)),
                     inspector_dock,
                     inspector_dock_rect: None,
                     inspector_dock_tab: None,
@@ -992,12 +1097,14 @@ fn init_linux_shell_layers(
                     topbar: topbar_wv,
                     content_views: HashMap::new(),
                     content_bounds: HashMap::new(),
+                    warm_tabs: Vec::new(),
                 },
             );
         });
     });
 }
 
+#[allow(dead_code)]
 #[cfg(target_os = "linux")]
 fn reparent_content_into_layer(
     win: &str,
@@ -1073,13 +1180,22 @@ fn recenter_linux_responsive_stage(win: &str, avail_width: i32) {
 }
 
 #[cfg(target_os = "linux")]
+fn run_on_gtk_main_now(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
+    if glib::MainContext::default().is_owner() {
+        f();
+    } else {
+        let _ = app.run_on_main_thread(f);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot, focus: bool) {
     let visible = snapshot.visible_web_tabs();
     let viewport = snapshot.viewport;
     let active = snapshot.active_tab;
     let inspector = snapshot.inspector.clone();
     let win = win.to_string();
-    let _ = app.run_on_main_thread(move || {
+    run_on_gtk_main_now(app, move || {
         use gtk::prelude::{AdjustmentExt, ContainerExt, FixedExt, ScrolledWindowExt, WidgetExt};
         use webkit2gtk::WebViewExt;
 
@@ -1090,10 +1206,13 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
         let dock_target = inspector
             .as_ref()
             .and_then(|insp| insp.dock_rect.map(|rect| (insp.tab_id, rect)));
+        let width = viewport.width.round().max(1.0) as i32;
+        let height = viewport.height.round().max(1.0) as i32;
 
         let Some((
             host,
             fixed,
+            host_size_changed,
             topbar,
             inspector_dock,
             dock_changed,
@@ -1106,6 +1225,8 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
             stage_rect_changed,
             stage_size_changed,
             stage_offset_x,
+            allow_warm_stack,
+            warm_keep,
             views,
         )) = CONTENT_LAYERS.with(|cell| {
             let mut layers = cell.borrow_mut();
@@ -1190,6 +1311,31 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
                 (None, false)
             };
 
+            let host_size_changed = layer.last_host_size != Some((width, height))
+                || (layer.content_host.is_mapped()
+                    && (layer.content_host.allocated_width() != width
+                        || layer.content_host.allocated_height() != height));
+            if host_size_changed {
+                layer.last_host_size = Some((width, height));
+            }
+
+            let allow_warm_stack =
+                visible.len() == 1 && next_hosted_id.is_none() && !dock_show && !host_size_changed;
+            let warm_keep: HashSet<u64> = if allow_warm_stack {
+                let (active_id, active_rect) = visible[0];
+                layer.warm_tabs.retain(|&id| {
+                    id != active_id
+                        && layer.content_views.contains_key(&id)
+                        && layer.content_bounds.get(&id) == Some(&active_rect)
+                });
+                layer.warm_tabs.insert(0, active_id);
+                layer.warm_tabs.truncate(MAX_WARM_TABS);
+                layer.warm_tabs.iter().copied().collect()
+            } else {
+                layer.warm_tabs.clear();
+                HashSet::new()
+            };
+
             let hosted_id = layer.responsive_stage.hosted_tab;
             let views: Vec<_> = layer
                 .content_views
@@ -1211,6 +1357,7 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
             Some((
                 layer.content_host.clone(),
                 layer.content_fixed.clone(),
+                host_size_changed,
                 layer.topbar.clone(),
                 layer.inspector_dock.clone(),
                 dock_changed,
@@ -1223,6 +1370,8 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
                 stage_rect_changed,
                 stage_size_changed,
                 stage_offset_x,
+                allow_warm_stack,
+                warm_keep,
                 views,
             ))
         })
@@ -1230,11 +1379,15 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
             return;
         };
 
-        let width = viewport.width.round().max(1.0) as i32;
-        let height = viewport.height.round().max(1.0) as i32;
-        host.set_size_request(width, height);
-        fixed.set_size_request(width, height);
-        host.set_visible(!visible.is_empty() || dock_show);
+        if host_size_changed {
+            host.set_size_request(width, height);
+            fixed.set_size_request(width, height);
+        }
+        let want_host_visible = !visible.is_empty() || dock_show;
+        let host_visibility_changed = host.is_visible() != want_host_visible;
+        if host_visibility_changed {
+            host.set_visible(want_host_visible);
+        }
 
         // Reparent any WebView leaving the responsive stage back into `content_fixed`.
         if let Some((old_wv, zoom)) = prev_hosted_wv {
@@ -1296,6 +1449,12 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
         }
 
         let mut focus_view = topbar;
+        let mut any_newly_shown = false;
+        let mut active_was_mapped = false;
+        let mut hidden_views = Vec::new();
+
+        // Pass 1: show, resize (if needed), and raise visible views BEFORE touching inactive views
+        // so switching tabs never exposes an empty background frame.
         for (id, view, rect, changed, in_responsive) in views {
             if in_responsive {
                 if id == active {
@@ -1304,21 +1463,46 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
                 continue;
             }
             if let Some(rect) = rect {
-                if !view.is_visible() {
-                    view.show();
-                }
-                if changed {
-                    view.set_size_request(
-                        rect.width.round().max(1.0) as i32,
-                        rect.height.round().max(1.0) as i32,
-                    );
+                let target_w = rect.width.round().max(1.0) as i32;
+                let target_h = rect.height.round().max(1.0) as i32;
+                let (req_w, req_h) = view.size_request();
+                let alloc_mismatch = view.is_mapped()
+                    && (view.allocated_width() != target_w || view.allocated_height() != target_h);
+                let needs_bounds = changed || req_w != target_w || req_h != target_h || alloc_mismatch;
+                let was_visible = view.is_visible();
+                let was_mapped = view.is_mapped();
+                view.set_can_focus(true);
+                if needs_bounds {
+                    view.set_size_request(target_w, target_h);
                     fixed.move_(&view, rect.x.round() as i32, rect.y.round() as i32);
                     view.queue_resize();
                 }
+                if !was_visible {
+                    view.show();
+                    any_newly_shown = true;
+                }
                 if id == active {
+                    active_was_mapped = was_mapped && !needs_bounds;
+                    if let Some(gdk_win) = view.window() {
+                        gdk_win.raise();
+                    }
                     focus_view = view;
                 }
             } else {
+                hidden_views.push((id, view));
+            }
+        }
+
+        // Pass 2: keep up to MAX_WARM_TABS recently visited full-viewport webviews mapped
+        // underneath the active view (for instant zero-remap tab switching), and hide all others.
+        let keep_warm_underneath = allow_warm_stack && active_was_mapped;
+        for (id, view) in hidden_views {
+            if keep_warm_underneath && warm_keep.contains(&id) && view.is_visible() {
+                view.set_can_focus(false);
+                if let Some(gdk_win) = view.window() {
+                    gdk_win.lower();
+                }
+            } else if view.is_visible() {
                 view.hide();
             }
         }
@@ -1338,12 +1522,15 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
         if dock_show {
             if !inspector_dock.is_visible() {
                 inspector_dock.show();
+                any_newly_shown = true;
             }
         } else if inspector_dock.is_visible() {
             inspector_dock.hide();
         }
 
-        enforce_chrome_z_order(&win);
+        if host_visibility_changed || any_newly_shown || dock_show {
+            enforce_chrome_z_order(&win);
+        }
         if focus {
             focus_view.grab_focus();
         }
@@ -1543,6 +1730,7 @@ fn remove_linux_content_tab(app: &AppHandle, win: &str, id: u64, destroy_widget:
             let mut borrow = cell.borrow_mut();
             let layer = borrow.get_mut(&win_label)?;
             layer.content_bounds.remove(&id);
+            layer.warm_tabs.retain(|&warm_id| warm_id != id);
             let wv = layer.content_views.remove(&id);
             let stage_cleanup = if layer.responsive_stage.hosted_tab == Some(id) {
                 layer.responsive_stage.hosted_tab = None;
@@ -1634,16 +1822,20 @@ fn apply_chrome_bounds(app: &AppHandle, win: &str, snapshot: &ShellSnapshot) {
 
 fn update_shell_viewport(app: &AppHandle, win: &str, metrics: ViewportMetrics) {
     let state = app.state::<ShellState>();
-    let updated = {
+    let (updated, unchanged_snapshot) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         let Some(inner) = browser.windows.get_mut(win) else {
             return;
         };
         if inner.snapshot.viewport == metrics {
-            return;
+            (None, Some(inner.snapshot.clone()))
+        } else {
+            inner.snapshot.viewport = metrics;
+            (
+                recompute_window_in_browser(&mut browser, win, &state.home_url),
+                None,
+            )
         }
-        inner.snapshot.viewport = metrics;
-        recompute_window_in_browser(&mut browser, win, &state.home_url)
     };
     if let Some((snapshot, plan)) = updated {
         if let Some(tab_id) = plan.close_inspector_tab {
@@ -1656,6 +1848,48 @@ fn update_shell_viewport(app: &AppHandle, win: &str, metrics: ViewportMetrics) {
         emit_shell_state(app, win, &snapshot);
         #[cfg(target_os = "linux")]
         backdrop::notify_state_changed(app, win);
+    } else if let Some(snapshot) = unchanged_snapshot {
+        #[cfg(target_os = "linux")]
+        ensure_linux_content_bounds_synced(app, win, &snapshot);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_content_bounds_synced(app: &AppHandle, win: &str, snapshot: &ShellSnapshot) {
+    let visible = snapshot.visible_web_tabs();
+    if visible.is_empty() {
+        return;
+    }
+    let viewport = snapshot.viewport;
+    let needs_sync = CONTENT_LAYERS.with(|cell| {
+        use gtk::prelude::WidgetExt;
+        let Ok(layers) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(layer) = layers.get(win) else {
+            return false;
+        };
+        let vw = viewport.width.round().max(1.0) as i32;
+        let vh = viewport.height.round().max(1.0) as i32;
+        if layer.last_host_size != Some((vw, vh)) {
+            return true;
+        }
+        visible.iter().any(|(id, rect)| {
+            let Some(view) = layer.content_views.get(id) else {
+                return false;
+            };
+            let target_w = rect.width.round().max(1.0) as i32;
+            let target_h = rect.height.round().max(1.0) as i32;
+            let (req_w, req_h) = view.size_request();
+            layer.content_bounds.get(id) != Some(rect)
+                || req_w != target_w
+                || req_h != target_h
+                || (view.is_mapped()
+                    && (view.allocated_width() != target_w || view.allocated_height() != target_h))
+        })
+    });
+    if needs_sync {
+        sync_linux_content_views(app, win, snapshot, false);
     }
 }
 
@@ -1692,6 +1926,7 @@ fn observe_linux_window_allocation(app: &AppHandle, win: &str, window: &tauri::W
         });
     };
     let on_scale = queue_viewport.clone();
+    let on_map = queue_viewport.clone();
     // GTK configure events can describe a child surface, such as a WebKit form validation
     // tooltip. Only the toplevel widget's allocation describes the browser viewport.
     gtk_window.connect_size_allocate(move |widget, allocation| {
@@ -1703,6 +1938,13 @@ fn observe_linux_window_allocation(app: &AppHandle, win: &str, window: &tauri::W
     });
     gtk_window.connect_scale_factor_notify(move |widget| {
         on_scale(
+            widget.allocated_width(),
+            widget.allocated_height(),
+            widget.scale_factor(),
+        );
+    });
+    gtk_window.connect_map(move |widget| {
+        on_map(
             widget.allocated_width(),
             widget.allocated_height(),
             widget.scale_factor(),
@@ -1729,6 +1971,7 @@ fn recompute_layout_and_visibility(
     history: &HistoryStore,
     preferences: &UserPreferences,
     wallpapers: &WallpaperStore,
+    shields: &ShieldsStore,
     home_url: &str,
 ) -> SurfaceSyncPlan {
     let active_overlay = inner.snapshot.active_overlay;
@@ -1915,6 +2158,19 @@ fn recompute_layout_and_visibility(
     inner.snapshot.has_active_download = downloads.has_active();
     inner.snapshot.aggregate_download_progress = downloads.aggregate_progress();
     inner.snapshot.can_reopen_closed_tab = !inner.closed_tabs.is_empty();
+    inner.snapshot.closed_tabs = inner
+        .closed_tabs
+        .recent()
+        .into_iter()
+        .take(15)
+        .map(|entry| ClosedTabSummary {
+            title: entry.tab.title.clone(),
+            url: entry.tab.url.clone(),
+            page_kind: entry.tab.page_kind.clone(),
+            favicon_data_url: entry.tab.favicon_data_url.clone(),
+            closed_at_ms: entry.closed_at_ms,
+        })
+        .collect();
     if inner.private_session_id.is_none() {
         if inner.sync_with_workspace {
             let live_session = build_persisted_session(inner);
@@ -1934,6 +2190,13 @@ fn recompute_layout_and_visibility(
     }
     inner.snapshot.wallpaper_count = wallpapers.defaults_count();
     inner.snapshot.wallpaper = inner.wallpaper_state.snapshot(wallpapers);
+    let active_host = if matches!(inner.snapshot.active_page, ShellPage::Web) {
+        host_from_url(&inner.snapshot.navigation.url)
+    } else {
+        None
+    };
+    let active_tab_stats = inner.tab_shields.get(&inner.snapshot.active_tab);
+    inner.snapshot.shields = shields.snapshot_for(active_host.as_deref(), active_tab_stats);
 
     if sidebar_open {
         inner.snapshot.sidebar_surface_visible = true;
@@ -1987,6 +2250,7 @@ fn recompute_window_in_browser(
         history,
         preferences,
         wallpapers,
+        shields,
         private_session,
         windows,
         ..
@@ -2014,6 +2278,7 @@ fn recompute_window_in_browser(
         history,
         preferences,
         wallpapers,
+        shields,
         home_url,
     );
     Some((inner.snapshot.clone(), plan))
@@ -2448,12 +2713,32 @@ fn attach_webkit_downloads(
 }
 
 #[cfg(target_os = "linux")]
+fn build_memory_pressure_settings() -> webkit2gtk::MemoryPressureSettings {
+    let mut mps = webkit2gtk::MemoryPressureSettings::new();
+    // Encourage WebKitGTK to release decoded images and unused caches earlier on heavy sites
+    // while keeping kill_threshold disabled (0.0) so tabs are never terminated.
+    mps.set_memory_limit(512);
+    // Raise strict threshold before conservative threshold so conservative < strict holds.
+    mps.set_strict_threshold(0.75);
+    mps.set_conservative_threshold(0.5);
+    mps.set_kill_threshold(0.0);
+    mps.set_poll_interval(10.0);
+    mps
+}
+
+#[cfg(target_os = "linux")]
 fn configure_content_web_context(app: &AppHandle, wv: &webkit2gtk::WebView) {
     use glib::object::ObjectType;
     use webkit2gtk::{
         CacheModel, CookieAcceptPolicy, CookieManagerExt, CookiePersistentStorage, WebContextExt,
-        WebViewExt, WebsiteDataManagerExt,
+        WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
     };
+
+    static NETWORK_PRESSURE_CONFIGURED: std::sync::Once = std::sync::Once::new();
+    NETWORK_PRESSURE_CONFIGURED.call_once(|| {
+        let mut mps = build_memory_pressure_settings();
+        WebsiteDataManager::set_memory_pressure_settings(&mut mps);
+    });
 
     let Some(ctx) = wv.context() else {
         return;
@@ -2531,6 +2816,10 @@ fn configure_content_webview_settings(wv: &webkit2gtk::WebView) {
     use webkit2gtk::{SettingsExt, WebViewExt};
 
     if let Some(settings) = WebViewExt::settings(wv) {
+        // Explicitly enable persistent HTML5 storage (localStorage, IndexedDB, WebSQL)
+        // so web apps and QR/OAuth logins behave identically to Chrome/Brave across restarts.
+        settings.set_enable_html5_local_storage(true);
+        settings.set_enable_html5_database(true);
         // Keep multi-tab RAM lean (no bfcache DOM retention) while enabling smooth GPU-assisted browsing.
         settings.set_enable_page_cache(false);
         settings.set_enable_smooth_scrolling(true);
@@ -2543,13 +2832,184 @@ fn configure_content_webview_settings(wv: &webkit2gtk::WebView) {
         settings.set_javascript_can_open_windows_automatically(true);
         settings.set_allow_modal_dialogs(true);
 
-        // Ensure standard browser UA token is present so identity providers (Google/Facebook OAuth)
-        // recognize Nimble as a full desktop browser rather than an embedded webview.
-        if let Some(ua) = settings.user_agent()
-            && !ua.contains("Safari/")
-        {
-            settings.set_user_agent(Some(&format!("{ua} Version/18.0 Safari/605.1.15")));
+        // Ensure a standard Safari WebKit User-Agent (replacing WebKitGTK's synthetic
+        // `Version/60.5` token with `Version/18.0`) so identity providers and session
+        // verifiers (Google/Facebook/Pinterest) recognize Nimble consistently on every load.
+        if let Some(ua) = settings.user_agent() {
+            let ua_str = ua.as_str();
+            if ua_str.contains("Version/60.5") {
+                settings.set_user_agent(Some(&ua_str.replace("Version/60.5", "Version/18.0")));
+            } else if !ua_str.contains("Safari/") {
+                settings.set_user_agent(Some(&format!("{ua_str} Version/18.0 Safari/605.1.15")));
+            }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shields_config_for_url(
+    state: &ShellState,
+    raw_url: &str,
+) -> (PathBuf, String, SiteShieldsConfig) {
+    let host = host_from_url(raw_url);
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    let config = browser.shields.effective_for_host(host.as_deref());
+    let custom = browser.shields.custom_rules.clone();
+    (state.content_filters_dir.clone(), custom, config)
+}
+
+#[cfg(target_os = "linux")]
+fn record_tab_shields_block(app: &AppHandle, win: &str, id: u64, domain: &str) {
+    thread_local! {
+        static SHIELDS_EMIT_PENDING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    }
+
+    let state = app.state::<ShellState>();
+    let should_emit = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let is_regular = browser.profile_for(win) == Ok(None);
+        let Some(inner) = browser.windows.get_mut(win) else {
+            return;
+        };
+        if !inner.snapshot.tabs.iter().any(|tab| tab.id == id) {
+            return;
+        }
+        inner.tab_shields.entry(id).or_default().record(domain);
+        let is_active = inner.snapshot.active_tab == id;
+        if is_regular {
+            browser.shields.total_blocked = browser.shields.total_blocked.saturating_add(1);
+        }
+        is_active
+    };
+
+    if !should_emit {
+        return;
+    }
+
+    let app_h = app.clone();
+    let win_label = win.to_string();
+    let _ = app.run_on_main_thread(move || {
+        let inserted = SHIELDS_EMIT_PENDING.with(|set| set.borrow_mut().insert(win_label.clone()));
+        if !inserted {
+            return;
+        }
+        let app_inner = app_h.clone();
+        let win_inner = win_label.clone();
+        glib::timeout_add_local_once(Duration::from_millis(160), move || {
+            SHIELDS_EMIT_PENDING.with(|set| {
+                set.borrow_mut().remove(&win_inner);
+            });
+            let state = app_inner.state::<ShellState>();
+            let snapshot = {
+                let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                recompute_window_in_browser(&mut browser, &win_inner, &state.home_url)
+                    .map(|(snap, _)| snap)
+            };
+            if let Some(snap) = snapshot {
+                emit_shell_state(&app_inner, &win_inner, &snap);
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn create_tab_user_content_manager(
+    app: &AppHandle,
+    win: &str,
+    id: u64,
+    initial_url: &str,
+) -> webkit2gtk::UserContentManager {
+    use webkit2gtk::UserContentManagerExt;
+
+    let manager = webkit2gtk::UserContentManager::new();
+    let state = app.state::<ShellState>();
+    let (store_dir, custom_rules, config) = shields_config_for_url(&state, initial_url);
+    shields::linux::apply_site_config_to_manager(&store_dir, &custom_rules, &manager, &config);
+
+    if manager.register_script_message_handler("nimbleShields") {
+        let app_h = app.clone();
+        let win_label = win.to_string();
+        manager.connect_script_message_received(Some("nimbleShields"), move |_mgr, js_result| {
+            if let Some(val) = js_result.js_value() {
+                let raw = val.to_string();
+                let clean = raw.trim();
+                if let Some(url) = clean.strip_prefix("url:") {
+                    let state = app_h.state::<ShellState>();
+                    let level = {
+                        let browser = state.browser.lock().expect("shell state lock poisoned");
+                        let top_url = browser
+                            .windows
+                            .get(&win_label)
+                            .map(|inner| {
+                                if inner.snapshot.active_tab == id {
+                                    inner.snapshot.navigation.url.clone()
+                                } else {
+                                    inner
+                                        .background_navigation
+                                        .get(&id)
+                                        .map(|n| n.url.clone())
+                                        .unwrap_or_default()
+                                }
+                            })
+                            .unwrap_or_default();
+                        let host = host_from_url(&top_url);
+                        let cfg = browser.shields.effective_for_host(host.as_deref());
+                        if cfg.enabled {
+                            cfg.level
+                        } else {
+                            shields::BlockingLevel::Off
+                        }
+                    };
+                    if let Some(domain) = shields::linux::match_blocked_resource(url, level) {
+                        record_tab_shields_block(&app_h, &win_label, id, &domain);
+                    }
+                } else if let Some(domain) = clean.strip_prefix("domain:") {
+                    if !domain.is_empty() && domain.len() <= 128 {
+                        record_tab_shields_block(&app_h, &win_label, id, domain);
+                    }
+                } else if !clean.is_empty() && clean.len() <= 128 {
+                    record_tab_shields_block(&app_h, &win_label, id, clean);
+                }
+            }
+        });
+    }
+    manager
+}
+
+#[cfg(target_os = "linux")]
+fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url: &str) {
+    use webkit2gtk::WebViewExt;
+
+    let Some(manager) = view.user_content_manager() else {
+        return;
+    };
+    let state = app.state::<ShellState>();
+    let (store_dir, custom_rules, config) = shields_config_for_url(&state, url);
+    shields::linux::apply_site_config_to_manager(&store_dir, &custom_rules, &manager, &config);
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_content_tab(app: &AppHandle, win: &str, id: u64) -> bool {
+    let win_label = win.to_string();
+    run_on_gtk_main_sync(app, move || {
+        let present = CONTENT_LAYERS.with(|cell| {
+            cell.borrow()
+                .get(&win_label)
+                .is_some_and(|layer| layer.content_views.contains_key(&id))
+        });
+        Ok(present)
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn record_active_tab_shields_block(app: &AppHandle, win: &str, domain: &str) {
+    let active_tab = app
+        .state::<ShellState>()
+        .snapshot_for(win)
+        .map(|s| s.active_tab);
+    if let Some(tab_id) = active_tab {
+        record_tab_shields_block(app, win, tab_id, domain);
     }
 }
 
@@ -2560,24 +3020,107 @@ fn attach_webkit_policy_and_new_window(
     wv: &webkit2gtk::WebView,
     enforce_navigation_scheme: bool,
 ) {
-    use gtk::prelude::Cast;
+    use glib::object::ObjectExt;
+    use gtk::prelude::{Cast, WidgetExt};
+    use std::cell::Cell;
     use webkit2gtk::{
-        NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt,
-        PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt, URIRequestExt,
-        URIResponseExt, WebViewExt, WindowPropertiesExt,
+        DeviceInfoPermissionRequest, NavigationPolicyDecision, NavigationPolicyDecisionExt,
+        PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision,
+        ResponsePolicyDecisionExt, URIRequestExt, URIResponseExt, WebViewExt, WindowPropertiesExt,
     };
 
-    wv.connect_decide_policy(move |_view, decision, decision_type| {
-        if enforce_navigation_scheme
-            && decision_type == PolicyDecisionType::NavigationAction
+    // Deny background device-enumeration probes (`navigator.mediaDevices.enumerateDevices`)
+    // cleanly so WebKitGTK's PipeWireCaptureDeviceManager does not hang waiting on the
+    // xdg-desktop-portal Camera D-Bus remote during ordinary page loads (e.g. Facebook).
+    wv.connect_permission_request(|_, request| {
+        if request.is::<DeviceInfoPermissionRequest>() {
+            request.deny();
+            return true;
+        }
+        false
+    });
+
+    // Keep Ctrl+scroll wheel zoom synchronized with Nimble's per-tab zoom state.
+    {
+        let app_for_scroll = app.clone();
+        let win_for_scroll = win.to_string();
+        let last_wheel_zoom = Cell::new(None::<Instant>);
+        wv.connect_event(move |_, ev| {
+            if ev.event_type() == gdk::EventType::Scroll
+                && let Some(scroll) = ev.downcast_ref::<gdk::EventScroll>()
+                && scroll.state().contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                let action = match scroll.direction() {
+                    gdk::ScrollDirection::Up => Some(ZoomAction::In),
+                    gdk::ScrollDirection::Down => Some(ZoomAction::Out),
+                    gdk::ScrollDirection::Smooth => {
+                        let (_, dy) = scroll.delta();
+                        if dy < -0.05 {
+                            Some(ZoomAction::In)
+                        } else if dy > 0.05 {
+                            Some(ZoomAction::Out)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    let now = Instant::now();
+                    let allow = last_wheel_zoom
+                        .get()
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(85));
+                    if allow {
+                        last_wheel_zoom.set(Some(now));
+                        let shell_state = app_for_scroll.state::<ShellState>();
+                        let _ =
+                            apply_tab_zoom(&app_for_scroll, &shell_state, &win_for_scroll, action);
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    let app_for_policy = app.clone();
+    let win_for_policy = win.to_string();
+    wv.connect_decide_policy(move |view, decision, decision_type| {
+        if decision_type == PolicyDecisionType::NavigationAction
             && let Some(nav_decision) = decision.dynamic_cast_ref::<NavigationPolicyDecision>()
             && let Some(action) = nav_decision.navigation_action()
             && let Some(uri) = action.request().and_then(|r| r.uri())
         {
-            if !is_allowed_popup_url(uri.as_str()) {
+            if enforce_navigation_scheme && !is_allowed_popup_url(uri.as_str()) {
                 decision.ignore();
                 return true;
             }
+            let current_url = view.uri().map(|u| u.to_string());
+            if let Some(ref cur) = current_url
+                && !cur.is_empty()
+                && cur != "about:blank"
+            {
+                let state = app_for_policy.state::<ShellState>();
+                let (_, _, cur_cfg) = shields_config_for_url(&state, cur);
+                if cur_cfg.enabled && cur_cfg.level != shields::BlockingLevel::Off {
+                    if let Some(domain) =
+                        shields::linux::match_blocked_resource(uri.as_str(), cur_cfg.level)
+                    {
+                        decision.ignore();
+                        record_active_tab_shields_block(&app_for_policy, &win_for_policy, &domain);
+                        return true;
+                    }
+                    if shields::is_ad_redirect_url(uri.as_str(), Some(cur.as_str())) {
+                        let domain =
+                            host_from_url(uri.as_str()).unwrap_or_else(|| "redirect".into());
+                        decision.ignore();
+                        record_active_tab_shields_block(&app_for_policy, &win_for_policy, &domain);
+                        return true;
+                    }
+                }
+            }
+            // Keep per-site Shields filters synchronized before the next top-level document loads.
+            sync_webview_shields_for_url(&app_for_policy, view, uri.as_str());
         }
 
         if decision_type == PolicyDecisionType::Response
@@ -2611,33 +3154,113 @@ fn attach_webkit_policy_and_new_window(
             .and_then(|req| req.uri())
             .map(|u| u.to_string())
             .unwrap_or_default();
+        let opener_url = opener_wv.uri().map(|u| u.to_string());
         let is_link_click = action.navigation_type() == webkit2gtk::NavigationType::LinkClicked;
+        let is_user_gesture = action.is_user_gesture();
 
         if !is_allowed_popup_url(&initial_url) {
             return None;
         }
 
+        let opener_config = {
+            let state = app_for_create.state::<ShellState>();
+            let (_, _, cfg) = shields_config_for_url(&state, opener_url.as_deref().unwrap_or(""));
+            cfg
+        };
+        if let Some(blocked_domain) = shields::linux::evaluate_popup_request(
+            &initial_url,
+            opener_url.as_deref(),
+            is_link_click,
+            is_user_gesture,
+            &opener_config,
+        ) {
+            record_active_tab_shields_block(&app_for_create, &win_for_create, &blocked_domain);
+            return None;
+        }
+
+        let child_ucm = webkit2gtk::UserContentManager::new();
+        {
+            let state = app_for_create.state::<ShellState>();
+            let (store_dir, custom_rules, config) = shields_config_for_url(&state, &initial_url);
+            shields::linux::apply_site_config_to_manager(
+                &store_dir,
+                &custom_rules,
+                &child_ucm,
+                &config,
+            );
+        }
         let child_wv = webkit2gtk::WebView::builder()
             .related_view(opener_wv)
+            .user_content_manager(&child_ucm)
             .build();
         configure_content_webview_settings(&child_wv);
+
+        // Guard redirect chains inside newly spawned popups (e.g. `window.open("about:blank")`
+        // followed by a JS redirect into an ad/affiliate popunder such as Shopee) before showing.
+        let blocked_child = Rc::new(Cell::new(false));
+        {
+            let blocked_flag = Rc::clone(&blocked_child);
+            let app_for_child_nav = app_for_create.clone();
+            let win_for_child_nav = win_for_create.clone();
+            let opener_url_for_nav = opener_url.clone();
+            let opener_cfg_for_nav = opener_config.clone();
+            child_wv.connect_decide_policy(move |view, decision, decision_type| {
+                if decision_type == PolicyDecisionType::NavigationAction
+                    && let Some(nav_decision) =
+                        decision.dynamic_cast_ref::<NavigationPolicyDecision>()
+                    && let Some(nav_action) = nav_decision.navigation_action()
+                    && let Some(uri) = nav_action.request().and_then(|r| r.uri())
+                    && let Some(blocked_domain) = shields::linux::evaluate_child_popup_navigation(
+                        uri.as_str(),
+                        opener_url_for_nav.as_deref(),
+                        is_link_click,
+                        &opener_cfg_for_nav,
+                    )
+                {
+                    blocked_flag.set(true);
+                    decision.ignore();
+                    view.stop_loading();
+                    record_active_tab_shields_block(
+                        &app_for_child_nav,
+                        &win_for_child_nav,
+                        &blocked_domain,
+                    );
+                    return true;
+                }
+                false
+            });
+        }
+
         attach_webkit_policy_and_new_window(&app_for_create, &win_for_create, &child_wv, true);
 
         let app_for_show = app_for_create.clone();
         let win_for_show = win_for_create.clone();
         let shown = Rc::new(RefCell::new(false));
         let url_hint = initial_url.clone();
+        let blocked_for_show = Rc::clone(&blocked_child);
+        let opener_url_for_show = opener_url;
+        let opener_cfg_for_show = opener_config;
         child_wv.connect_ready_to_show(move |view| {
-            if *shown.borrow() {
+            if *shown.borrow() || blocked_for_show.get() {
                 return;
             }
-            *shown.borrow_mut() = true;
-
             let live_url = view
                 .uri()
                 .map(|u| u.to_string())
                 .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| url_hint.clone());
+            if let Some(blocked_domain) = shields::linux::evaluate_child_popup_navigation(
+                &live_url,
+                opener_url_for_show.as_deref(),
+                is_link_click,
+                &opener_cfg_for_show,
+            ) {
+                blocked_for_show.set(true);
+                view.stop_loading();
+                record_active_tab_shields_block(&app_for_show, &win_for_show, &blocked_domain);
+                return;
+            }
+            *shown.borrow_mut() = true;
             let props = view.window_properties();
             let geom = props.as_ref().map(|p| p.geometry());
             let Some(snapshot) = app_for_show
@@ -3509,6 +4132,7 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
     }
 }
 
+#[allow(dead_code)]
 #[cfg(target_os = "linux")]
 fn attach_webkit_navigation_signals(app: &AppHandle, win: &str, content: &Webview, id: u64) {
     let app_handle = app.clone();
@@ -3684,6 +4308,16 @@ fn attach_webkit_content_signals_on_view(
             let matching_err = active_err.filter(|(err_uri, _, _)| err_uri == &uri);
             if event == LoadEvent::Committed && matching_err.is_none() {
                 record_committed_url(&app_h, &w, id, &uri, view);
+                {
+                    let state = app_h.state::<ShellState>();
+                    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                    if let Some(inner) = browser.windows.get_mut(&w)
+                        && let Some(stats) = inner.tab_shields.get_mut(&id)
+                    {
+                        stats.reset();
+                    }
+                }
+                sync_webview_shields_for_url(&app_h, view, &uri);
             }
 
             if event == LoadEvent::Committed
@@ -3824,11 +4458,56 @@ fn attach_webkit_content_signals_on_view(
     }
 
     {
+        use webkit2gtk::{URIRequestExt, WebResourceExt};
+        let app_h = app_handle.clone();
+        let w = win_label.clone();
+        wv.connect_resource_load_started(move |view, resource, request| {
+            let Some(req_uri) = request.uri().map(|u| u.to_string()) else {
+                return;
+            };
+            let top_uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            if req_uri == top_uri {
+                return;
+            }
+            let app_r = app_h.clone();
+            let win_r = w.clone();
+            resource.connect_failed(move |_res, _err| {
+                let state = app_r.state::<ShellState>();
+                let level = {
+                    let host = host_from_url(&top_uri);
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    let cfg = browser.shields.effective_for_host(host.as_deref());
+                    if cfg.enabled {
+                        cfg.level
+                    } else {
+                        shields::BlockingLevel::Off
+                    }
+                };
+                if let Some(domain) = shields::linux::match_blocked_resource(&req_uri, level) {
+                    record_tab_shields_block(&app_r, &win_r, id, &domain);
+                }
+            });
+        });
+    }
+
+    {
         let app_h = app_handle;
         let w = win_label;
+        let last_emitted = Rc::new(std::cell::Cell::new((
+            false,
+            -1.0_f64,
+            Instant::now() - Duration::from_secs(1),
+        )));
         wv.connect_estimated_load_progress_notify(move |view| {
             let progress = view.estimated_load_progress().clamp(0.0, 1.0);
             let is_loading = view.is_loading();
+            let (prev_loading, prev_progress, prev_at) = last_emitted.get();
+            let meaningful_step = (progress - prev_progress).abs() >= 0.05
+                && prev_at.elapsed() >= Duration::from_millis(75);
+            if is_loading == prev_loading && progress < 0.99 && !meaningful_step {
+                return;
+            }
+            last_emitted.set((is_loading, progress, Instant::now()));
             update_tab_navigation(&app_h, &w, id, |navigation| {
                 navigation.is_loading = is_loading;
                 navigation.load_progress = progress;
@@ -3875,16 +4554,66 @@ fn create_content_with_session(
     session: Option<Vec<u8>>,
 ) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    if let Some(private_id) = app.state::<ShellState>().profile_for(win)? {
+    {
+        let state = app.state::<ShellState>();
+        let (private_id, restore_session_cookies, block_3p_cookies) = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            let private_id = browser.profile_for(win)?;
+            let restore_session_cookies =
+                browser.preferences.startup == StartupPreference::RestoreSession;
+            let block_3p_cookies = browser.shields.defaults.block_third_party_cookies;
+            (private_id, restore_session_cookies, block_3p_cookies)
+        };
         let handle = app.clone();
         let win = win.to_string();
+        let profile_dir = profile.to_path_buf();
         return run_on_gtk_main_sync(app, move || {
             use gtk::prelude::WidgetExt;
             use webkit2gtk::{BackForwardListExt, WebViewExt, WebViewSessionState};
 
-            let context = private::context(&handle, private_id)?;
-            let view = webkit2gtk::WebView::builder().web_context(&context).build();
-            place_native_content_view(&win, id, &view, bounds)?;
+            let context = if let Some(pid) = private_id {
+                private::context(&handle, pid)?
+            } else {
+                storage::linux::regular_context(
+                    &handle,
+                    &profile_dir,
+                    restore_session_cookies,
+                    block_3p_cookies,
+                )
+            };
+            let ucm = create_tab_user_content_manager(&handle, &win, id, url.as_str());
+            let view = webkit2gtk::WebView::builder()
+                .web_context(&context)
+                .user_content_manager(&ucm)
+                .build();
+            // Re-read the freshest bounds on the GTK main thread so a concurrent tiling WM
+            // configure (e.g. Hyprland resizing from 1280x800 to 1920x1080 on startup) never
+            // leaves the newly created content WebView stuck at stale initial dimensions.
+            if let Some(win_handle) = handle.get_window(&win)
+                && let Ok(gtk_win) = win_handle.gtk_window()
+            {
+                let alloc_w = gtk_win.allocated_width();
+                let alloc_h = gtk_win.allocated_height();
+                if alloc_w > 1 && alloc_h > 1 {
+                    update_shell_viewport(
+                        &handle,
+                        &win,
+                        ViewportMetrics {
+                            width: f64::from(alloc_w),
+                            height: f64::from(alloc_h),
+                            scale_factor: f64::from(gtk_win.scale_factor().max(1)),
+                        },
+                    );
+                }
+            }
+            let fresh_bounds = handle
+                .state::<ShellState>()
+                .snapshot_for(&win)
+                .map(|snap| snap.tab_bounds(id))
+                .unwrap_or(bounds);
+            // Configure settings, UA, policies, and signals BEFORE the first request fires.
+            configure_content_webview_settings(&view);
+            place_native_content_view(&win, id, &view, fresh_bounds)?;
             attach_webkit_content_signals_on_view(&handle, &win, &view, id, true);
             apply_tab_mute(&handle, &win, id, Some(url.as_str()));
             backdrop::attach_webkit(&handle, &win, &view, id);
@@ -3908,48 +4637,30 @@ fn create_content_with_session(
         });
     }
 
-    let window = app.get_window(win).ok_or("window is unavailable")?;
-    let initial_url = if session.is_some() {
-        Url::parse("about:blank").expect("valid blank URL")
-    } else {
-        url.clone()
-    };
-    let builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
-        .data_directory(profile.to_path_buf())
-        .focused(false)
-        .on_navigation(is_allowed_content_navigation);
-    let view = window
-        .add_child(
-            builder,
-            LogicalPosition::new(bounds.x, bounds.y),
-            LogicalSize::new(bounds.width, bounds.height),
-        )
-        .map_err(|error| format!("failed to create tab: {error}"))?;
-    #[cfg(target_os = "linux")]
-    {
-        reparent_content_into_layer(win, id, &view, bounds, show_now);
-        attach_webkit_navigation_signals(app, win, &view, id);
-        apply_tab_mute(app, win, id, Some(url.as_str()));
-        backdrop::attach(app, win, &view, id);
-        if let Some(session) = session {
-            with_linux_content_tab(app, win, id, move |wv| {
-                use webkit2gtk::{BackForwardListExt, WebViewExt, WebViewSessionState};
-                wv.restore_session_state(&WebViewSessionState::new(&glib::Bytes::from_owned(
-                    session,
-                )));
-                if let Some(item) = wv.back_forward_list().and_then(|list| list.current_item()) {
-                    wv.go_to_back_forward_list_item(&item);
-                } else {
-                    wv.load_uri(url.as_str());
-                }
-            });
-        }
-    }
     #[cfg(not(target_os = "linux"))]
-    if !show_now {
-        let _ = view.hide();
+    {
+        let window = app.get_window(win).ok_or("window is unavailable")?;
+        let initial_url = if session.is_some() {
+            Url::parse("about:blank").expect("valid blank URL")
+        } else {
+            url.clone()
+        };
+        let builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
+            .data_directory(profile.to_path_buf())
+            .focused(false)
+            .on_navigation(is_allowed_content_navigation);
+        let view = window
+            .add_child(
+                builder,
+                LogicalPosition::new(bounds.x, bounds.y),
+                LogicalSize::new(bounds.width, bounds.height),
+            )
+            .map_err(|error| format!("failed to create tab: {error}"))?;
+        if !show_now {
+            let _ = view.hide();
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Creating a new tab is instantaneous and allocates ZERO WebKitWebView/process until navigation.
@@ -4139,13 +4850,38 @@ fn schedule_tab_selection_save(app: &AppHandle) {
     }
 
     let app_state = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    run_on_gtk_main_now(app, move || {
         if SAVE_PENDING.replace(true) {
             return;
         }
-        glib::idle_add_local_once(move || {
+        glib::timeout_add_local_once(Duration::from_millis(450), move || {
             SAVE_PENDING.set(false);
-            persist_session_if_enabled(&app_state.state::<ShellState>());
+            let snapshot_to_save = {
+                let state = app_state.state::<ShellState>();
+                if !state.persist_session {
+                    None
+                } else {
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    let store = browser
+                        .windows
+                        .get(MAIN_WINDOW_LABEL)
+                        .map(|inner| {
+                            let mut store = browser.workspace_store.clone();
+                            if inner.sync_with_workspace {
+                                let live = build_persisted_session(inner);
+                                store.sync_live_tabs(live.tabs, live.active_index);
+                            }
+                            store
+                        })
+                        .unwrap_or_else(|| browser.workspace_store.clone());
+                    Some((store, state.session_path.clone()))
+                }
+            };
+            if let Some((store, path)) = snapshot_to_save {
+                std::thread::spawn(move || {
+                    let _ = store.save_to_path(&path);
+                });
+            }
         });
     });
 }
@@ -4276,13 +5012,14 @@ fn decide_tear_out_target(
 fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
     if is_primary_browser_window(win) {
         persist_session_if_enabled(state);
-        let prefs = state
-            .browser
-            .lock()
-            .expect("shell state lock poisoned")
-            .preferences
-            .clone();
+        #[cfg(target_os = "linux")]
+        storage::linux::flush_session_cookies_sync(app);
+        let (prefs, shields) = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            (browser.preferences.clone(), browser.shields.clone())
+        };
         let _ = prefs.save_to_path(&state.preferences_path);
+        let _ = shields.save_to_path(&state.shields_path);
     }
     let (tab_ids, open_inspector_tab, ended_session) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
@@ -4391,6 +5128,15 @@ fn attach_browser_window_chrome(
             let state = app_handle_for_events.state::<ShellState>();
             if is_primary_browser_window(&win_for_events) {
                 persist_session_if_enabled(&state);
+                #[cfg(target_os = "linux")]
+                storage::linux::flush_session_cookies_sync(&app_handle_for_events);
+                let shields = state
+                    .browser
+                    .lock()
+                    .expect("shell state lock poisoned")
+                    .shields
+                    .clone();
+                let _ = shields.save_to_path(&state.shields_path);
             }
             return;
         }
@@ -4442,6 +5188,45 @@ fn attach_browser_window_chrome(
         .show()
         .map_err(|err| format!("failed to show window `{win}`: {err}"))?;
     let _ = topbar.set_focus();
+
+    #[cfg(target_os = "linux")]
+    {
+        // On tiling Wayland compositors (e.g. Hyprland), the initial configure/allocation can
+        // land right after `show()`. Re-check allocation after map + settle so neither the
+        // chrome nor a restored startup content WebView can stay at INITIAL_WINDOW_WIDTH.
+        let sync_from_gtk = |app_h: &AppHandle, win_l: &str| {
+            use gtk::prelude::WidgetExt;
+            if let Some(w) = app_h.get_window(win_l)
+                && let Ok(gtk_win) = w.gtk_window()
+            {
+                let alloc_w = gtk_win.allocated_width();
+                let alloc_h = gtk_win.allocated_height();
+                if alloc_w > 1 && alloc_h > 1 {
+                    update_shell_viewport(
+                        app_h,
+                        win_l,
+                        ViewportMetrics {
+                            width: f64::from(alloc_w),
+                            height: f64::from(alloc_h),
+                            scale_factor: f64::from(gtk_win.scale_factor().max(1)),
+                        },
+                    );
+                }
+            }
+        };
+        let app_idle = app.clone();
+        let win_idle = win.to_string();
+        run_on_gtk_main_now(app, move || {
+            let app_t1 = app_idle.clone();
+            let win_t1 = win_idle.clone();
+            glib::idle_add_local_once(move || {
+                sync_from_gtk(&app_t1, &win_t1);
+            });
+            glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                sync_from_gtk(&app_idle, &win_idle);
+            });
+        });
+    }
 
     if let Some(side) = side
         && env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
@@ -4659,6 +5444,7 @@ fn open_browser_window(
                 active_page: page.clone(),
                 tabs: vec![tab_summary],
                 can_reopen_closed_tab: false,
+                closed_tabs: Vec::new(),
                 workspaces: Vec::new(),
                 active_workspace_id: None,
                 quick_sites: Vec::new(),
@@ -4696,6 +5482,7 @@ fn open_browser_window(
                 wallpaper_count: state.wallpaper_count,
                 wallpaper: initial_wallpaper,
                 qr_dialog: None,
+                shields: browser.shields.snapshot_for(None, None),
             },
             tools_requested: false,
             find_requested: false,
@@ -4703,6 +5490,7 @@ fn open_browser_window(
             tab_pages,
             tab_favicons,
             tab_zooms: HashMap::new(),
+            tab_shields: HashMap::new(),
             pending_restore_urls: HashMap::new(),
             tab_last_active,
             closed_tabs: ClosedTabStack::default(),
@@ -4775,7 +5563,7 @@ fn open_browser_window(
             cleanup_closed_window(app, state, &target_win);
             return Err(err);
         }
-        sync_shell_after_mutation(app, state, &target_win, |inner| {
+        if let Some(snapshot) = sync_shell_after_mutation(app, state, &target_win, |inner| {
             inner.pending_restore_urls.remove(&tab_id);
             inner.navigated_tabs.insert(tab_id);
             inner.tab_pages.insert(tab_id, ShellPage::Web);
@@ -4783,7 +5571,9 @@ fn open_browser_window(
             inner.snapshot.navigation.is_loading = true;
             inner.snapshot.navigation.load_progress = 0.08;
             inner.snapshot.navigation.security = classify_url_security(url.as_str());
-        });
+        }) {
+            apply_all_bounds(app, &target_win, &snapshot);
+        }
     }
 
     let _ = window.set_focus();
@@ -4926,6 +5716,16 @@ fn activate_tab(
     win: &str,
     id: u64,
 ) -> Result<ShellSnapshot, String> {
+    activate_tab_with_emit(app, state, win, id, true)
+}
+
+fn activate_tab_with_emit(
+    app: &AppHandle,
+    state: &ShellState,
+    win: &str,
+    id: u64,
+    emit_to_topbar: bool,
+) -> Result<ShellSnapshot, String> {
     tab_actions::wake_other_pane(app, state, win, id)?;
     let (previous, bounds, lazy_restore_url) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
@@ -4971,9 +5771,9 @@ fn activate_tab(
         }
     }
 
-    let (snapshot, plan) = {
+    let (snapshot, plan, was_finding) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        {
+        let was_finding = {
             let inner = browser
                 .windows
                 .get_mut(win)
@@ -4997,7 +5797,8 @@ fn activate_tab(
                 inner.qr_dialog_requested = None;
                 inner.pending_qr_png = None;
             }
-            if inner.find_requested || inner.snapshot.find_in_page.visible {
+            let had_find = inner.find_requested || inner.snapshot.find_in_page.visible;
+            if had_find {
                 inner.find_requested = false;
                 inner.snapshot.find_in_page.query.clear();
                 inner.snapshot.find_in_page.match_count = 0;
@@ -5015,9 +5816,11 @@ fn activate_tab(
                 }
                 inner.snapshot.popup_surface_visible = false;
             }
-        }
-        recompute_window_in_browser(&mut browser, win, &state.home_url)
-            .ok_or("window is unavailable")?
+            had_find
+        };
+        let (snapshot, plan) = recompute_window_in_browser(&mut browser, win, &state.home_url)
+            .ok_or("window is unavailable")?;
+        (snapshot, plan, was_finding)
     };
 
     if let Some(close_tab_id) = plan.close_inspector_tab {
@@ -5029,15 +5832,33 @@ fn activate_tab(
 
     #[cfg(target_os = "linux")]
     {
-        with_linux_content_tab(app, win, previous, |wv| {
-            use webkit2gtk::{FindControllerExt, WebViewExt};
-            if let Some(fc) = wv.find_controller() {
-                fc.search_finish();
-            }
-        });
-        apply_chrome_bounds(app, win, &snapshot);
+        // Switch the visible content view FIRST (inline when on the GTK main thread) and skip
+        // redundant topbar `set_bounds` / Cairo input-region / backdrop updates when unchanged,
+        // so the topbar tab highlight and WebKit content switch together in a single frame.
         sync_linux_content_views(app, win, &snapshot, true);
-        backdrop::notify_state_changed(app, win);
+        if plan.chrome_bounds_changed {
+            let chrome_surface = chrome_surface_bounds(&snapshot);
+            let topbar_label = topbar_label_for_window(win);
+            let _ = apply_webview_bounds(app, &topbar_label, chrome_surface);
+        }
+        if plan.input_region_changed {
+            sync_chrome_input_from_state(app, win);
+        }
+        if was_finding {
+            with_linux_content_tab(app, win, previous, |wv| {
+                use webkit2gtk::{FindControllerExt, WebViewExt};
+                if let Some(fc) = wv.find_controller() {
+                    fc.search_finish();
+                }
+            });
+        }
+        if plan.backdrop_relevant_changed
+            || snapshot.tools_visible
+            || snapshot.sidebar_surface_visible
+            || snapshot.popup_surface_visible
+        {
+            backdrop::notify_state_changed(app, win);
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -5063,7 +5884,9 @@ fn activate_tab(
         }
     }
 
-    emit_shell_state(app, win, &snapshot);
+    if emit_to_topbar {
+        emit_shell_state(app, win, &snapshot);
+    }
     #[cfg(target_os = "linux")]
     if !snapshot.private_mode {
         schedule_tab_selection_save(app);
@@ -5087,12 +5910,21 @@ fn reopen_closed_tab(
     state: &ShellState,
     win: &str,
 ) -> Result<ShellSnapshot, String> {
+    reopen_closed_tab_at(app, state, win, 0)
+}
+
+fn reopen_closed_tab_at(
+    app: &AppHandle,
+    state: &ShellState,
+    win: &str,
+    index_from_top: usize,
+) -> Result<ShellSnapshot, String> {
     let popped = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser
             .windows
             .get_mut(win)
-            .and_then(|inner| inner.closed_tabs.pop())
+            .and_then(|inner| inner.closed_tabs.remove_from_top(index_from_top))
     };
     let Some(entry) = popped else {
         return state
@@ -5269,6 +6101,7 @@ fn close_tab_internal(
         inner.tab_pages.remove(&id);
         inner.tab_favicons.remove(&id);
         inner.tab_zooms.remove(&id);
+        inner.tab_shields.remove(&id);
         inner.pending_restore_urls.remove(&id);
         inner.tab_last_active.remove(&id);
         if inner
@@ -5537,8 +6370,9 @@ fn change_tab(app: &AppHandle, win: &str, action: TabAction) -> Result<ShellSnap
                 .snapshot_for(win)
                 .ok_or_else(|| "window is unavailable".to_string())
         }
-        TabAction::Select { id } => activate_tab(app, &state, win, id),
+        TabAction::Select { id } => activate_tab_with_emit(app, &state, win, id, false),
         TabAction::ReopenClosed => reopen_closed_tab(app, &state, win),
+        TabAction::ReopenClosedAt { index } => reopen_closed_tab_at(app, &state, win, index),
         TabAction::Reorder { id, to_index } => {
             let snapshot = sync_shell_after_mutation(app, &state, win, |inner| {
                 reorder_tabs(&mut inner.snapshot.tabs, id, to_index);
@@ -5596,18 +6430,37 @@ fn update_tab_navigation(
     update: impl FnOnce(&mut NavigationSnapshot),
 ) {
     let state = app.state::<ShellState>();
-    let (updates, title_changed, should_persist, is_active, active_title) = {
+    let (
+        updates,
+        title_changed,
+        should_persist,
+        is_active,
+        active_title,
+        quick_sites_to_save,
+        history_to_save,
+    ) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         let regular = browser.profile_for(win) == Ok(None);
         let (title_changed, url_changed, is_active, nav_url, nav_title, fav) = {
             let Some(inner) = browser.windows.get_mut(win) else {
                 return;
             };
+            let prev_bg_loading = (inner.snapshot.active_tab != id)
+                .then(|| inner.background_navigation.get(&id).map(|n| n.is_loading))
+                .flatten();
             let Some((title_changed, url_changed)) = apply_tab_navigation_update(inner, id, update)
             else {
                 return;
             };
             let is_active = inner.snapshot.active_tab == id;
+            if !is_active {
+                let next_bg_loading = inner.background_navigation.get(&id).map(|n| n.is_loading);
+                // Background tabs only expose title, url, and boolean is_loading in TabSummary;
+                // skip full snapshot recompute/IPC on intermediate progress ticks.
+                if !title_changed && !url_changed && prev_bg_loading == next_bg_loading {
+                    return;
+                }
+            }
             let (nav_url, nav_title) = if is_active {
                 (
                     inner.snapshot.navigation.url.clone(),
@@ -5633,6 +6486,8 @@ fn update_tab_navigation(
 
         let mut quick_sites_changed = false;
         let mut history_changed = false;
+        let mut quick_sites_to_save = None;
+        let mut history_to_save = None;
         if regular
             && browser.workspace_store.active_workspace_id.is_some()
             && (url_changed || title_changed)
@@ -5645,15 +6500,13 @@ fn update_tab_navigation(
                     .quick_sites_store
                     .record_visit(&nav_url, &nav_title, fav.clone(), now_ms);
             if quick_sites_changed {
-                let _ = browser
-                    .quick_sites_store
-                    .save_to_path(&state.quick_sites_path);
+                quick_sites_to_save = Some(browser.quick_sites_store.clone());
             }
             history_changed = browser
                 .history
                 .record_visit(&nav_url, &nav_title, fav, now_ms);
             if history_changed {
-                let _ = browser.history.save_to_path(&state.history_path);
+                history_to_save = Some(browser.history.clone());
             }
         }
 
@@ -5680,8 +6533,16 @@ fn update_tab_navigation(
             regular && (title_changed || url_changed),
             is_active,
             active_title,
+            quick_sites_to_save,
+            history_to_save,
         )
     };
+    if let Some(qs) = quick_sites_to_save {
+        let _ = qs.save_to_path(&state.quick_sites_path);
+    }
+    if let Some(hist) = history_to_save {
+        let _ = hist.save_to_path(&state.history_path);
+    }
     for (w, snap, plan) in updates {
         execute_surface_plan(app, &w, &snap, plan);
         emit_shell_state(app, &w, &snap);
@@ -5690,14 +6551,14 @@ fn update_tab_navigation(
         update_window_title(app, win, &active_title);
     }
     if should_persist {
-        persist_session_if_enabled(&state);
+        schedule_tab_selection_save(app);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn update_tab_favicon(app: &AppHandle, win: &str, id: u64, favicon_data_url: Option<String>) {
     let state = app.state::<ShellState>();
-    let updates: Vec<(String, ShellSnapshot)> = {
+    let (updates, regular, quick_sites_to_save, history_to_save) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         let regular = browser.profile_for(win) == Ok(None);
         let (changed, tab_url) = {
@@ -5733,18 +6594,18 @@ fn update_tab_favicon(app: &AppHandle, win: &str, id: u64, favicon_data_url: Opt
             return;
         }
         let mut shared_changed = false;
+        let mut quick_sites_to_save = None;
+        let mut history_to_save = None;
         if regular
             && let Some(ref fav) = favicon_data_url
             && browser.workspace_store.active_workspace_id.is_some()
         {
             if browser.quick_sites_store.update_favicon(&tab_url, fav) {
-                let _ = browser
-                    .quick_sites_store
-                    .save_to_path(&state.quick_sites_path);
+                quick_sites_to_save = Some(browser.quick_sites_store.clone());
                 shared_changed = true;
             }
             if browser.history.update_favicon(&tab_url, fav) {
-                let _ = browser.history.save_to_path(&state.history_path);
+                history_to_save = Some(browser.history.clone());
                 shared_changed = true;
             }
         }
@@ -5760,12 +6621,20 @@ fn update_tab_favicon(app: &AppHandle, win: &str, id: u64, favicon_data_url: Opt
                 out.push((w, snap));
             }
         }
-        out
+        (out, regular, quick_sites_to_save, history_to_save)
     };
+    if let Some(qs) = quick_sites_to_save {
+        let _ = qs.save_to_path(&state.quick_sites_path);
+    }
+    if let Some(hist) = history_to_save {
+        let _ = hist.save_to_path(&state.history_path);
+    }
     for (w, snap) in updates {
         emit_shell_state(app, &w, &snap);
     }
-    persist_regular_window_session(&state, win);
+    if regular {
+        schedule_tab_selection_save(app);
+    }
 }
 
 /// Tears down all live WebKit content views belonging to the outgoing workspace and
@@ -6078,6 +6947,11 @@ fn open_url_in_window_tab(
         new_id
     };
 
+    #[cfg(target_os = "linux")]
+    let has_native_view = has_linux_content_tab(app, win, tab_id);
+    #[cfg(not(target_os = "linux"))]
+    let has_native_view = false;
+
     if let Some(existing) = app.get_webview(&content_label(tab_id)) {
         existing
             .navigate(parsed.clone())
@@ -6085,6 +6959,19 @@ fn open_url_in_window_tab(
         sync_content_host(app, win, true, viewport);
         let _ = existing.show();
         let _ = existing.set_focus();
+    } else if has_native_view {
+        #[cfg(target_os = "linux")]
+        {
+            let url_str = parsed.to_string();
+            sync_content_host(app, win, true, viewport);
+            with_linux_content_tab(app, win, tab_id, move |wv| {
+                use gtk::prelude::WidgetExt;
+                use webkit2gtk::WebViewExt;
+                wv.load_uri(&url_str);
+                wv.show();
+                wv.grab_focus();
+            });
+        }
     } else {
         create_content_view(
             app,
@@ -7034,6 +7921,20 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 let _ = reload_window_tab(&app_handle, &shell_state, &w, None, false);
                 return true;
             }
+            if ctrl_shift && matches!(key, keys::a | keys::A) {
+                let topbar_label = topbar_label_for_window(&w);
+                if let Some(topbar) = app_handle.get_webview(&topbar_label) {
+                    let _ = topbar.set_focus();
+                }
+                let _ = app_handle.emit_to(
+                    &topbar_label,
+                    SHELL_FOCUS_EVENT,
+                    FocusDirective {
+                        target: "tab-search".to_string(),
+                    },
+                );
+                return true;
+            }
             if ctrl_shift && matches!(key, keys::t | keys::T) {
                 let _ = change_tab(&app_handle, &w, TabAction::ReopenClosed);
                 return true;
@@ -7436,6 +8337,10 @@ fn navigate_address(
     let target_url = resolved.url().clone();
 
     let has_tauri_webview = app.get_webview(&content_label(active_id)).is_some();
+    #[cfg(target_os = "linux")]
+    let has_native_webview = is_existing_navigated && has_linux_content_tab(&app, &win, active_id);
+    #[cfg(not(target_os = "linux"))]
+    let has_native_webview = false;
 
     if has_tauri_webview {
         let existing = app
@@ -7447,7 +8352,7 @@ fn navigate_address(
         sync_content_host(&app, &win, true, viewport);
         existing.show().map_err(|err| err.to_string())?;
         let _ = existing.set_focus();
-    } else if cfg!(target_os = "linux") && is_existing_navigated {
+    } else if has_native_webview {
         #[cfg(target_os = "linux")]
         {
             let url_str = target_url.to_string();
@@ -7628,22 +8533,46 @@ fn reload_or_stop(
     #[cfg(target_os = "linux")]
     {
         let tab_id = snap.active_tab;
-        let app_handle = app.clone();
-        let win_label = win.clone();
-        with_linux_content_tab(&app, &win, tab_id, move |wv| {
-            use webkit2gtk::WebViewExt;
-            if wv.is_loading() {
+        let was_loading = run_on_gtk_main_sync(&app, {
+            let win_label = win.clone();
+            move || {
+                use webkit2gtk::WebViewExt;
+                let loading = CONTENT_LAYERS.with(|cell| {
+                    cell.borrow()
+                        .get(&win_label)
+                        .and_then(|layer| layer.content_views.get(&tab_id))
+                        .is_some_and(|wv| wv.is_loading())
+                });
+                Ok(loading)
+            }
+        })
+        .unwrap_or(false);
+
+        if was_loading {
+            let app_handle = app.clone();
+            let win_label = win.clone();
+            with_linux_content_tab(&app, &win, tab_id, move |wv| {
+                use webkit2gtk::WebViewExt;
                 wv.stop_loading();
+                wv.evaluate_javascript(
+                    "if(document.documentElement){document.documentElement.style.opacity='';document.documentElement.style.transition='';}",
+                    None,
+                    None,
+                    None::<&gio::Cancellable>,
+                    |_| {},
+                );
                 update_tab_navigation(&app_handle, &win_label, tab_id, |nav| {
                     nav.is_loading = false;
                     nav.load_progress = 0.0;
                 });
-            } else {
-                wv.reload();
-            }
-        });
+            });
+            return Ok(snap);
+        }
+
+        return reload_window_tab(&app, &state, &win, Some(tab_id), false);
     }
 
+    #[cfg(not(target_os = "linux"))]
     Ok(snap)
 }
 
@@ -7731,6 +8660,22 @@ fn run_on_gtk_main_sync<T: Send + 'static>(
 }
 
 #[cfg(target_os = "linux")]
+fn trigger_reload_visual_flash(wv: &webkit2gtk::WebView) {
+    use webkit2gtk::WebViewExt;
+    // Brief Chromium/Brave-style document fade pulse before reload commits so reloads give
+    // unmistakable visual feedback even when WebKitGTK holds the previous painted frame.
+    // The new document replaces `documentElement` on commit; the timeout guarantees cleanup if
+    // a `beforeunload` prompt or Stop cancels the reload.
+    wv.evaluate_javascript(
+        "(function(){var r=document.documentElement;if(!r)return;r.style.transition='opacity 90ms ease';r.style.opacity='0.14';clearTimeout(window.__nimbleReloadFlashTimer);window.__nimbleReloadFlashTimer=setTimeout(function(){if(document.documentElement){document.documentElement.style.opacity='';document.documentElement.style.transition='';}},1600);})();",
+        None,
+        None,
+        None::<&gio::Cancellable>,
+        |_| {},
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn trigger_webkit_reload(
     wv: &webkit2gtk::WebView,
     tab_id: u64,
@@ -7748,6 +8693,10 @@ fn trigger_webkit_reload(
         BYPASS_RELOAD_ON_COMMIT.with(|cell| {
             cell.borrow_mut().remove(&tab_id);
         });
+        trigger_reload_visual_flash(wv);
+        if wv.is_loading() {
+            wv.stop_loading();
+        }
         if bypass_cache {
             wv.reload_bypass_cache();
         } else {
@@ -7771,6 +8720,7 @@ fn trigger_webkit_reload(
                 cell.borrow_mut().insert(tab_id);
             });
         }
+        trigger_reload_visual_flash(wv);
         wv.load_uri(url.as_str());
         return Ok(());
     }
@@ -7927,9 +8877,21 @@ fn reload_window_tab(
                 }
             }
 
-            state
-                .snapshot_for(win)
-                .ok_or_else(|| "window is unavailable".to_string())
+            let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
+                let nav = if inner.snapshot.active_tab == tab_id {
+                    Some(&mut inner.snapshot.navigation)
+                } else {
+                    inner.background_navigation.get_mut(&tab_id)
+                };
+                if let Some(nav) = nav {
+                    nav.is_loading = true;
+                    nav.load_progress = 0.08;
+                    nav.error_summary = None;
+                }
+            })
+            .ok_or_else(|| "window is unavailable".to_string())?;
+
+            Ok(snapshot)
         }
     }
 }
@@ -8246,10 +9208,162 @@ fn apply_tab_zoom(
         .ok_or_else(|| "window is unavailable".to_string())
 }
 
+#[cfg(target_os = "linux")]
+fn context_menu_css_for_appearance(appearance: AppearanceMode) -> &'static [u8] {
+    match appearance {
+        AppearanceMode::Dark => br#"
+window.popup,
+window.popup decoration {
+  background-color: transparent;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
+  border-radius: 14px;
+}
+menu,
+.context-menu {
+  background-color: #1f1f23;
+  background-image: none;
+  color: #f6f6f6;
+  border: 1px solid #515159;
+  border-radius: 14px;
+  padding: 8px;
+  font-family: "DM Sans", sans-serif;
+  font-size: 13.5px;
+  font-weight: 400;
+}
+menu menuitem,
+.context-menu menuitem {
+  min-height: 22px;
+  padding: 7px 14px 7px 4px;
+  margin: 1px 0;
+  border-radius: 8px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  color: #f6f6f6;
+  transition: background-color 110ms ease;
+}
+menu menuitem:hover,
+.context-menu menuitem:hover {
+  background-color: #36383a;
+  color: #f6f6f6;
+}
+menu menuitem:disabled,
+menu menuitem:disabled label,
+.context-menu menuitem:disabled,
+.context-menu menuitem:disabled label {
+  color: rgba(246, 246, 246, 0.42);
+}
+menu menuitem label,
+.context-menu menuitem label {
+  margin: 0;
+  padding: 0;
+}
+menu menuitem accelerator,
+.context-menu menuitem accelerator {
+  color: rgba(246, 246, 246, 0.62);
+  font-size: 11.5px;
+  margin-left: 16px;
+}
+menu menuitem check,
+menu menuitem radio {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+menu separator,
+.context-menu separator {
+  min-height: 1px;
+  margin: 6px 8px;
+  background-color: #515159;
+}
+menu arrow,
+.context-menu arrow {
+  color: rgba(246, 246, 246, 0.72);
+  min-width: 12px;
+  min-height: 12px;
+}
+"#,
+        AppearanceMode::Light => br#"
+window.popup,
+window.popup decoration {
+  background-color: transparent;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+  border-radius: 14px;
+}
+menu,
+.context-menu {
+  background-color: #dcdce2;
+  background-image: none;
+  color: #18181c;
+  border: 1px solid #b4b4c0;
+  border-radius: 14px;
+  padding: 8px;
+  font-family: "DM Sans", sans-serif;
+  font-size: 13.5px;
+  font-weight: 400;
+}
+menu menuitem,
+.context-menu menuitem {
+  min-height: 22px;
+  padding: 7px 14px 7px 4px;
+  margin: 1px 0;
+  border-radius: 8px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  color: #18181c;
+  transition: background-color 110ms ease;
+}
+menu menuitem:hover,
+.context-menu menuitem:hover {
+  background-color: #fafafd;
+  color: #18181c;
+}
+menu menuitem:disabled,
+menu menuitem:disabled label,
+.context-menu menuitem:disabled,
+.context-menu menuitem:disabled label {
+  color: rgba(24, 24, 28, 0.42);
+}
+menu menuitem label,
+.context-menu menuitem label {
+  margin: 0;
+  padding: 0;
+}
+menu menuitem accelerator,
+.context-menu menuitem accelerator {
+  color: rgba(24, 24, 28, 0.62);
+  font-size: 11.5px;
+  margin-left: 16px;
+}
+menu menuitem check,
+menu menuitem radio {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+menu separator,
+.context-menu separator {
+  min-height: 1px;
+  margin: 6px 8px;
+  background-color: #b4b4c0;
+}
+menu arrow,
+.context-menu arrow {
+  color: rgba(24, 24, 28, 0.72);
+  min-width: 12px;
+  min-height: 12px;
+}
+"#,
+    }
+}
+
 fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
     let bg = match appearance {
         AppearanceMode::Dark => tauri::window::Color(31, 31, 35, 255),
-        AppearanceMode::Light => tauri::window::Color(232, 232, 236, 255),
+        AppearanceMode::Light => tauri::window::Color(220, 220, 226, 255),
     };
     let state = app.state::<ShellState>();
     for win_label in state.open_window_labels() {
@@ -8261,9 +9375,10 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
     {
         let css_bytes = match appearance {
             AppearanceMode::Dark => b"eventbox { background-color: #1f1f23; }".to_vec(),
-            AppearanceMode::Light => b"eventbox { background-color: #e8e8ec; }".to_vec(),
+            AppearanceMode::Light => b"eventbox { background-color: #dcdce2; }".to_vec(),
         };
-        let _ = app.run_on_main_thread(move || {
+        let menu_css = context_menu_css_for_appearance(appearance);
+        run_on_gtk_main_now(app, move || {
             use gtk::prelude::{CssProviderExt, StyleContextExt, WidgetExt};
             let provider = gtk::CssProvider::new();
             let _ = provider.load_from_data(&css_bytes);
@@ -8275,6 +9390,22 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
                         .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
                 }
             });
+            if let Some(screen) = gdk::Screen::default() {
+                let menu_provider = gtk::CssProvider::new();
+                let _ = menu_provider.load_from_data(menu_css);
+                CONTEXT_MENU_CSS.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if let Some(prev) = slot.take() {
+                        gtk::StyleContext::remove_provider_for_screen(&screen, &prev);
+                    }
+                    gtk::StyleContext::add_provider_for_screen(
+                        &screen,
+                        &menu_provider,
+                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+                    );
+                    *slot = Some(menu_provider);
+                });
+            }
         });
     }
 }
@@ -8375,15 +9506,153 @@ fn update_preferences(
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
     state.require_regular(&win)?;
-    let next_appearance = {
+    let (next_appearance, restore_session) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser.preferences.apply_update(update)?;
         browser.preferences.save_to_path(&state.preferences_path)?;
-        browser.preferences.appearance
+        (
+            browser.preferences.appearance,
+            browser.preferences.startup == StartupPreference::RestoreSession,
+        )
     };
 
     apply_appearance_to_windows(&app, next_appearance);
+    #[cfg(target_os = "linux")]
+    storage::linux::set_persist_session_cookies(&app, restore_session);
 
+    sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn reapply_shields_to_open_tabs(
+    app: &AppHandle,
+    target_host: Option<&str>,
+    reload_win: Option<&str>,
+) {
+    let target_host = target_host.map(shields::normalize_host);
+    let reload_win = reload_win.map(str::to_string);
+    let app_h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        use webkit2gtk::WebViewExt;
+        let state = app_h.state::<ShellState>();
+        let views: Vec<(String, u64, webkit2gtk::WebView, bool)> = CONTENT_LAYERS.with(|cell| {
+            let layers = cell.borrow();
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            let mut out = Vec::new();
+            for (win_label, layer) in layers.iter() {
+                let active_id = browser
+                    .windows
+                    .get(win_label)
+                    .map(|inner| inner.snapshot.active_tab);
+                for (&tab_id, view) in &layer.content_views {
+                    out.push((
+                        win_label.clone(),
+                        tab_id,
+                        view.clone(),
+                        active_id == Some(tab_id),
+                    ));
+                }
+            }
+            out
+        });
+
+        for (win_label, _tab_id, view, is_active) in views {
+            let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            let host = host_from_url(&uri);
+            let matches = match (&target_host, &host) {
+                (Some(wanted), Some(actual)) => wanted == actual,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if matches {
+                sync_webview_shields_for_url(&app_h, &view, &uri);
+                if is_active && reload_win.as_deref() == Some(win_label.as_str()) {
+                    view.reload();
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn update_site_shields(
+    host: String,
+    patch: SiteShieldsPatch,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    let normalized = shields::normalize_host(&host);
+    if normalized.is_empty() {
+        return Err("No active website host for Shields".to_string());
+    }
+    let is_regular = state.profile_for(&win)? == None;
+    let shields_to_save = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.shields.update_site(&normalized, patch);
+        is_regular.then(|| browser.shields.clone())
+    };
+    if let Some(store) = shields_to_save {
+        let _ = store.save_to_path(&state.shields_path);
+    }
+    #[cfg(target_os = "linux")]
+    reapply_shields_to_open_tabs(&app, Some(&normalized), Some(&win));
+
+    sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+fn update_shields_defaults(
+    patch: SiteShieldsPatch,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    let (shields_to_save, block_3p_cookies) = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let defaults = browser.shields.update_defaults(patch);
+        (browser.shields.clone(), defaults.block_third_party_cookies)
+    };
+    shields_to_save.save_to_path(&state.shields_path)?;
+    #[cfg(target_os = "linux")]
+    {
+        storage::linux::set_cookie_accept_policy(&app, block_3p_cookies);
+        reapply_shields_to_open_tabs(&app, None, None);
+    }
+    sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+fn update_shields_custom_rules(
+    rules: String,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    let shields_to_save = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.shields.set_custom_rules(rules.clone());
+        browser.shields.clone()
+    };
+    shields_to_save.save_to_path(&state.shields_path)?;
+    #[cfg(target_os = "linux")]
+    {
+        let store_dir = state.content_filters_dir.clone();
+        let rules_copy = rules;
+        let _ = run_on_gtk_main_sync(&app, move || {
+            let _ = shields::linux::update_custom_rules_in_engine(&store_dir, &rules_copy);
+            Ok(())
+        });
+        reapply_shields_to_open_tabs(&app, None, None);
+    }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
 }
@@ -9355,6 +10624,8 @@ pub fn run() {
             let pinned_projects_path = app_data_dir.join("pinned_projects.json");
             let history_path = app_data_dir.join("history.json");
             let preferences_path = app_data_dir.join("preferences.json");
+            let shields_path = app_data_dir.join("shields.json");
+            let content_filters_dir = profile_dir.join("content-filters");
             let wallpapers_dir = app_data_dir.join("wallpapers");
             let loaded_downloads = DownloadStore::load_from_path(&downloads_path);
             let initial_downloads = loaded_downloads.items();
@@ -9368,6 +10639,7 @@ pub fn run() {
             let loaded_history = HistoryStore::load_from_path(&history_path);
             let loaded_preferences = UserPreferences::load_from_path(&preferences_path);
             let loaded_wallpapers = WallpaperStore::load_from_dir(wallpapers_dir);
+            let loaded_shields = ShieldsStore::load_from_path(&shields_path);
             let initial_workspaces = loaded_workspace_store.summaries();
             let initial_active_workspace_id = loaded_workspace_store.active_workspace_id.clone();
             let initial_quick_sites = loaded_quick_sites.top_sites();
@@ -9554,6 +10826,7 @@ pub fn run() {
                         active_page: initial_page,
                         tabs: initial_tabs,
                         can_reopen_closed_tab: false,
+                        closed_tabs: Vec::new(),
                         workspaces: initial_workspaces,
                         active_workspace_id: initial_active_workspace_id,
                         quick_sites: initial_quick_sites,
@@ -9579,6 +10852,7 @@ pub fn run() {
                         wallpaper_count,
                         wallpaper: initial_wallpaper,
                         qr_dialog: None,
+                        shields: loaded_shields.snapshot_for(None, None),
                     },
                     tools_requested: false,
                     find_requested: false,
@@ -9586,6 +10860,7 @@ pub fn run() {
                     tab_pages: initial_tab_pages,
                     tab_favicons: initial_tab_favicons,
                     tab_zooms: HashMap::new(),
+                    tab_shields: HashMap::new(),
                     pending_restore_urls: initial_pending_restore_urls,
                     tab_last_active: initial_tab_last_active,
                     closed_tabs: ClosedTabStack::default(),
@@ -9610,6 +10885,8 @@ pub fn run() {
                 pinned_projects_path,
                 history_path,
                 preferences_path,
+                shields_path,
+                content_filters_dir,
                 persist_session,
                 wallpaper_count,
                 browser: Mutex::new(BrowserState {
@@ -9623,6 +10900,7 @@ pub fn run() {
                     history: loaded_history,
                     preferences: loaded_preferences,
                     wallpapers: loaded_wallpapers,
+                    shields: loaded_shields,
                     windows: windows_map,
                 }),
             });
@@ -9644,6 +10922,7 @@ pub fn run() {
                 initial_viewport,
                 startup.window_side,
             )?;
+            apply_appearance_to_windows(app.handle(), initial_preferences.appearance);
 
             // Brave-style 15-minute tab sleep timer: checks every 60s on the GTK main loop
             // and puts inactive background web tabs to sleep without closing them.
@@ -9677,15 +10956,22 @@ pub fn run() {
                 )
                 .is_ok()
                 {
-                    sync_shell_after_mutation(app.handle(), &state, MAIN_WINDOW_LABEL, |inner| {
-                        inner.pending_restore_urls.remove(&tab_id);
-                        inner.navigated_tabs.insert(tab_id);
-                        inner.tab_pages.insert(tab_id, ShellPage::Web);
-                        inner.snapshot.navigation.url = url.to_string();
-                        inner.snapshot.navigation.is_loading = true;
-                        inner.snapshot.navigation.load_progress = 0.08;
-                        inner.snapshot.navigation.security = classify_url_security(url.as_str());
-                    });
+                    if let Some(snapshot) = sync_shell_after_mutation(
+                        app.handle(),
+                        &state,
+                        MAIN_WINDOW_LABEL,
+                        |inner| {
+                            inner.pending_restore_urls.remove(&tab_id);
+                            inner.navigated_tabs.insert(tab_id);
+                            inner.tab_pages.insert(tab_id, ShellPage::Web);
+                            inner.snapshot.navigation.url = url.to_string();
+                            inner.snapshot.navigation.is_loading = true;
+                            inner.snapshot.navigation.load_progress = 0.08;
+                            inner.snapshot.navigation.security = classify_url_security(url.as_str());
+                        },
+                    ) {
+                        apply_all_bounds(app.handle(), MAIN_WINDOW_LABEL, &snapshot);
+                    }
                 }
             }
 
@@ -9742,7 +11028,10 @@ pub fn run() {
             pin_local_project,
             remove_pinned_project,
             open_pinned_project,
-            render_pdf_page
+            render_pdf_page,
+            update_site_shields,
+            update_shields_defaults,
+            update_shields_custom_rules
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nimble");
@@ -9799,6 +11088,7 @@ mod tests {
                     is_unloaded: false,
                 }],
                 can_reopen_closed_tab: false,
+                closed_tabs: Vec::new(),
                 workspaces: WorkspaceStore::default().summaries(),
                 active_workspace_id: WorkspaceStore::default().active_workspace_id,
                 quick_sites: Vec::new(),
@@ -9828,6 +11118,7 @@ mod tests {
                 wallpaper_count: crate::wallpapers::DEFAULT_WALLPAPERS.len(),
                 wallpaper: wp_snap,
                 qr_dialog: None,
+                shields: ShieldsStore::default().snapshot_for(None, None),
             },
             tools_requested: false,
             find_requested: false,
@@ -9835,6 +11126,7 @@ mod tests {
             tab_pages,
             tab_favicons: HashMap::new(),
             tab_zooms: HashMap::new(),
+            tab_shields: HashMap::new(),
             pending_restore_urls: HashMap::new(),
             tab_last_active: HashMap::new(),
             closed_tabs: ClosedTabStack::default(),
@@ -9857,7 +11149,10 @@ mod tests {
         let hist = HistoryStore::default();
         let prefs = UserPreferences::default();
         let wp = test_wallpaper_store();
-        recompute_layout_and_visibility(inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, home)
+        let shields = ShieldsStore::default();
+        recompute_layout_and_visibility(
+            inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, home,
+        )
     }
 
     #[test]
@@ -10275,6 +11570,7 @@ mod tests {
             history: HistoryStore::default(),
             preferences: UserPreferences::default(),
             wallpapers: test_wallpaper_store(),
+            shields: ShieldsStore::default(),
             windows: HashMap::new(),
         };
         browser
@@ -10329,6 +11625,7 @@ mod tests {
             history: HistoryStore::default(),
             preferences: UserPreferences::default(),
             wallpapers: test_wallpaper_store(),
+            shields: ShieldsStore::default(),
             windows: [
                 (MAIN_WINDOW_LABEL.to_string(), regular),
                 ("window-2".to_string(), private_tab),
@@ -10417,8 +11714,9 @@ mod tests {
         let wp = test_wallpaper_store();
         inner.tab_zooms.insert(0, step_zoom(100, ZoomAction::In));
         inner.tab_pages.insert(0, ShellPage::History);
+        let shields = ShieldsStore::default();
         recompute_layout_and_visibility(
-            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, home,
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, home,
         );
 
         assert_eq!(inner.snapshot.active_zoom_percent, 110);
@@ -10434,8 +11732,9 @@ mod tests {
         assert_eq!(inner.snapshot.tabs[0].url, "nimble://history");
 
         inner.tab_pages.insert(0, ShellPage::Settings);
+        let shields = ShieldsStore::default();
         recompute_layout_and_visibility(
-            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, home,
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, home,
         );
         assert_eq!(inner.snapshot.tabs[0].title, "Settings");
         assert_eq!(inner.snapshot.tabs[0].url, "nimble://settings");
@@ -10808,8 +12107,9 @@ mod tests {
         let mut prefs = UserPreferences::default();
         prefs.vertical_tabs = true;
         let wp = test_wallpaper_store();
+        let shields = ShieldsStore::default();
         let narrow_plan = recompute_layout_and_visibility(
-            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, home,
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, home,
         );
         assert_eq!(narrow_plan.detach_inspector_tab, Some(0));
         let insp = inner
@@ -10826,7 +12126,7 @@ mod tests {
         // Switching target tab clears inspector and responsive mode automatically.
         inner.snapshot.active_tab = 1;
         let switch_plan = recompute_layout_and_visibility(
-            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, home,
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, home,
         );
         assert_eq!(switch_plan.close_inspector_tab, Some(0));
         assert!(inner.inspector_state.is_none());

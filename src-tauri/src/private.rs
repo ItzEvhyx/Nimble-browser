@@ -41,14 +41,17 @@ fn apply_cookie_policy(context: &webkit2gtk::WebContext, blocked: bool) {
 
 #[cfg(target_os = "linux")]
 fn create_context(block_third_party_cookies: bool) -> webkit2gtk::WebContext {
-    use webkit2gtk::{CacheModel, WebContextExt, WebsiteDataManagerExt};
+    use webkit2gtk::{CacheModel, WebContextExt, WebsiteDataManager, WebsiteDataManagerExt};
 
-    let context = webkit2gtk::WebContext::new_ephemeral();
+    let data = WebsiteDataManager::new_ephemeral();
+    // WebKit's tracking prevention overrides the explicit cookie acceptance policy.
+    data.set_itp_enabled(false);
+    let mps = build_memory_pressure_settings();
+    let context = webkit2gtk::WebContext::builder()
+        .website_data_manager(&data)
+        .memory_pressure_settings(&mps)
+        .build();
     context.set_cache_model(CacheModel::WebBrowser);
-    if let Some(data) = context.website_data_manager() {
-        // WebKit's tracking prevention overrides the explicit cookie acceptance policy.
-        data.set_itp_enabled(false);
-    }
     apply_cookie_policy(&context, block_third_party_cookies);
     context
 }

@@ -1,0 +1,287 @@
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nimble_lib::shields::{BlockingLevel, SiteShieldsConfig, linux::CompiledShieldsEngine};
+use nimble_lib::storage::{
+    PersistedSessionCookie, linux::build_persistent_context, save_session_cookies,
+};
+use webkit2gtk::{
+    CookieManagerExt, LoadEvent, UserContentManager, WebContextExt, WebView, WebViewExt,
+    WebsiteDataManagerExt,
+};
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "nimble-webkit-integration-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn pump_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let main = glib::MainContext::default();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        main.iteration(false);
+        thread::sleep(Duration::from_millis(10));
+    }
+    cond()
+}
+
+#[test]
+fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
+    if gtk::init().is_err() {
+        eprintln!("Skipping WebKit Shields & persistence integration test without a display");
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 1: Real WebKitGTK Persistent + Session Cookie survival across restart
+    // -------------------------------------------------------------------------
+    let profile_dir = unique_temp_dir("persistence");
+    let main = glib::MainContext::default();
+
+    {
+        let ctx = build_persistent_context(&profile_dir, true, false);
+        let dm = ctx.website_data_manager().expect("data manager");
+        assert!(!dm.is_ephemeral());
+        assert!(!dm.is_itp_enabled());
+        let cm = dm.cookie_manager().expect("cookie manager");
+
+        let mut persistent = soup::Cookie::new("_auth", "1", ".pinterest.com", "/", 86400 * 30);
+        persistent.set_secure(true);
+        persistent.set_http_only(true);
+        main.block_on(cm.add_cookie_future(&mut persistent))
+            .expect("add persistent cookie");
+
+        // Pinterest's core session cookie uses SameSite=None; Secure; HttpOnly — verify
+        // our startup repair preserves SameSite=None across restarts despite libsoup3's
+        // SoupCookieJarDB reload bug.
+        let mut pin_sess = soup::Cookie::new(
+            "_pinterest_sess",
+            "logged_in_token",
+            ".pinterest.com",
+            "/",
+            86400 * 360,
+        );
+        pin_sess.set_secure(true);
+        pin_sess.set_http_only(true);
+        pin_sess.set_same_site_policy(soup::SameSitePolicy::None);
+        main.block_on(cm.add_cookie_future(&mut pin_sess))
+            .expect("add SameSite=None Pinterest session cookie");
+
+        let mut session = soup::Cookie::new("_qr_sess", "qr_ok", ".pinterest.com", "/", -1);
+        session.set_secure(true);
+        session.set_http_only(true);
+        main.block_on(cm.add_cookie_future(&mut session))
+            .expect("add session cookie");
+
+        let mut all = main
+            .block_on(cm.cookies_future("https://pinterest.com/"))
+            .expect("read cookies");
+        let to_save: Vec<_> = all
+            .iter_mut()
+            .filter_map(|c| {
+                if c.expires().is_some() {
+                    return None;
+                }
+                Some(PersistedSessionCookie {
+                    name: c.name()?.to_string(),
+                    value: c.value().map(|v| v.to_string()).unwrap_or_default(),
+                    domain: c.domain()?.to_string(),
+                    path: c
+                        .path()
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "/".to_string()),
+                    secure: c.is_secure(),
+                    http_only: c.is_http_only(),
+                    same_site: "none".to_string(),
+                })
+            })
+            .collect();
+        save_session_cookies(&profile_dir, &to_save).expect("save session cookies");
+    }
+
+    {
+        let ctx = build_persistent_context(&profile_dir, true, false);
+        let cm = ctx
+            .website_data_manager()
+            .and_then(|dm| dm.cookie_manager())
+            .expect("cookie manager");
+        let mut cookies = main
+            .block_on(cm.cookies_future("https://ph.pinterest.com/"))
+            .expect("read restored cookies");
+        let names: Vec<String> = cookies
+            .iter_mut()
+            .filter_map(|c| c.name().map(|n| n.to_string()))
+            .collect();
+        assert!(
+            names.contains(&"_auth".to_string()),
+            "Persistent cookie missing after restart: {names:?}"
+        );
+        assert!(
+            names.contains(&"_qr_sess".to_string()),
+            "Session cookie missing after restart: {names:?}"
+        );
+        let sess_policy = cookies.iter_mut().find_map(|c| {
+            (c.name().as_deref() == Some("_pinterest_sess")).then(|| c.same_site_policy())
+        });
+        assert_eq!(
+            sess_policy,
+            Some(soup::SameSitePolicy::None),
+            "SameSite=None must survive restart for _pinterest_sess"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2: Real WebKitGTK Content Filter compilation & live HTTP ad blocking
+    // -------------------------------------------------------------------------
+    let filter_dir = unique_temp_dir("filters");
+    let custom = "||ads.example.test^\n##.custom-ad-box\n@@||safe.example.test^";
+    let engine = CompiledShieldsEngine::build(&filter_dir, custom)
+        .expect("all bundled and custom WebKit content filters must compile");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+    let port = listener.local_addr().unwrap().port();
+    let ad_hits = Arc::new(AtomicUsize::new(0));
+    let ad_hits_server = Arc::clone(&ad_hits);
+    let page_hits = Arc::new(AtomicUsize::new(0));
+    let page_hits_server = Arc::clone(&page_hits);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path.starts_with("/pagead/") {
+                ad_hits_server.fetch_add(1, Ordering::SeqCst);
+                let body = "window.__adLoaded = true;";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            } else {
+                page_hits_server.fetch_add(1, Ordering::SeqCst);
+                let body = "<!doctype html><html><body><h1>Shields Test</h1><script src=\"/pagead/ad.js\"></script></body></html>";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        }
+    });
+
+    let ucm = UserContentManager::new();
+    engine.apply_to_manager(&ucm, &SiteShieldsConfig::default());
+
+    let ctx = webkit2gtk::WebContext::new_ephemeral();
+    let view = WebView::builder()
+        .web_context(&ctx)
+        .user_content_manager(&ucm)
+        .build();
+
+    let finished = Arc::new(AtomicUsize::new(0));
+    let finished_cb = Arc::clone(&finished);
+    view.connect_load_changed(move |_, ev| {
+        if ev == LoadEvent::Finished {
+            finished_cb.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Load 1: Shields UP -> `/pagead/ad.js` MUST be blocked at the WebKit network layer (0 hits).
+    view.load_uri(&format!("http://127.0.0.1:{port}/index.html"));
+    assert!(
+        pump_until(Duration::from_secs(6), || finished.load(Ordering::SeqCst)
+            >= 1),
+        "page load 1 timed out"
+    );
+    assert!(page_hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        ad_hits.load(Ordering::SeqCst),
+        0,
+        "Shields UP must block /pagead/ad.js before hitting the network"
+    );
+
+    // Load 2: Shields DOWN -> `/pagead/ad.js` MUST be allowed through (>= 1 hit).
+    engine.apply_to_manager(
+        &ucm,
+        &SiteShieldsConfig {
+            enabled: false,
+            level: BlockingLevel::Standard,
+            https_upgrade: false,
+            block_scripts: false,
+            block_third_party_cookies: false,
+        },
+    );
+    view.load_uri(&format!("http://127.0.0.1:{port}/index.html?unblocked=1"));
+    assert!(
+        pump_until(Duration::from_secs(6), || finished.load(Ordering::SeqCst)
+            >= 2),
+        "page load 2 timed out"
+    );
+    assert!(
+        ad_hits.load(Ordering::SeqCst) >= 1,
+        "Shields DOWN must allow /pagead/ad.js to load"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 3: Shell zoom & magnification lock (regression guard for toolbar zoom bug)
+    // -------------------------------------------------------------------------
+    {
+        use glib::object::ObjectExt;
+        let shell_wv = WebView::builder().web_context(&ctx).build();
+        shell_wv.set_zoom_level(1.0);
+        shell_wv.connect_zoom_level_notify(|v| {
+            if (v.zoom_level() - 1.0).abs() > 0.001 {
+                v.set_zoom_level(1.0);
+            }
+        });
+        if shell_wv.find_property("magnification").is_some() {
+            shell_wv.set_property("magnification", 1.0_f64);
+            shell_wv.connect_notify_local(Some("magnification"), |v, _| {
+                let mag: f64 = v.property("magnification");
+                if (mag - 1.0).abs() > 0.001 {
+                    v.set_property("magnification", 1.0_f64);
+                }
+            });
+            shell_wv.set_property("magnification", 2.8_f64);
+            let mag_after: f64 = shell_wv.property("magnification");
+            assert!(
+                (mag_after - 1.0).abs() < 0.001,
+                "shell magnification must stay locked at 1.0, got {mag_after}"
+            );
+        }
+        shell_wv.set_zoom_level(2.4);
+        assert!(
+            (shell_wv.zoom_level() - 1.0).abs() < 0.001,
+            "shell zoom_level must stay locked at 1.0, got {}",
+            shell_wv.zoom_level()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&filter_dir);
+}

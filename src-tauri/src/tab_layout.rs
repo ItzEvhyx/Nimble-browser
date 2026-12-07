@@ -11,6 +11,7 @@ const MIN_PANE_WIDTH: f64 = 180.0;
 pub enum TabUi {
     Menu,
     LayoutPrompt,
+    Search,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -46,7 +47,7 @@ impl SplitView {
 }
 
 pub fn rail_width(window_width: f64) -> f64 {
-    if window_width <= 760.0 { 164.0 } else { 224.0 }
+    if window_width <= 760.0 { 176.0 } else { 248.0 }
 }
 
 pub fn content_rect(width: f64, height: f64, vertical: bool) -> LogicalRect {

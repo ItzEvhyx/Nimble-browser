@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-site-shields"
+description = "Enables the update_site_shields command without any pre-configured scope."
+commands.allow = ["update_site_shields"]
+
+[[permission]]
+identifier = "deny-update-site-shields"
+description = "Denies the update_site_shields command without any pre-configured scope."
+commands.deny = ["update_site_shields"]

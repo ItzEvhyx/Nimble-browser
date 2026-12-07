@@ -32,6 +32,7 @@ gdk = "0.19"
 gio = "0.22"
 glib = "0.22"
 gtk = "0.19"
+soup = { package = "soup3", version = "0.9" }
 webkit2gtk = { version = "3.1", features = ["v2_40"] }
 
 

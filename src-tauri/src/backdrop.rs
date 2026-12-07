@@ -1,6 +1,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -8,7 +11,7 @@ use glib::WeakRef;
 use glib::prelude::ObjectExt;
 use gtk::cairo::{Context, Extend, Filter, Format, ImageSurface};
 use gtk::prelude::WidgetExt;
-use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder, imageops::fast_blur};
+use image::{RgbImage, codecs::jpeg::JpegEncoder, imageops::fast_blur};
 use tauri::{AppHandle, Manager, Webview};
 use webkit2gtk::{LoadEvent, SnapshotOptions, SnapshotRegion, WebViewExt};
 
@@ -17,12 +20,72 @@ use crate::security::topbar_label_for_window;
 use crate::{ShellSnapshot, ShellState};
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(300);
+// Once an initial glass backdrop is rendered, throttle steady-state re-snapshots on
+// continuously animating pages (e.g. CSS/SVG hero loops) to avoid hammering GPU readback.
+const STEADY_RESAMPLE_INTERVAL: Duration = Duration::from_millis(900);
 const TOOLBAR_SETTLE: Duration = Duration::from_millis(120);
-const DOWNSAMPLE: f64 = 4.0;
+const DOWNSAMPLE: f64 = 6.0;
 const BLUR_RADIUS: f32 = 11.0;
 const BLEED: f64 = 48.0;
+// Skip blur + JPEG encode + shell repaint when the sampled strip under the glass
+// changed by less than 2/255 on average (e.g. animations below the floating toolbar).
+const MEAN_DIFF_THRESHOLD: f64 = 2.0;
 
 static BACKDROP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct RawFrame {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+struct EncodeJob {
+    app: AppHandle,
+    win: String,
+    target: BackdropTarget,
+    expected_gen: u64,
+    frame: RawFrame,
+}
+
+fn encode_worker() -> &'static SyncSender<EncodeJob> {
+    static WORKER: OnceLock<SyncSender<EncodeJob>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<EncodeJob>(4);
+        let _ = thread::Builder::new()
+            .name("nimble-backdrop".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let encoded = blur_and_encode_jpeg(job.frame);
+                    let app_clone = job.app.clone();
+                    let _ = job.app.run_on_main_thread(move || {
+                        let apply = COORDINATORS.with(|cell| {
+                            let mut map = cell.borrow_mut();
+                            let Some(coord) = map.get_mut(&job.win) else {
+                                return false;
+                            };
+                            coord.pending = false;
+                            let current = current_target(&app_clone, &job.win);
+                            if current != Some(job.target) || coord.generation != job.expected_gen {
+                                if current.is_some() {
+                                    coord.dirty = true;
+                                    coord.immediate = true;
+                                }
+                                return false;
+                            }
+                            if encoded.is_some() {
+                                coord.has_image = true;
+                            }
+                            true
+                        });
+                        if apply && let Some(image) = encoded {
+                            set_image(&app_clone, &job.win, Some((&image, job.target.surface)));
+                        }
+                    });
+                }
+            });
+        tx
+    })
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct BackdropTarget {
@@ -37,9 +100,12 @@ struct BackdropCoordinator {
     timer_active: bool,
     pending: bool,
     dirty: bool,
+    immediate: bool,
     generation: u64,
     last_target: Option<BackdropTarget>,
     ready_at: Option<Instant>,
+    last_snapshot_at: Option<Instant>,
+    last_frame: Option<(u32, u32, Vec<u8>)>,
     has_image: bool,
 }
 
@@ -108,7 +174,10 @@ pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
             let Some(target) = target else {
                 coord.last_target = None;
                 coord.ready_at = None;
+                coord.last_snapshot_at = None;
+                coord.last_frame = None;
                 coord.dirty = false;
+                coord.immediate = false;
                 if coord.has_image {
                     coord.has_image = false;
                     set_image(&app_handle, &win_label, None);
@@ -120,7 +189,9 @@ pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
             if coord.last_target != Some(target) {
                 let newly_opened = coord.last_target.is_none();
                 coord.last_target = Some(target);
+                coord.last_frame = None;
                 coord.dirty = true;
+                coord.immediate = true;
                 if newly_opened {
                     coord.ready_at = Some(Instant::now() + TOOLBAR_SETTLE);
                 }
@@ -183,6 +254,7 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
             }
             COORDINATORS.with(|cell| {
                 if let Some(coord) = cell.borrow_mut().get_mut(&win_for_draw)
+                    && !coord.dirty
                     && coord.last_target.is_some_and(|t| t.tab_id == id)
                 {
                     coord.dirty = true;
@@ -201,10 +273,14 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
                 {
                     if event == LoadEvent::Committed {
                         coord.generation = coord.generation.wrapping_add(1);
+                        coord.last_frame = None;
+                        coord.immediate = true;
                         if coord.has_image {
                             coord.has_image = false;
                             set_image(&app, &win_label, None);
                         }
+                    } else if event == LoadEvent::Finished {
+                        coord.immediate = true;
                     }
                     coord.dirty = true;
                 }
@@ -213,6 +289,7 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
     });
 }
 
+#[allow(dead_code)]
 pub(super) fn attach(app: &AppHandle, win: &str, content: &Webview, id: u64) {
     let app = app.clone();
     let win_label = win.to_string();
@@ -225,6 +302,7 @@ pub(super) fn attach(app: &AppHandle, win: &str, content: &Webview, id: u64) {
 fn start_sampler_loop(app: AppHandle, win: String) {
     glib::timeout_add_local(UPDATE_INTERVAL, move || {
         let target = current_target(&app, &win);
+        let now = Instant::now();
         let action = COORDINATORS.with(|cell| {
             let mut map = cell.borrow_mut();
             let Some(coord) = map.get_mut(&win) else {
@@ -235,7 +313,10 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 coord.timer_active = false;
                 coord.last_target = None;
                 coord.ready_at = None;
+                coord.last_snapshot_at = None;
+                coord.last_frame = None;
                 coord.dirty = false;
+                coord.immediate = false;
                 if coord.has_image {
                     coord.has_image = false;
                     set_image(&app, &win, None);
@@ -246,12 +327,21 @@ fn start_sampler_loop(app: AppHandle, win: String) {
 
             if coord.last_target != Some(target) {
                 coord.last_target = Some(target);
+                coord.last_frame = None;
                 coord.dirty = true;
+                coord.immediate = true;
             }
 
-            if coord.pending
-                || coord.ready_at.is_some_and(|ready| Instant::now() < ready)
-                || !coord.dirty
+            if coord.pending || coord.ready_at.is_some_and(|ready| now < ready) || !coord.dirty {
+                return Some(None);
+            }
+
+            // Throttle steady-state resamples once an image is already displayed.
+            if coord.has_image
+                && !coord.immediate
+                && coord.last_snapshot_at.is_some_and(|last| {
+                    now.saturating_duration_since(last) < STEADY_RESAMPLE_INTERVAL
+                })
             {
                 return Some(None);
             }
@@ -266,6 +356,7 @@ fn start_sampler_loop(app: AppHandle, win: String) {
 
             coord.ready_at = None;
             coord.dirty = false;
+            coord.immediate = false;
             coord.pending = true;
             Some(Some((view, target, coord.generation)))
         });
@@ -282,40 +373,68 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 SnapshotOptions::NONE,
                 gio::Cancellable::NONE,
                 move |result| {
-                    let still_valid = COORDINATORS.with(|cell| {
-                        let mut map = cell.borrow_mut();
-                        let Some(coord) = map.get_mut(&win_clone) else {
-                            return false;
-                        };
-                        coord.pending = false;
-                        let current = current_target(&app_clone, &win_clone);
-                        if current != Some(target) || coord.generation != expected_gen {
-                            if current.is_some() {
-                                coord.dirty = true;
-                            }
-                            return false;
-                        }
-                        true
+                    let snapshot = result
+                        .ok()
+                        .and_then(|surface| ImageSurface::try_from(surface).ok());
+                    let frame = snapshot.and_then(|surface| {
+                        extract_downsampled_rgb(&surface, target.content, target.surface)
                     });
 
-                    if !still_valid {
-                        return;
-                    }
+                    let should_encode = COORDINATORS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        let Some(coord) = map.get_mut(&win_clone) else {
+                            return None;
+                        };
+                        coord.last_snapshot_at = Some(Instant::now());
+                        let current = current_target(&app_clone, &win_clone);
+                        if current != Some(target) || coord.generation != expected_gen {
+                            coord.pending = false;
+                            if current.is_some() {
+                                coord.dirty = true;
+                                coord.immediate = true;
+                            }
+                            return None;
+                        }
+                        let Some(frame) = frame else {
+                            coord.pending = false;
+                            return None;
+                        };
+                        if coord.has_image
+                            && let Some((pw, ph, ref prev_rgb)) = coord.last_frame
+                            && !frames_differ(
+                                pw,
+                                ph,
+                                prev_rgb,
+                                frame.width,
+                                frame.height,
+                                &frame.rgb,
+                            )
+                        {
+                            coord.pending = false;
+                            return None;
+                        }
+                        coord.last_frame = Some((frame.width, frame.height, frame.rgb.clone()));
+                        Some(frame)
+                    });
 
-                    let Some(snapshot) = result
-                        .ok()
-                        .and_then(|surface| ImageSurface::try_from(surface).ok())
-                    else {
+                    let Some(frame) = should_encode else {
                         return;
                     };
 
-                    if let Some(image) = crop_image(&snapshot, target.content, target.surface) {
+                    let job = EncodeJob {
+                        app: app_clone.clone(),
+                        win: win_clone.clone(),
+                        target,
+                        expected_gen,
+                        frame,
+                    };
+                    if encode_worker().try_send(job).is_err() {
                         COORDINATORS.with(|cell| {
                             if let Some(coord) = cell.borrow_mut().get_mut(&win_clone) {
-                                coord.has_image = true;
+                                coord.pending = false;
+                                coord.dirty = true;
                             }
                         });
-                        set_image(&app_clone, &win_clone, Some((&image, target.surface)));
                     }
                 },
             );
@@ -325,7 +444,33 @@ fn start_sampler_loop(app: AppHandle, win: String) {
     });
 }
 
-fn crop_image(snapshot: &ImageSurface, content: LogicalRect, shell: LogicalRect) -> Option<String> {
+fn frames_differ(
+    prev_w: u32,
+    prev_h: u32,
+    prev_rgb: &[u8],
+    next_w: u32,
+    next_h: u32,
+    next_rgb: &[u8],
+) -> bool {
+    if prev_w != next_w || prev_h != next_h || prev_rgb.len() != next_rgb.len() {
+        return true;
+    }
+    if prev_rgb.is_empty() {
+        return false;
+    }
+    let total_diff: u64 = prev_rgb
+        .iter()
+        .zip(next_rgb.iter())
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+        .sum();
+    (total_diff as f64) / (prev_rgb.len() as f64) >= MEAN_DIFF_THRESHOLD
+}
+
+fn extract_downsampled_rgb(
+    snapshot: &ImageSurface,
+    content: LogicalRect,
+    shell: LogicalRect,
+) -> Option<RawFrame> {
     let width = ((shell.width + 2.0 * BLEED) / DOWNSAMPLE).ceil() as i32;
     let height = ((shell.height + 2.0 * BLEED) / DOWNSAMPLE).ceil() as i32;
     if width <= 0 || height <= 0 || snapshot.width() <= 0 || snapshot.height() <= 0 {
@@ -349,16 +494,32 @@ fn crop_image(snapshot: &ImageSurface, content: LogicalRect, shell: LogicalRect)
     ctx.paint().ok()?;
     drop(ctx);
 
+    let w = width as usize;
+    let h = height as usize;
     let stride = crop.stride() as usize;
     let data = crop.data().ok()?;
-    let crop = RgbImage::from_fn(width as u32, height as u32, |x, y| {
-        let offset = y as usize * stride + x as usize * 4;
-        let pixel = u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
-        let [_, red, green, blue] = pixel.to_be_bytes();
-        Rgb([red, green, blue])
-    });
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let row = &data[y * stride..y * stride + w * 4];
+        for px in row.chunks_exact(4) {
+            let pixel = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+            let [_, red, green, blue] = pixel.to_be_bytes();
+            rgb.push(red);
+            rgb.push(green);
+            rgb.push(blue);
+        }
+    }
+    Some(RawFrame {
+        width: width as u32,
+        height: height as u32,
+        rgb,
+    })
+}
+
+fn blur_and_encode_jpeg(frame: RawFrame) -> Option<String> {
+    let crop = RgbImage::from_raw(frame.width, frame.height, frame.rgb)?;
     let blurred = fast_blur(&crop, BLUR_RADIUS / DOWNSAMPLE as f32);
-    let mut image = Vec::new();
+    let mut image = Vec::with_capacity(8192);
     JpegEncoder::new_with_quality(&mut image, 78)
         .encode_image(&blurred)
         .ok()?;
@@ -388,4 +549,41 @@ fn set_image(app: &AppHandle, win: &str, image: Option<(&str, LogicalRect)>) {
     let _ = shell.eval(format!(
         "{{ const root = document.documentElement; const style = root.style; {css} }}"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_near_identical_frames_and_detects_real_changes() {
+        let a = vec![120u8; 30 * 10 * 3];
+        let mut b = a.clone();
+        // Minor sub-threshold noise (1/255 average) should be skipped.
+        for byte in b.iter_mut().step_by(2) {
+            *byte = 121;
+        }
+        assert!(!frames_differ(30, 10, &a, 30, 10, &b));
+
+        // Noticeable change across the strip should trigger re-encoding.
+        let c = vec![140u8; 30 * 10 * 3];
+        assert!(frames_differ(30, 10, &a, 30, 10, &c));
+
+        // Dimension change always triggers re-encoding.
+        assert!(frames_differ(30, 10, &a, 32, 10, &vec![120u8; 32 * 10 * 3]));
+    }
+
+    #[test]
+    fn blurs_and_encodes_downsampled_frame_to_jpeg_base64() {
+        let frame = RawFrame {
+            width: 32,
+            height: 12,
+            rgb: vec![64u8; 32 * 12 * 3],
+        };
+        let encoded = blur_and_encode_jpeg(frame).expect("encoded jpeg");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("valid base64");
+        assert!(decoded.starts_with(&[0xFF, 0xD8]));
+    }
 }

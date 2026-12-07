@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-shields-defaults"
+description = "Enables the update_shields_defaults command without any pre-configured scope."
+commands.allow = ["update_shields_defaults"]
+
+[[permission]]
+identifier = "deny-update-shields-defaults"
+description = "Denies the update_shields_defaults command without any pre-configured scope."
+commands.deny = ["update_shields_defaults"]

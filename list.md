@@ -17,7 +17,7 @@ See [browser-feature-parity.md](.agents/handoffs/browser-feature-parity.md) for 
 
 ## 2. Privacy, Security & Blocking *(partially overlaps with v1 M4)*
 
-- [ ] **Per-site Ad & Tracker Blocker ("Shields" popup)** — Toolbar shield button with per-site on/off toggle, blocked tracker/ad counter, bundled WebKit content filter, and advanced rules (strict/standard blocking, HTTPS-Only upgrade, block scripts, block third-party cookies, custom filter lists).
+- [x] **Per-site Ad & Tracker Blocker ("Shields" popup)** — Toolbar shield button with per-site on/off toggle, blocked tracker/ad counter, bundled WebKit content filter, and advanced rules (strict/standard blocking, HTTPS-Only upgrade, block scripts, block third-party cookies, custom filter lists).
 - [ ] **Site Info & Permissions Popup** — Click the security/tune icon in the address bar to view TLS certificate details, per-site cookies & storage, and toggle/revoke site permissions (camera, microphone, location, notifications, autoplay, popups).
 - [ ] **Granular "Delete browsing data" (`Ctrl+Shift+Del`)** — Modal with time-range picker and separate checkboxes for browsing history, cookies/site data, cached images/files, download history, site permissions, and wallpaper cache *(Nimble currently only has `Clear history`)*.
 
@@ -25,7 +25,7 @@ See [browser-feature-parity.md](.agents/handoffs/browser-feature-parity.md) for 
 
 ## 3. Bookmarks, Lists & Navigation
 
-- [ ] **Tab Search (`Ctrl+Shift+A`)** — Searchable popover listing all open tabs (with relative time & quick-close `×`) plus **Recently Closed** tabs. *(Note: will use a modified Nimble version — ask user for exact behavior before implementing.)*
+- [x] **Tab Search (`Ctrl+Shift+A`)** — Searchable popover listing all open tabs (with relative time & quick-close `×`) plus **Recently Closed** tabs, triggered via the chevron beside window controls or `Ctrl+Shift+A`.
 
 ---
 

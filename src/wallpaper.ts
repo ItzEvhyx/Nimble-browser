@@ -309,9 +309,8 @@ export function createWallpaperControls(
         void updateBackground();
       } else if (wasOnNewTab) {
         closePicker(false);
-        requestedAsset = undefined;
-        requestSequence += 1;
-        if (tabId !== null) displayWallpaper(null);
+        // Keep the decoded wallpaper element cached while newTabStage is hidden so switching
+        // back to a New Tab displays the wallpaper instantly without re-fetching or re-decoding.
       }
     },
   };

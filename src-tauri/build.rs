@@ -52,6 +52,9 @@ fn main() {
             "remove_pinned_project",
             "open_pinned_project",
             "render_pdf_page",
+            "update_site_shields",
+            "update_shields_defaults",
+            "update_shields_custom_rules",
         ]));
 
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
