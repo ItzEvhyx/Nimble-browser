@@ -59,6 +59,77 @@ export interface UserPreferences {
   downloadBehavior: DownloadBehavior;
   downloadDir: string | null;
   verticalTabs: boolean;
+  tabSleepMinutes?: number;
+  sleepExclusions?: string[];
+  defaultFontFamily?: string;
+  defaultFontSize?: number;
+  minimumFontSize?: number;
+  caretBrowsing?: boolean;
+  spellcheckEnabled?: boolean;
+  spellcheckLanguages?: string[];
+  translateLanguage?: string;
+  translateEndpoint?: string;
+}
+
+export interface TranslateTextResult {
+  originalText: string;
+  translatedText: string;
+  detectedSourceLang: string | null;
+  targetLang: string;
+}
+
+export interface TaskManagerProcessEntry {
+  pid: number;
+  role: string;
+  label: string;
+  memoryBytes: number;
+  cpuPercent: number;
+}
+
+export interface TaskManagerTabEntry {
+  id: number;
+  windowLabel: string;
+  title: string;
+  url: string;
+  pageKind: string;
+  isActive: boolean;
+  isSleeping: boolean;
+  isPlayingAudio: boolean;
+  canEndProcess: boolean;
+}
+
+export interface TaskManagerSnapshot {
+  totalMemoryBytes: number;
+  totalCpuPercent: number;
+  processes: TaskManagerProcessEntry[];
+  tabs: TaskManagerTabEntry[];
+}
+
+export interface DefaultBrowserStatus {
+  isDefault: boolean;
+  currentDefault: string;
+  supported: boolean;
+}
+
+export interface SpellcheckStatus {
+  available: boolean;
+  availableLanguages: string[];
+}
+
+export interface SavedLoginSummary {
+  id: number;
+  origin: string;
+  username: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface PendingSavePasswordPrompt {
+  tabId: number;
+  origin: string;
+  username: string;
+  password: string;
+  isUpdate: boolean;
 }
 
 export interface HistoryEntry {
@@ -91,7 +162,115 @@ export type FindAction =
   | { kind: "previous" }
   | { kind: "close" };
 
-export type ActiveOverlay = "sidebar" | "shields" | "downloads" | "extensions" | "menu";
+export type ActiveOverlay = "sidebar" | "site-info" | "shields" | "downloads" | "extensions" | "menu";
+
+export type SitePermissionKind =
+  | "camera"
+  | "microphone"
+  | "location"
+  | "notifications"
+  | "autoplay"
+  | "popups";
+
+export type PermissionState = "ask" | "allow" | "block";
+
+export interface SitePermissions {
+  camera: PermissionState;
+  microphone: PermissionState;
+  location: PermissionState;
+  notifications: PermissionState;
+  autoplay: PermissionState;
+  popups: PermissionState;
+  updatedAtMs: number;
+}
+
+export interface SitePermissionsEntry {
+  host: string;
+  permissions: SitePermissions;
+}
+
+export interface PendingPermissionPrompt {
+  id: number;
+  tabId: number;
+  host: string;
+  permissions: SitePermissionKind[];
+}
+
+export type PermissionPromptDecision = "allow" | "block" | "dismiss";
+
+export interface TlsCertificateInfo {
+  subject: string;
+  issuer: string;
+  validFrom: string | null;
+  validUntil: string | null;
+  sanDnsNames: string[];
+  sha256Fingerprint: string | null;
+  errors: string[];
+  chain: string[];
+}
+
+export interface SiteCookieInfo {
+  name: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite: string;
+  isSession: boolean;
+  expiresAtMs: number | null;
+}
+
+export interface SiteInfoSnapshot {
+  url: string;
+  host: string | null;
+  origin: string | null;
+  security: ConnectionSecurity;
+  errorSummary: string | null;
+  certificate: TlsCertificateInfo | null;
+  cookies: SiteCookieInfo[];
+  storageBytes: number;
+  storageTypes: string[];
+  permissions: SitePermissions;
+  hasCustomPermissions: boolean;
+  privateMode: boolean;
+}
+
+export type BrowsingDataTimeRange =
+  | "last-hour"
+  | "last-24-hours"
+  | "last-7-days"
+  | "last-30-days"
+  | "all-time";
+
+export interface DeleteBrowsingDataRequest {
+  timeRange: BrowsingDataTimeRange;
+  history: boolean;
+  cookiesAndSiteData: boolean;
+  cachedImagesAndFiles: boolean;
+  downloadHistory: boolean;
+  sitePermissions: boolean;
+  wallpaperCache: boolean;
+}
+
+export interface BrowsingDataSummary {
+  timeRange: BrowsingDataTimeRange;
+  historyCount: number;
+  cookieSiteCount: number;
+  cacheBytes: number;
+  downloadCount: number;
+  permissionSiteCount: number;
+  wallpaperUploadCount: number;
+  privateMode: boolean;
+}
+
+export interface DeleteBrowsingDataResult {
+  clearedHistory: number;
+  clearedDownloads: number;
+  clearedPermissions: number;
+  clearedWallpapers: number;
+  clearedCookies: boolean;
+  clearedCache: boolean;
+}
 
 export type BlockingLevel = "off" | "standard" | "strict";
 
@@ -227,6 +406,8 @@ export interface ClosedTabSummary {
 
 export interface ShellSnapshot {
   privateMode?: boolean;
+  appMode?: boolean;
+  fullscreen?: boolean;
   blockThirdPartyCookies?: boolean;
   revision: number;
   toolsVisible: boolean;
@@ -264,6 +445,10 @@ export interface ShellSnapshot {
   splitView: { left: number; right: number; ratio: number } | null;
   inspector: InspectorSnapshot | null;
   shields?: ShieldsSnapshot;
+  sitePermissions?: SitePermissionsEntry[];
+  permissionPrompt?: PendingPermissionPrompt | null;
+  savePasswordPrompt?: PendingSavePasswordPrompt | null;
+  hasSavedLoginForActiveSite?: boolean;
 }
 
 export interface ResponsiveViewport {

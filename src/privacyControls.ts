@@ -1,0 +1,733 @@
+import { invoke } from "@tauri-apps/api/core";
+import { isBackdropClick } from "./dialog";
+import { formatBytes } from "./overlayCoordinator";
+import type {
+  BrowsingDataSummary,
+  BrowsingDataTimeRange,
+  DeleteBrowsingDataRequest,
+  DeleteBrowsingDataResult,
+  PendingPermissionPrompt,
+  PermissionPromptDecision,
+  PermissionState,
+  ShellSnapshot,
+  SiteInfoSnapshot,
+  SitePermissionKind,
+  SitePermissionsEntry,
+} from "./types";
+
+export interface PrivacyControlsOptions {
+  state: () => ShellSnapshot | null;
+  render: (next: ShellSnapshot) => void;
+  isEditingAddress: () => boolean;
+  syncInput: (force?: boolean) => void;
+  alignBackdrop: () => void;
+  restoreContentFocus: () => void;
+  onDismissPopup: () => void;
+  onBeforeOpenModal: () => void;
+}
+
+const PERMISSION_LABELS: Record<SitePermissionKind, string> = {
+  camera: "camera",
+  microphone: "microphone",
+  location: "location",
+  notifications: "notifications",
+  autoplay: "autoplay",
+  popups: "popups",
+};
+
+export function formatPermissionPromptCopy(permissions: readonly SitePermissionKind[]): string {
+  const labels = permissions.map((p) => PERMISSION_LABELS[p] ?? p);
+  if (labels.length === 0) return "requests a site permission";
+  if (labels.length === 1) return `wants to use ${labels[0]}`;
+  if (labels.length === 2) return `wants to use ${labels[0]} and ${labels[1]}`;
+  return `wants to use ${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
+}
+
+export function describeCustomPermissionsSummary(entry: SitePermissionsEntry): string {
+  const p = entry.permissions;
+  const parts: string[] = [];
+  const add = (label: string, state: PermissionState) => {
+    if (state === "allow") parts.push(`${label}: Allow`);
+    else if (state === "block") parts.push(`${label}: Block`);
+  };
+  add("Camera", p.camera);
+  add("Mic", p.microphone);
+  add("Location", p.location);
+  add("Notifications", p.notifications);
+  add("Autoplay", p.autoplay);
+  add("Popups", p.popups);
+  return parts.join(" · ");
+}
+
+export function createPrivacyControls(options: PrivacyControlsOptions) {
+  // Omnibox Site Info trigger + popup elements
+  const siteInfoBtn = document.getElementById("btn-site-info") as HTMLButtonElement;
+  const addressSearchIcon = document.getElementById("icon-search") as HTMLImageElement;
+  const viewSiteInfo = document.getElementById("view-site-info") as HTMLElement;
+  const closeSiteInfoBtn = document.getElementById("btn-close-site-info") as HTMLButtonElement;
+  const siteInfoHostEl = document.getElementById("site-info-host") as HTMLElement;
+  const siteInfoSecuritySubEl = document.getElementById("site-info-security-sub") as HTMLElement;
+  const siteInfoCertDetails = document.getElementById("site-info-cert-details") as HTMLDetailsElement;
+  const siteInfoConnDot = document.getElementById("site-info-conn-dot") as HTMLElement;
+  const siteInfoConnTitle = document.getElementById("site-info-conn-title") as HTMLElement;
+  const siteInfoConnDesc = document.getElementById("site-info-conn-desc") as HTMLElement;
+  const siteInfoCertEmpty = document.getElementById("site-info-cert-empty") as HTMLElement;
+  const siteInfoCertGrid = document.getElementById("site-info-cert-grid") as HTMLElement;
+  const certSubjectEl = document.getElementById("cert-subject") as HTMLElement;
+  const certIssuerEl = document.getElementById("cert-issuer") as HTMLElement;
+  const certValidFromEl = document.getElementById("cert-valid-from") as HTMLElement;
+  const certValidUntilEl = document.getElementById("cert-valid-until") as HTMLElement;
+  const certSansRow = document.getElementById("cert-sans-row") as HTMLElement;
+  const certSansEl = document.getElementById("cert-sans") as HTMLElement;
+  const certFpRow = document.getElementById("cert-fp-row") as HTMLElement;
+  const certFpEl = document.getElementById("cert-fingerprint") as HTMLElement;
+  const certChainRow = document.getElementById("cert-chain-row") as HTMLElement;
+  const certChainEl = document.getElementById("cert-chain") as HTMLElement;
+  const certErrorsList = document.getElementById("site-info-cert-errors") as HTMLUListElement;
+
+  const siteInfoStorageSummary = document.getElementById("site-info-storage-summary") as HTMLElement;
+  const siteInfoStorageTags = document.getElementById("site-info-storage-tags") as HTMLElement;
+  const siteInfoCookieList = document.getElementById("site-info-cookie-list") as HTMLUListElement;
+  const siteInfoCookieEmpty = document.getElementById("site-info-cookie-empty") as HTMLElement;
+  const clearSiteDataBtn = document.getElementById("btn-clear-site-data") as HTMLButtonElement;
+  const resetSitePermsBtn = document.getElementById("btn-reset-site-perms") as HTMLButtonElement;
+  const siteInfoPermissionsSection = document.getElementById(
+    "site-info-permissions-section",
+  ) as HTMLElement;
+  const siteInfoReloadBanner = document.getElementById("site-info-reload-banner") as HTMLElement;
+  const siteInfoReloadCopy = document.getElementById("site-info-reload-copy") as HTMLElement;
+  const siteInfoReloadBtn = document.getElementById("btn-site-info-reload") as HTMLButtonElement;
+
+  // Live permission prompt banner
+  const permissionPromptEl = document.getElementById("permission-prompt") as HTMLElement;
+  const permissionPromptTitle = document.getElementById("permission-prompt-title") as HTMLElement;
+  const permissionPromptCopy = document.getElementById("permission-prompt-copy") as HTMLElement;
+  const permAllowBtn = document.getElementById("btn-perm-allow") as HTMLButtonElement;
+  const permBlockBtn = document.getElementById("btn-perm-block") as HTMLButtonElement;
+  const permDismissBtn = document.getElementById("btn-perm-dismiss") as HTMLButtonElement;
+
+  // Settings Privacy & Site Permissions card
+  const settingsDeleteDataBtn = document.getElementById(
+    "btn-settings-delete-data",
+  ) as HTMLButtonElement;
+  const settingsPermsCount = document.getElementById("settings-permissions-count") as HTMLElement;
+  const settingsPermsList = document.getElementById("settings-permissions-list") as HTMLUListElement;
+  const settingsPermsEmpty = document.getElementById("settings-permissions-empty") as HTMLElement;
+
+  // Granular Delete Browsing Data modal
+  const deleteDataDialog = document.getElementById("delete-data-dialog") as HTMLDialogElement;
+  const closeDeleteDataBtn = document.getElementById("btn-close-delete-data") as HTMLButtonElement;
+  const cancelDeleteDataBtn = document.getElementById("btn-cancel-delete-data") as HTMLButtonElement;
+  const confirmDeleteDataBtn = document.getElementById(
+    "btn-confirm-delete-data",
+  ) as HTMLButtonElement;
+  const deleteDataPrivateNote = document.getElementById("delete-data-private-note") as HTMLElement;
+  const deleteDataRangeSelect = document.getElementById("delete-data-range") as HTMLSelectElement;
+  const deleteOptHistoryRow = document.getElementById("delete-opt-history-row") as HTMLElement;
+  const deleteOptWallpapersRow = document.getElementById("delete-opt-wallpapers-row") as HTMLElement;
+  const chkDeleteHistory = document.getElementById("chk-delete-history") as HTMLInputElement;
+  const chkDeleteCookies = document.getElementById("chk-delete-cookies") as HTMLInputElement;
+  const chkDeleteCache = document.getElementById("chk-delete-cache") as HTMLInputElement;
+  const chkDeleteDownloads = document.getElementById("chk-delete-downloads") as HTMLInputElement;
+  const chkDeletePermissions = document.getElementById("chk-delete-permissions") as HTMLInputElement;
+  const chkDeleteWallpapers = document.getElementById("chk-delete-wallpapers") as HTMLInputElement;
+  const deleteMetaHistory = document.getElementById("delete-meta-history") as HTMLElement;
+  const deleteMetaCookies = document.getElementById("delete-meta-cookies") as HTMLElement;
+  const deleteMetaCache = document.getElementById("delete-meta-cache") as HTMLElement;
+  const deleteMetaDownloads = document.getElementById("delete-meta-downloads") as HTMLElement;
+  const deleteMetaPermissions = document.getElementById("delete-meta-permissions") as HTMLElement;
+  const deleteMetaWallpapers = document.getElementById("delete-meta-wallpapers") as HTMLElement;
+  const deleteDataStatus = document.getElementById("delete-data-status") as HTMLElement;
+
+  let currentSiteInfo: SiteInfoSnapshot | null = null;
+  let siteInfoFetchSeq = 0;
+  let activePromptId: number | null = null;
+  let deleteSummarySeq = 0;
+  let deleteBusy = false;
+  let lastSettingsPermsKey = "";
+
+  function isDeleteDataOpen(): boolean {
+    return deleteDataDialog.open;
+  }
+
+  function renderSiteInfoTrigger(state: ShellSnapshot): void {
+    const isWeb = state.activePage.kind === "web" && Boolean(state.navigation.url);
+    const editing = options.isEditingAddress();
+    const show = isWeb && !editing;
+    siteInfoBtn.hidden = !show;
+    addressSearchIcon.hidden = show;
+    if (!show) return;
+
+    const sec = state.navigation.security;
+    siteInfoBtn.dataset.security = sec;
+    siteInfoBtn.setAttribute("aria-expanded", String(state.activeOverlay === "site-info"));
+    siteInfoBtn.classList.toggle("is-active", state.activeOverlay === "site-info");
+
+    switch (sec) {
+      case "secure":
+        siteInfoBtn.title = "Connection is secure · View site information";
+        break;
+      case "local":
+        siteInfoBtn.title = "Local address · View site information";
+        break;
+      case "insecure":
+        siteInfoBtn.title = "Not secure (HTTP) · View site information";
+        break;
+      case "tls-error":
+        siteInfoBtn.title = "Certificate error · View details";
+        break;
+      case "load-error":
+        siteInfoBtn.title = "Page load error · View site information";
+        break;
+      default:
+        siteInfoBtn.title = "View site information";
+        break;
+    }
+  }
+
+  function renderSiteInfoSnapshot(info: SiteInfoSnapshot, showReloadHint?: string): void {
+    currentSiteInfo = info;
+    const hasHost = Boolean(info.host);
+
+    siteInfoHostEl.textContent = info.host ?? "Internal page";
+    siteInfoConnDot.dataset.state = info.security;
+
+    switch (info.security) {
+      case "secure":
+        siteInfoSecuritySubEl.textContent = info.privateMode
+          ? "Secure HTTPS · Private session"
+          : "Secure HTTPS connection";
+        siteInfoConnTitle.textContent = "Connection is secure";
+        siteInfoConnDesc.textContent = info.certificate
+          ? `Verified by ${info.certificate.issuer}`
+          : "Encrypted with HTTPS";
+        break;
+      case "local":
+        siteInfoSecuritySubEl.textContent = "Local loopback address";
+        siteInfoConnTitle.textContent = "Local development site";
+        siteInfoConnDesc.textContent = info.origin ?? info.url;
+        break;
+      case "insecure":
+        siteInfoSecuritySubEl.textContent = "Unencrypted HTTP connection";
+        siteInfoConnTitle.textContent = "Connection is not secure";
+        siteInfoConnDesc.textContent = "Data sent on this page is not encrypted";
+        break;
+      case "tls-error":
+        siteInfoSecuritySubEl.textContent = "TLS certificate validation failed";
+        siteInfoConnTitle.textContent = "Certificate is not valid";
+        siteInfoConnDesc.textContent = info.errorSummary ?? "Untrusted or expired certificate";
+        siteInfoCertDetails.open = true;
+        break;
+      case "load-error":
+        siteInfoSecuritySubEl.textContent = "Unable to load page";
+        siteInfoConnTitle.textContent = "Page failed to load";
+        siteInfoConnDesc.textContent = info.errorSummary ?? "Connection interrupted";
+        break;
+      default:
+        siteInfoSecuritySubEl.textContent = "Internal Nimble page";
+        siteInfoConnTitle.textContent = "Internal page";
+        siteInfoConnDesc.textContent = "Managed locally by Nimble";
+        break;
+    }
+
+    const cert = info.certificate;
+    if (cert) {
+      siteInfoCertEmpty.hidden = true;
+      siteInfoCertGrid.hidden = false;
+      certSubjectEl.textContent = cert.subject;
+      certIssuerEl.textContent = cert.issuer;
+      certValidFromEl.textContent = cert.validFrom ?? "—";
+      certValidUntilEl.textContent = cert.validUntil ?? "—";
+
+      if (cert.sanDnsNames.length > 0) {
+        certSansRow.hidden = false;
+        certSansEl.textContent = cert.sanDnsNames.join(", ");
+      } else {
+        certSansRow.hidden = true;
+      }
+
+      if (cert.sha256Fingerprint) {
+        certFpRow.hidden = false;
+        certFpEl.textContent = cert.sha256Fingerprint;
+      } else {
+        certFpRow.hidden = true;
+      }
+
+      if (cert.chain.length > 1) {
+        certChainRow.hidden = false;
+        certChainEl.textContent = cert.chain.join(" → ");
+      } else {
+        certChainRow.hidden = true;
+      }
+
+      if (cert.errors.length > 0) {
+        certErrorsList.hidden = false;
+        certErrorsList.replaceChildren(
+          ...cert.errors.map((err) => {
+            const li = document.createElement("li");
+            li.textContent = err;
+            return li;
+          }),
+        );
+      } else {
+        certErrorsList.hidden = true;
+        certErrorsList.replaceChildren();
+      }
+    } else {
+      siteInfoCertEmpty.hidden = false;
+      siteInfoCertEmpty.textContent =
+        info.security === "insecure"
+          ? "Plain HTTP connections do not use a TLS certificate."
+          : info.security === "local"
+            ? "Localhost development server (no public TLS certificate)."
+            : "No TLS certificate details available for this page.";
+      siteInfoCertGrid.hidden = true;
+      certErrorsList.hidden = true;
+      certErrorsList.replaceChildren();
+    }
+
+    // Cookies & site data
+    const cookieCount = info.cookies.length;
+    const cookieLabel = cookieCount === 1 ? "1 cookie" : `${cookieCount} cookies`;
+    const storageLabel = info.storageBytes > 0 ? ` · ${formatBytes(info.storageBytes)}` : "";
+    siteInfoStorageSummary.textContent = hasHost
+      ? `${cookieLabel}${storageLabel}`
+      : "Not applicable";
+
+    if (info.storageTypes.length > 0) {
+      siteInfoStorageTags.hidden = false;
+      siteInfoStorageTags.replaceChildren(
+        ...info.storageTypes.map((label) => {
+          const span = document.createElement("span");
+          span.className = "site-info-storage-tag";
+          span.textContent = label;
+          return span;
+        }),
+      );
+    } else {
+      siteInfoStorageTags.hidden = true;
+      siteInfoStorageTags.replaceChildren();
+    }
+
+    if (info.cookies.length > 0) {
+      siteInfoCookieList.hidden = false;
+      siteInfoCookieEmpty.hidden = true;
+      siteInfoCookieList.replaceChildren(
+        ...info.cookies.map((cookie) => {
+          const li = document.createElement("li");
+          li.className = "site-info-cookie-item";
+
+          const meta = document.createElement("div");
+          meta.className = "site-info-cookie-meta";
+
+          const name = document.createElement("span");
+          name.className = "site-info-cookie-name";
+          name.textContent = cookie.name;
+          name.title = `${cookie.name} (${cookie.domain}${cookie.path})`;
+
+          const flags: string[] = [cookie.domain];
+          if (cookie.isSession) {
+            flags.push("Session");
+          } else if (cookie.expiresAtMs) {
+            flags.push(`Exp ${new Date(cookie.expiresAtMs).toLocaleDateString()}`);
+          }
+          if (cookie.secure) flags.push("Secure");
+          if (cookie.httpOnly) flags.push("HttpOnly");
+
+          const sub = document.createElement("span");
+          sub.className = "site-info-cookie-sub";
+          sub.textContent = flags.join(" · ");
+
+          meta.append(name, sub);
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "site-info-cookie-del";
+          delBtn.textContent = "×";
+          delBtn.title = `Remove cookie ${cookie.name}`;
+          delBtn.setAttribute("aria-label", `Remove cookie ${cookie.name}`);
+          delBtn.addEventListener("click", async () => {
+            delBtn.disabled = true;
+            try {
+              const updated = await invoke<SiteInfoSnapshot>("delete_site_cookie", {
+                url: info.url,
+                name: cookie.name,
+                domain: cookie.domain,
+                path: cookie.path,
+              });
+              renderSiteInfoSnapshot(updated, "Cookie removed · reload to refresh page");
+            } catch (err) {
+              console.warn("delete_site_cookie failed:", err);
+              delBtn.disabled = false;
+            }
+          });
+
+          li.append(meta, delBtn);
+          return li;
+        }),
+      );
+    } else {
+      siteInfoCookieList.hidden = true;
+      siteInfoCookieList.replaceChildren();
+      siteInfoCookieEmpty.hidden = false;
+    }
+
+    clearSiteDataBtn.disabled = !hasHost || (info.cookies.length === 0 && info.storageBytes === 0 && info.storageTypes.length === 0);
+
+    // Site permissions
+    siteInfoPermissionsSection.classList.toggle("is-disabled", !hasHost);
+    resetSitePermsBtn.hidden = !hasHost || !info.hasCustomPermissions;
+    for (const btn of viewSiteInfo.querySelectorAll<HTMLButtonElement>("[data-perm-kind]")) {
+      const kind = btn.dataset.permKind as SitePermissionKind;
+      const btnState = btn.dataset.permState as PermissionState;
+      const current = info.permissions[kind];
+      btn.setAttribute("aria-checked", String(current === btnState));
+      btn.disabled = !hasHost;
+    }
+
+    if (showReloadHint) {
+      siteInfoReloadCopy.textContent = showReloadHint;
+      siteInfoReloadBanner.hidden = false;
+    } else {
+      siteInfoReloadBanner.hidden = true;
+    }
+  }
+
+  async function refreshSiteInfo(): Promise<void> {
+    const seq = ++siteInfoFetchSeq;
+    try {
+      const info = await invoke<SiteInfoSnapshot>("get_site_info");
+      if (seq !== siteInfoFetchSeq) return;
+      renderSiteInfoSnapshot(info);
+    } catch (err) {
+      console.warn("get_site_info failed:", err);
+    }
+  }
+
+  function renderPermissionPrompt(prompt: PendingPermissionPrompt | null): boolean {
+    const wasVisible = !permissionPromptEl.hidden;
+    if (!prompt) {
+      activePromptId = null;
+      permissionPromptEl.hidden = true;
+      return wasVisible;
+    }
+    activePromptId = prompt.id;
+    permissionPromptTitle.textContent = prompt.host;
+    permissionPromptCopy.textContent = formatPermissionPromptCopy(prompt.permissions);
+    permissionPromptEl.hidden = false;
+    return !wasVisible;
+  }
+
+  async function resolvePermissionPrompt(decision: PermissionPromptDecision): Promise<void> {
+    if (activePromptId === null) return;
+    const id = activePromptId;
+    activePromptId = null;
+    try {
+      const next = await invoke<ShellSnapshot>("respond_permission_prompt", { id, decision });
+      options.render(next);
+      if (next.activePopup === "site-info") {
+        void refreshSiteInfo();
+      }
+    } catch (err) {
+      console.warn("respond_permission_prompt failed:", err);
+    }
+  }
+
+  function renderSettingsPrivacy(entries: readonly SitePermissionsEntry[] | undefined): void {
+    const list = entries ?? [];
+    const key = JSON.stringify(list);
+    if (key === lastSettingsPermsKey) return;
+    lastSettingsPermsKey = key;
+
+    settingsPermsCount.textContent = list.length === 1 ? "1 site" : `${list.length} sites`;
+    if (list.length === 0) {
+      settingsPermsList.hidden = true;
+      settingsPermsList.replaceChildren();
+      settingsPermsEmpty.hidden = false;
+      return;
+    }
+
+    settingsPermsEmpty.hidden = true;
+    settingsPermsList.hidden = false;
+    settingsPermsList.replaceChildren(
+      ...list.map((entry) => {
+        const li = document.createElement("li");
+        li.className = "settings-permissions-item";
+
+        const meta = document.createElement("div");
+        meta.className = "settings-permissions-item-meta";
+        const hostEl = document.createElement("strong");
+        hostEl.textContent = entry.host;
+        const summaryEl = document.createElement("span");
+        summaryEl.textContent = describeCustomPermissionsSummary(entry);
+        meta.append(hostEl, summaryEl);
+
+        const resetBtn = document.createElement("button");
+        resetBtn.type = "button";
+        resetBtn.className = "settings-dir-btn is-subtle";
+        resetBtn.textContent = "Reset";
+        resetBtn.addEventListener("click", async () => {
+          resetBtn.disabled = true;
+          try {
+            await invoke("reset_site_permissions", { host: entry.host });
+          } catch (err) {
+            console.warn("reset_site_permissions failed:", err);
+            resetBtn.disabled = false;
+          }
+        });
+
+        li.append(meta, resetBtn);
+        return li;
+      }),
+    );
+  }
+
+  function updateDeleteConfirmState(): void {
+    const anyChecked =
+      (!deleteOptHistoryRow.hidden && chkDeleteHistory.checked) ||
+      chkDeleteCookies.checked ||
+      chkDeleteCache.checked ||
+      chkDeleteDownloads.checked ||
+      chkDeletePermissions.checked ||
+      (!deleteOptWallpapersRow.hidden && chkDeleteWallpapers.checked);
+    confirmDeleteDataBtn.disabled = deleteBusy || !anyChecked;
+  }
+
+  async function refreshBrowsingDataSummary(): Promise<void> {
+    const seq = ++deleteSummarySeq;
+    const timeRange = deleteDataRangeSelect.value as BrowsingDataTimeRange;
+    try {
+      const summary = await invoke<BrowsingDataSummary>("get_browsing_data_summary", { timeRange });
+      if (seq !== deleteSummarySeq) return;
+
+      deleteDataPrivateNote.hidden = !summary.privateMode;
+      deleteOptHistoryRow.hidden = summary.privateMode;
+      deleteOptWallpapersRow.hidden = summary.privateMode;
+
+      deleteMetaHistory.textContent =
+        summary.historyCount === 1
+          ? "1 visited page · also clears matching Quick sites"
+          : `${summary.historyCount.toLocaleString()} visited pages · also clears matching Quick sites`;
+      deleteMetaCookies.textContent =
+        summary.cookieSiteCount > 0
+          ? `${summary.cookieSiteCount.toLocaleString()} ${summary.cookieSiteCount === 1 ? "site" : "sites"} · signs you out of most websites`
+          : "Signs you out of most websites";
+      deleteMetaCache.textContent =
+        summary.cacheBytes > 0
+          ? `${formatBytes(summary.cacheBytes)} cached · frees disk and memory cache`
+          : "Frees disk and memory cache";
+      deleteMetaDownloads.textContent =
+        summary.downloadCount === 1
+          ? "1 download entry · keeps files on disk"
+          : `${summary.downloadCount.toLocaleString()} download entries · keeps files on disk`;
+      deleteMetaPermissions.textContent =
+        summary.permissionSiteCount === 1
+          ? "1 site with custom permissions"
+          : `${summary.permissionSiteCount.toLocaleString()} sites with custom permissions`;
+      deleteMetaWallpapers.textContent =
+        summary.wallpaperUploadCount === 1
+          ? "1 uploaded custom wallpaper"
+          : `${summary.wallpaperUploadCount.toLocaleString()} uploaded custom wallpapers`;
+      updateDeleteConfirmState();
+    } catch (err) {
+      console.warn("get_browsing_data_summary failed:", err);
+    }
+  }
+
+  function openDeleteDataDialog(preset?: { historyOnly?: boolean }): void {
+    options.onBeforeOpenModal();
+    const privateMode = Boolean(options.state()?.privateMode);
+    deleteDataPrivateNote.hidden = !privateMode;
+    deleteOptHistoryRow.hidden = privateMode;
+    deleteOptWallpapersRow.hidden = privateMode;
+
+    if (preset?.historyOnly && !privateMode) {
+      chkDeleteHistory.checked = true;
+      chkDeleteCookies.checked = false;
+      chkDeleteCache.checked = false;
+      chkDeleteDownloads.checked = false;
+      chkDeletePermissions.checked = false;
+      chkDeleteWallpapers.checked = false;
+    } else {
+      chkDeleteHistory.checked = !privateMode;
+      chkDeleteCookies.checked = true;
+      chkDeleteCache.checked = true;
+      chkDeleteDownloads.checked = false;
+      chkDeletePermissions.checked = false;
+      chkDeleteWallpapers.checked = false;
+    }
+
+    deleteDataStatus.hidden = true;
+    deleteDataStatus.textContent = "";
+    deleteBusy = false;
+    confirmDeleteDataBtn.textContent = "Delete data";
+    updateDeleteConfirmState();
+
+    if (!deleteDataDialog.open) {
+      deleteDataDialog.showModal();
+    }
+    options.syncInput(true);
+    void refreshBrowsingDataSummary();
+  }
+
+  function closeDeleteDataDialog(): void {
+    if (!deleteDataDialog.open) return;
+    deleteDataDialog.close();
+  }
+
+  // Wire up Site Info events
+  closeSiteInfoBtn.addEventListener("click", () => options.onDismissPopup());
+
+  for (const btn of viewSiteInfo.querySelectorAll<HTMLButtonElement>("[data-perm-kind]")) {
+    btn.addEventListener("click", async () => {
+      const host = currentSiteInfo?.host;
+      if (!host) return;
+      const permission = btn.dataset.permKind as SitePermissionKind;
+      const permissionState = btn.dataset.permState as PermissionState;
+      try {
+        const updated = await invoke<SiteInfoSnapshot>("update_site_permission", {
+          host,
+          permission,
+          permissionState,
+        });
+        renderSiteInfoSnapshot(
+          updated,
+          permission === "autoplay" ? "Reload page to apply autoplay policy" : undefined,
+        );
+      } catch (err) {
+        console.warn("update_site_permission failed:", err);
+      }
+    });
+  }
+
+  resetSitePermsBtn.addEventListener("click", async () => {
+    const host = currentSiteInfo?.host;
+    if (!host) return;
+    try {
+      const updated = await invoke<SiteInfoSnapshot>("reset_site_permissions", { host });
+      renderSiteInfoSnapshot(updated, "Permissions reset · reload if needed");
+    } catch (err) {
+      console.warn("reset_site_permissions failed:", err);
+    }
+  });
+
+  clearSiteDataBtn.addEventListener("click", async () => {
+    const info = currentSiteInfo;
+    if (!info?.host) return;
+    clearSiteDataBtn.disabled = true;
+    try {
+      const updated = await invoke<SiteInfoSnapshot>("clear_site_data", {
+        url: info.url,
+        host: info.host,
+      });
+      renderSiteInfoSnapshot(updated, "Site data cleared · reload to refresh");
+    } catch (err) {
+      console.warn("clear_site_data failed:", err);
+      clearSiteDataBtn.disabled = false;
+    }
+  });
+
+  siteInfoReloadBtn.addEventListener("click", async () => {
+    siteInfoReloadBanner.hidden = true;
+    try {
+      const next = await invoke<ShellSnapshot>("reload_or_stop");
+      options.render(next);
+    } catch (err) {
+      console.warn("reload_or_stop failed:", err);
+    }
+  });
+
+  // Wire up live permission prompt buttons
+  permAllowBtn.addEventListener("click", () => void resolvePermissionPrompt("allow"));
+  permBlockBtn.addEventListener("click", () => void resolvePermissionPrompt("block"));
+  permDismissBtn.addEventListener("click", () => void resolvePermissionPrompt("dismiss"));
+
+  // Wire up Settings Delete Data trigger
+  settingsDeleteDataBtn.addEventListener("click", () => openDeleteDataDialog());
+
+  // Wire up Delete Browsing Data modal
+  deleteDataRangeSelect.addEventListener("change", () => void refreshBrowsingDataSummary());
+  for (const chk of [
+    chkDeleteHistory,
+    chkDeleteCookies,
+    chkDeleteCache,
+    chkDeleteDownloads,
+    chkDeletePermissions,
+    chkDeleteWallpapers,
+  ]) {
+    chk.addEventListener("change", updateDeleteConfirmState);
+  }
+  closeDeleteDataBtn.addEventListener("click", () => closeDeleteDataDialog());
+  cancelDeleteDataBtn.addEventListener("click", () => closeDeleteDataDialog());
+  deleteDataDialog.addEventListener("click", (event) => {
+    if (isBackdropClick(deleteDataDialog, event)) {
+      closeDeleteDataDialog();
+    }
+  });
+  deleteDataDialog.addEventListener("close", () => {
+    options.alignBackdrop();
+    options.syncInput(true);
+    if (options.state()?.activePage.kind === "web") {
+      options.restoreContentFocus();
+    }
+  });
+
+  confirmDeleteDataBtn.addEventListener("click", async () => {
+    if (deleteBusy) return;
+    const privateMode = Boolean(options.state()?.privateMode);
+    const request: DeleteBrowsingDataRequest = {
+      timeRange: deleteDataRangeSelect.value as BrowsingDataTimeRange,
+      history: !privateMode && chkDeleteHistory.checked,
+      cookiesAndSiteData: chkDeleteCookies.checked,
+      cachedImagesAndFiles: chkDeleteCache.checked,
+      downloadHistory: chkDeleteDownloads.checked,
+      sitePermissions: chkDeletePermissions.checked,
+      wallpaperCache: !privateMode && chkDeleteWallpapers.checked,
+    };
+
+    deleteBusy = true;
+    confirmDeleteDataBtn.disabled = true;
+    confirmDeleteDataBtn.textContent = "Deleting…";
+    deleteDataStatus.hidden = true;
+
+    try {
+      const res = await invoke<DeleteBrowsingDataResult>("delete_browsing_data", { request });
+      const summaryParts: string[] = [];
+      if (res.clearedHistory > 0) summaryParts.push(`${res.clearedHistory} history`);
+      if (res.clearedCookies) summaryParts.push("cookies & site data");
+      if (res.clearedCache) summaryParts.push("cache");
+      if (res.clearedDownloads > 0) summaryParts.push(`${res.clearedDownloads} downloads`);
+      if (res.clearedPermissions > 0) summaryParts.push(`${res.clearedPermissions} site permissions`);
+      if (res.clearedWallpapers > 0) summaryParts.push(`${res.clearedWallpapers} wallpapers`);
+      deleteDataStatus.textContent =
+        summaryParts.length > 0
+          ? `Cleared ${summaryParts.join(", ")}.`
+          : "Selected browsing data cleared.";
+      deleteDataStatus.hidden = false;
+      await refreshBrowsingDataSummary();
+      window.setTimeout(() => {
+        if (deleteDataDialog.open) closeDeleteDataDialog();
+      }, 650);
+    } catch (err) {
+      deleteDataStatus.textContent = `Could not clear data: ${String(err)}`;
+      deleteDataStatus.hidden = false;
+    } finally {
+      deleteBusy = false;
+      confirmDeleteDataBtn.textContent = "Delete data";
+      updateDeleteConfirmState();
+    }
+  });
+
+  return {
+    siteInfoBtn,
+    viewSiteInfo,
+    permissionPromptEl,
+    renderSiteInfoTrigger,
+    refreshSiteInfo,
+    renderPermissionPrompt,
+    renderSettingsPrivacy,
+    openDeleteDataDialog,
+    closeDeleteDataDialog,
+    isDeleteDataOpen,
+  };
+}

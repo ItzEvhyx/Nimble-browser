@@ -12,6 +12,9 @@ pub enum TabUi {
     Menu,
     LayoutPrompt,
     Search,
+    DeleteData,
+    TaskManager,
+    Translate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -51,6 +54,23 @@ pub fn rail_width(window_width: f64) -> f64 {
 }
 
 pub fn content_rect(width: f64, height: f64, vertical: bool) -> LogicalRect {
+    content_rect_for_state(width, height, vertical, false)
+}
+
+pub fn content_rect_for_state(
+    width: f64,
+    height: f64,
+    vertical: bool,
+    fullscreen: bool,
+) -> LogicalRect {
+    if fullscreen {
+        return LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: width.round().max(1.0),
+            height: height.round().max(1.0),
+        };
+    }
     let rect = compute_content_rect(width, height);
     if vertical {
         let inset = rail_width(width).min(rect.width - 1.0);
@@ -108,5 +128,18 @@ mod tests {
             site_origin("https://localhost/a")
         );
         assert_eq!(site_origin("nimble://settings"), None);
+    }
+
+    #[test]
+    fn fullscreen_content_rect_expands_edge_to_edge_even_with_vertical_tabs() {
+        let normal = content_rect_for_state(1920.0, 1080.0, true, false);
+        assert!(normal.x > 0.0);
+        assert!(normal.y > 0.0);
+
+        let fs = content_rect_for_state(1920.0, 1080.0, true, true);
+        assert_eq!(fs.x, 0.0);
+        assert_eq!(fs.y, 0.0);
+        assert_eq!(fs.width, 1920.0);
+        assert_eq!(fs.height, 1080.0);
     }
 }

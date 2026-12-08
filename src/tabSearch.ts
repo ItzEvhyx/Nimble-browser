@@ -207,7 +207,7 @@ export function createTabSearch(options: TabSearchOptions) {
       closeBtn.setAttribute("aria-label", `Close ${tab.title}`);
       closeBtn.title = `Close ${tab.title}`;
       closeBtn.innerHTML =
-        '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>';
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z"/></svg>';
       closeBtn.addEventListener("click", (event) => {
         event.stopPropagation();
         void options.run({ kind: "close", id: tab.id });

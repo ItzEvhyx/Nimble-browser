@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-saved-login"
+description = "Enables the delete_saved_login command without any pre-configured scope."
+commands.allow = ["delete_saved_login"]
+
+[[permission]]
+identifier = "deny-delete-saved-login"
+description = "Denies the delete_saved_login command without any pre-configured scope."
+commands.deny = ["delete_saved_login"]

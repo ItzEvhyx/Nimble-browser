@@ -24,7 +24,7 @@
       <main id="private-start" class="private-start" aria-labelledby="private-title" hidden>
         <div class="private-welcome">
           <header class="private-intro">
-            <img class="private-mark" src="/src/assets/brand/nimble-incognito-mark.png" width="120" height="120" alt="" />
+            <img class="private-mark" src="/src/assets/brand/nimble-incognito-mark.svg" width="120" height="120" alt="" />
             <h1 id="private-title">You’re browsing privately</h1>
             <p>Nimble keeps activity in this session separate from your regular browsing. Files you download stay on this device.</p>
           </header>
@@ -70,13 +70,14 @@
       </button>
     </section>
 
-    <!-- Full Download History Stage (blank dark page with NO wallpaper; past 31 days) -->
+    <!-- Recent Download History Stage (blank dark page with NO wallpaper; past 7 days) -->
     <section id="downloads-page-stage" class="internal-page-stage downloads-page-stage" aria-label="Downloads" hidden>
       <header class="downloads-page-header">
         <div class="downloads-page-brand">
           <span class="downloads-page-brand-icon" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M12 3a1.5 1.5 0 0 1 1.5 1.5v6.42l1.88-1.88a1.4 1.4 0 0 1 1.98 1.98l-4.37 4.37a1.4 1.4 0 0 1-1.98 0l-4.37-4.37a1.4 1.4 0 0 1 1.98-1.98l1.88 1.88V4.5A1.5 1.5 0 0 1 12 3ZM4.75 16.25A1.25 1.25 0 0 1 6 17.5V18a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-.5a1.25 1.25 0 1 1 2.5 0V18A3.5 3.5 0 0 1 17 21.5H7A3.5 3.5 0 0 1 3.5 18v-.5a1.25 1.25 0 0 1 1.25-1.25Z" />
+              <path d="M12 2.8c.7 0 1.25.55 1.25 1.25v6.6l1.9-1.9a1.25 1.25 0 0 1 1.76 1.77l-4.03 4.03a1.25 1.25 0 0 1-1.76 0L7.1 10.52a1.25 1.25 0 1 1 1.76-1.77l1.9 1.9v-6.6c0-.7.55-1.25 1.24-1.25Z" />
+              <path d="M4.5 13H7l2.7 2.8a3.2 3.2 0 0 0 4.6 0L17 13h2.5a2.5 2.5 0 0 1 2.5 2.5v2.8a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18.3v-2.8A2.5 2.5 0 0 1 4.5 13Z" />
             </svg>
           </span>
           <h1 class="downloads-page-title">Downloads</h1>
@@ -105,9 +106,9 @@
       <main class="downloads-page-body">
         <div id="downloads-page-groups" class="downloads-page-groups"></div>
         <div id="downloads-page-empty" class="downloads-page-empty" hidden>
-          <p id="downloads-page-empty-title" class="downloads-page-empty-title">No downloads in the past 31 days</p>
+          <p id="downloads-page-empty-title" class="downloads-page-empty-title">No downloads in the past 7 days</p>
           <p id="downloads-page-empty-copy" class="downloads-page-empty-copy">
-            Files you download are kept here for 31 days so you can reopen or locate them quickly.
+            Files you download are kept here for 7 days so you can reopen or locate them quickly.
           </p>
         </div>
       </main>
@@ -140,8 +141,8 @@
           />
         </label>
 
-        <button id="btn-clear-history" class="downloads-clear-all-btn" type="button">
-          Clear history
+        <button id="btn-clear-history" class="downloads-clear-all-btn" type="button" title="Delete browsing data (Ctrl+Shift+Del)">
+          Delete browsing data…
         </button>
       </header>
 
@@ -163,10 +164,25 @@
           <span class="settings-brand-mark" aria-hidden="true"></span>
           <h1 class="downloads-page-title">Settings</h1>
         </div>
+        <label class="downloads-search-box">
+          <svg class="downloads-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l3.73 3.74a1.35 1.35 0 0 0 1.91-1.91l-3.74-3.73A7.5 7.5 0 0 0 10.5 3ZM5.7 10.5a4.8 4.8 0 1 1 9.6 0 4.8 4.8 0 0 1-9.6 0Z" clip-rule="evenodd" />
+          </svg>
+          <input
+            id="settings-search-input"
+            class="downloads-search-input"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Search settings"
+            aria-label="Search settings"
+          />
+        </label>
         <span id="settings-saved-pill" class="settings-saved-pill" aria-live="polite">Saved locally</span>
       </header>
 
       <main class="settings-page-body">
+        <p id="settings-search-empty" class="settings-search-empty" hidden>No settings match your search.</p>
         <div class="settings-grid">
           <section class="settings-card" aria-labelledby="settings-appearance-heading">
             <div class="settings-card-header">
@@ -397,6 +413,225 @@
               </div>
             </form>
           </section>
+
+          <section id="settings-privacy-card" class="settings-card" aria-labelledby="settings-privacy-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-privacy-heading" class="settings-card-title">Privacy &amp; Site Data</h2>
+              <p class="settings-card-copy">Clear browsing history, cookies, cached files, download history, site permissions, or uploaded wallpapers by time range.</p>
+            </div>
+            <div class="settings-privacy-action-row">
+              <div class="settings-toggle-copy">
+                <strong>Delete browsing data</strong>
+                <p>Choose categories and time range (Ctrl+Shift+Del).</p>
+              </div>
+              <button id="btn-settings-delete-data" class="settings-dir-btn" type="button">Delete data…</button>
+            </div>
+            <div class="settings-permissions-block">
+              <div class="settings-filters-head">
+                <span class="settings-dir-label">Configured site permissions</span>
+                <span id="settings-permissions-count" class="settings-filters-count">0 sites</span>
+              </div>
+              <ul id="settings-permissions-list" class="settings-permissions-list" hidden></ul>
+              <p id="settings-permissions-empty" class="settings-permissions-empty">
+                No sites have custom camera, microphone, location, notification, autoplay, or popup rules yet.
+              </p>
+            </div>
+          </section>
+
+          <section id="settings-performance-card" class="settings-card" aria-labelledby="settings-performance-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-performance-heading" class="settings-card-title">Performance &amp; Tab Sleep</h2>
+              <p class="settings-card-copy">Control when inactive background tabs sleep to save RAM and exclude important sites.</p>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <label for="pref-tab-sleep-select">Sleep inactive tabs after</label>
+                <p>Active tabs, split panes, and audio tabs never sleep.</p>
+              </div>
+              <select id="pref-tab-sleep-select" class="delete-data-range-select">
+                <option value="15">15 minutes</option>
+                <option value="30">30 minutes</option>
+                <option value="60">1 hour</option>
+                <option value="120">2 hours</option>
+                <option value="240">4 hours</option>
+                <option value="0">Never</option>
+              </select>
+            </div>
+            <form id="settings-sleep-excl-form" class="settings-dir-row" novalidate>
+              <label class="settings-dir-label" for="settings-sleep-excl-input">Always keep active (never sleep)</label>
+              <div class="settings-dir-controls">
+                <input
+                  id="settings-sleep-excl-input"
+                  class="settings-dir-input"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="e.g. mail.google.com or localhost"
+                />
+                <button class="settings-dir-btn" type="submit">Add</button>
+              </div>
+            </form>
+            <ul id="settings-sleep-excl-list" class="settings-permissions-list" hidden></ul>
+          </section>
+
+          <section id="settings-accessibility-card" class="settings-card" aria-labelledby="settings-accessibility-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-accessibility-heading" class="settings-card-title">Accessibility &amp; Fonts</h2>
+              <p class="settings-card-copy">Customize default webpage typography and keyboard navigation.</p>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <label for="pref-font-family-select">Default font family</label>
+                <p>Applied to pages that do not specify their own font.</p>
+              </div>
+              <select id="pref-font-family-select" class="delete-data-range-select">
+                <option value="">System default</option>
+                <option value="sans-serif">Sans-serif</option>
+                <option value="serif">Serif</option>
+                <option value="monospace">Monospace</option>
+                <option value="DM Sans">DM Sans</option>
+                <option value="Inter">Inter</option>
+                <option value="Noto Sans">Noto Sans</option>
+              </select>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <label for="pref-font-size-select">Default font size</label>
+                <p>Base text size on websites (px).</p>
+              </div>
+              <select id="pref-font-size-select" class="delete-data-range-select">
+                <option value="12">12 px</option>
+                <option value="14">14 px</option>
+                <option value="16">16 px (Default)</option>
+                <option value="18">18 px</option>
+                <option value="20">20 px</option>
+                <option value="24">24 px</option>
+              </select>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <label for="pref-min-font-select">Minimum font size</label>
+                <p>Prevent websites from rendering tiny illegible text.</p>
+              </div>
+              <select id="pref-min-font-select" class="delete-data-range-select">
+                <option value="0">Off</option>
+                <option value="10">10 px</option>
+                <option value="12">12 px</option>
+                <option value="14">14 px</option>
+                <option value="16">16 px</option>
+                <option value="18">18 px</option>
+              </select>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <label for="pref-caret-browsing">Caret browsing</label>
+                <p>Navigate and select text inside webpages with a keyboard cursor.</p>
+              </div>
+              <button id="pref-caret-browsing" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                <span aria-hidden="true"></span>
+              </button>
+            </div>
+          </section>
+
+          <section id="settings-languages-card" class="settings-card" aria-labelledby="settings-languages-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-languages-heading" class="settings-card-title">Spellcheck &amp; Translation</h2>
+              <p class="settings-card-copy">Configure native GTK spellcheck languages and an optional local translation endpoint.</p>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <label for="pref-spellcheck-enabled">Check spelling as you type</label>
+                <p id="settings-spellcheck-note">Uses WebKitGTK&rsquo;s built-in local spellchecker.</p>
+              </div>
+              <button id="pref-spellcheck-enabled" class="nimble-switch" type="button" role="switch" aria-checked="true">
+                <span aria-hidden="true"></span>
+              </button>
+            </div>
+            <div class="settings-spellcheck-langs" role="group" aria-label="Spellcheck languages">
+              <label class="spellcheck-lang-chip"><input type="checkbox" value="en_US" checked /><span>English (US)</span></label>
+              <label class="spellcheck-lang-chip"><input type="checkbox" value="en_GB" /><span>English (UK)</span></label>
+              <label class="spellcheck-lang-chip"><input type="checkbox" value="es_ES" /><span>Spanish</span></label>
+              <label class="spellcheck-lang-chip"><input type="checkbox" value="fr_FR" /><span>French</span></label>
+              <label class="spellcheck-lang-chip"><input type="checkbox" value="de_DE" /><span>German</span></label>
+              <label class="spellcheck-lang-chip"><input type="checkbox" value="pt_BR" /><span>Portuguese</span></label>
+              <label class="spellcheck-lang-chip"><input type="checkbox" value="ja_JP" /><span>Japanese</span></label>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <label for="pref-translate-lang-select">Preferred translation language</label>
+                <p>Highlight text on any page and right-click to translate into this language.</p>
+              </div>
+              <select id="pref-translate-lang-select" class="delete-data-range-select">
+                <option value="en">English</option>
+                <option value="tl">Filipino (Tagalog)</option>
+                <option value="es">Spanish</option>
+                <option value="fr">French</option>
+                <option value="de">German</option>
+                <option value="pt">Portuguese</option>
+                <option value="ja">Japanese</option>
+                <option value="ko">Korean</option>
+                <option value="zh-CN">Chinese</option>
+                <option value="it">Italian</option>
+                <option value="ru">Russian</option>
+                <option value="ar">Arabic</option>
+                <option value="hi">Hindi</option>
+                <option value="vi">Vietnamese</option>
+                <option value="id">Indonesian</option>
+                <option value="th">Thai</option>
+              </select>
+            </div>
+            <form id="settings-translate-form" class="settings-dir-row" novalidate>
+              <label class="settings-dir-label" for="settings-translate-endpoint">Custom LibreTranslate endpoint (optional)</label>
+              <div class="settings-dir-controls">
+                <input
+                  id="settings-translate-endpoint"
+                  class="settings-dir-input"
+                  type="url"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="http://127.0.0.1:5000/translate"
+                />
+                <button class="settings-dir-btn" type="submit">Apply</button>
+              </div>
+            </form>
+          </section>
+
+          <section id="settings-passwords-card" class="settings-card" aria-labelledby="settings-passwords-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-passwords-heading" class="settings-card-title">Passwords &amp; Autofill</h2>
+              <p class="settings-card-copy">Encrypted local login vault backed by your OS keyring.</p>
+            </div>
+            <form id="settings-add-login-form" class="settings-login-add-grid" novalidate>
+              <input id="login-add-origin" class="settings-dir-input" type="url" placeholder="https://example.com" aria-label="Site origin" required />
+              <input id="login-add-username" class="settings-dir-input" type="text" placeholder="Username or email" aria-label="Username" required />
+              <input id="login-add-password" class="settings-dir-input" type="password" placeholder="Password" aria-label="Password" required />
+              <button class="settings-dir-btn" type="submit">Save login</button>
+            </form>
+            <input id="settings-logins-search" class="settings-dir-input" type="search" placeholder="Filter saved logins…" aria-label="Filter saved logins" hidden />
+            <ul id="settings-logins-list" class="settings-permissions-list" hidden></ul>
+            <p id="settings-logins-empty" class="settings-permissions-empty">No saved logins yet.</p>
+          </section>
+
+          <section id="settings-system-card" class="settings-card" aria-labelledby="settings-system-heading">
+            <div class="settings-card-header">
+              <h2 id="settings-system-heading" class="settings-card-title">System &amp; Reset</h2>
+              <p class="settings-card-copy">Register Nimble as your default browser or restore all settings to defaults.</p>
+            </div>
+            <div class="settings-privacy-action-row">
+              <div class="settings-toggle-copy">
+                <strong>Default browser</strong>
+                <p id="settings-default-browser-status">Checking default browser status…</p>
+              </div>
+              <button id="btn-set-default-browser" class="settings-dir-btn" type="button">Set as default</button>
+            </div>
+            <div class="settings-privacy-action-row">
+              <div class="settings-toggle-copy">
+                <strong>Reset settings</strong>
+                <p>Restore appearance, search, downloads, sleep, fonts, and spellcheck to defaults.</p>
+              </div>
+              <button id="btn-reset-all-settings" class="site-info-danger-btn" type="button">Reset to defaults</button>
+            </div>
+          </section>
         </div>
       </main>
     </section>
@@ -429,13 +664,22 @@
       </div>
     </section>
 
+    <section id="tab-ended-stage" class="internal-page-stage tab-ended-stage" aria-label="Tab process ended" hidden>
+      <div class="tab-ended-card">
+        <h2 id="tab-ended-title">Tab process ended</h2>
+        <p id="tab-ended-url" class="tab-ended-url"></p>
+        <p class="tab-ended-copy">This tab&rsquo;s web process was terminated to free memory.</p>
+        <button id="btn-reload-ended-tab" class="settings-dir-btn" type="button">Reload tab</button>
+      </div>
+    </section>
+
     <div class="chrome-tray" aria-hidden="true"></div>
     <div class="canvas-rim" aria-hidden="true"></div>
 
     <header class="tab-bar" aria-label="Browser tabs and window controls">
       <span class="tab-brand-mark" role="img" aria-label="Nimble"></span>
       <span id="private-indicator" class="private-indicator" aria-label="Private window" title="Private window" hidden>
-        <img src="/src/assets/brand/nimble-incognito-mark.png" width="18" height="18" alt="" />
+        <img src="/src/assets/brand/nimble-incognito-mark.svg" width="18" height="18" alt="" />
         <span>Private</span>
       </span>
       <div id="tab-strip" class="tab-strip" role="list" aria-label="Open tabs">
@@ -446,31 +690,30 @@
       <div id="window-drag" class="window-drag"></div>
       <div id="tab-detach-indicator" class="tab-detach-indicator" hidden aria-live="polite"></div>
       <div id="workspace-status" class="workspace-status" role="status">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <circle cx="8" cy="8" r="7" stroke="currentColor" />
-          <path d="m5 8 2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm4.42 7.58a1.25 1.25 0 0 0-1.77-1.76l-3.9 3.9-1.4-1.4a1.25 1.25 0 0 0-1.77 1.76l2.28 2.28a1.25 1.25 0 0 0 1.77 0l4.79-4.78Z" clip-rule="evenodd" />
         </svg>
         <span id="workspace-status-message"></span>
       </div>
       <div id="inspector-header-controls" class="inspector-header-controls" role="group" aria-label="Web Inspector controls" hidden>
         <button id="btn-responsive-view" class="inspector-button inspector-device-toggle" type="button" aria-controls="responsive-controls" aria-pressed="false" aria-label="Responsive view" title="Responsive view">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M9 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3M5 20h4"/>
-            <rect x="12" y="9" width="10" height="12" rx="2"/><path d="M16.5 18h1"/>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M4.5 4h12A2.5 2.5 0 0 1 19 6.5V8h-5.2A3.3 3.3 0 0 0 10.5 11.3v6.2H4.5A2.5 2.5 0 0 1 2 15V6.5A2.5 2.5 0 0 1 4.5 4Zm1.5 15a1.2 1.2 0 1 0 0 2.4h4.5V19H6Z" />
+            <path fill-rule="evenodd" d="M14.3 9.5h5.4A2.3 2.3 0 0 1 22 11.8v7.9a2.3 2.3 0 0 1-2.3 2.3h-5.4a2.3 2.3 0 0 1-2.3-2.3v-7.9a2.3 2.3 0 0 1 2.3-2.3Zm1.7 9a1 1 0 1 0 0 2h2a1 1 0 1 0 0-2h-2Z" clip-rule="evenodd" />
           </svg>
           <span>Responsive</span>
         </button>
         <button id="btn-close-inspector" class="inspector-button" type="button" aria-label="Close Web Inspector" title="Close Web Inspector (F12)">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-            <path d="m4 4 8 8m0-8-8 8"/>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
           </svg>
         </button>
       </div>
       <div class="window-controls" role="group" aria-label="Window controls">
         <button id="btn-tab-search" class="chrome-button window-button tab-search-btn" type="button"
           aria-label="Search tabs" title="Search tabs" aria-haspopup="dialog" aria-expanded="false" aria-controls="tab-search-popover">
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 6.25 8 10.25 12 6.25" />
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M5.8 9.6a1.3 1.3 0 0 1 1.84 0L12 13.96l4.36-4.36a1.3 1.3 0 1 1 1.84 1.84l-5.28 5.28a1.3 1.3 0 0 1-1.84 0L5.8 11.44a1.3 1.3 0 0 1 0-1.84Z" />
           </svg>
         </button>
         <button class="chrome-button window-button" data-window-action="minimize" type="button"
@@ -493,7 +736,10 @@
             </svg>
           </span>
           <span class="tab-title"></span>
-          <svg class="tab-muted" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true" hidden><path d="M4 9h4l5-4v14l-5-4H4zM16 10l4 4m0-4-4 4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg class="tab-muted" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden>
+            <path d="M12.6 4.5a1.4 1.4 0 0 0-2.25-1.1L6.6 6.8H4.4A2.4 2.4 0 0 0 2 9.2v5.6a2.4 2.4 0 0 0 2.4 2.4h2.2l3.75 3.4a1.4 1.4 0 0 0 2.25-1.1V4.5Z" />
+            <path d="M15.8 9.2a1.25 1.25 0 0 1 1.77 0L19 10.63l1.43-1.43a1.25 1.25 0 1 1 1.77 1.77L20.77 12.4l1.43 1.43a1.25 1.25 0 0 1-1.77 1.77L19 14.17l-1.43 1.43a1.25 1.25 0 0 1-1.77-1.77l1.43-1.43-1.43-1.43a1.25 1.25 0 0 1 0-1.77Z" />
+          </svg>
         </button>
         <button class="chrome-button tab-close" type="button"></button>
       </div>
@@ -577,6 +823,27 @@
       <span class="control-divider" aria-hidden="true"></span>
       <div id="omnibox" class="omnibox">
         <div id="omnibox-pill" class="glass-pill omnibox-pill floating-glass" data-chrome-control data-security="neutral">
+          <button
+            id="btn-site-info"
+            class="omnibox-site-info-btn"
+            type="button"
+            aria-label="View site information and permissions"
+            aria-expanded="false"
+            aria-controls="popup-panel"
+            aria-haspopup="dialog"
+            title="View site information"
+            hidden
+          >
+            <svg class="site-info-icon site-info-icon-tune" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <rect x="3" y="6.6" width="18" height="2.4" rx="1.2" />
+              <circle cx="14.5" cy="7.8" r="3.1" />
+              <rect x="3" y="15" width="18" height="2.4" rx="1.2" />
+              <circle cx="9.5" cy="16.2" r="3.1" />
+            </svg>
+            <svg class="site-info-icon site-info-icon-warn" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M10.18 4.18a2.1 2.1 0 0 1 3.64 0l7.52 13.02A2.1 2.1 0 0 1 19.52 20.35H4.48a2.1 2.1 0 0 1-1.82-3.15l7.52-13.02ZM12 9a1.2 1.2 0 0 0-1.2 1.2v3.3a1.2 1.2 0 1 0 2.4 0v-3.3A1.2 1.2 0 0 0 12 9Zm0 7.1a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 0 0 0-2.7Z" clip-rule="evenodd" />
+            </svg>
+          </button>
           <form id="address-form" class="address-field" novalidate>
             <img
               id="icon-search"
@@ -610,6 +877,33 @@
             />
           </form>
           <button
+            id="btn-autofill"
+            class="omnibox-page-qr-btn"
+            type="button"
+            aria-label="Autofill saved login"
+            title="Autofill saved login"
+            hidden
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M8.2 6.8a5.2 5.2 0 1 0 4.92 6.85h2.38v1.85a1.3 1.3 0 1 0 2.6 0v-1.85h.6v2.1a1.3 1.3 0 1 0 2.6 0v-3.4a1.3 1.3 0 0 0-1.3-1.3h-6.88A5.2 5.2 0 0 0 8.2 6.8Zm-.7 3.4a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z" clip-rule="evenodd" />
+            </svg>
+          </button>
+          <button
+            id="btn-page-qr"
+            class="omnibox-page-qr-btn"
+            type="button"
+            aria-label="Create QR code for this page"
+            title="Create QR code for this page"
+            hidden
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M5 3h3.5a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM15.5 3H19a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2h-3.5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM5 13.5h3.5a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3.5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2Z" clip-rule="evenodd" />
+              <rect x="13.5" y="13.5" width="3.2" height="3.2" rx="1" />
+              <rect x="17.8" y="13.5" width="3.2" height="7.5" rx="1" />
+              <rect x="13.5" y="17.8" width="3.2" height="3.2" rx="1" />
+            </svg>
+          </button>
+          <button
             id="btn-shields"
             class="omnibox-shields-btn"
             type="button"
@@ -620,10 +914,7 @@
             title="Nimble Shields (Ad & Tracker Blocker)"
             hidden
           >
-            <svg class="shields-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 3 4.5 6.2v5.4c0 4.8 3.2 8.9 7.5 10.4 4.3-1.5 7.5-5.6 7.5-10.4V6.2L12 3Z" />
-              <path class="shields-check" d="m9 12.2 2 2 4.2-4.4" />
-            </svg>
+            <span class="shields-icon" aria-hidden="true"></span>
             <span id="shields-badge" class="shields-badge" hidden>0</span>
           </button>
 
@@ -770,6 +1061,130 @@
       aria-hidden="true"
       hidden
     >
+      <div id="view-site-info" class="popup-view site-info-popup-view" hidden>
+        <header class="popup-header site-info-popup-header">
+          <div class="shields-header-meta">
+            <h2 id="site-info-host" class="popup-title">Site information</h2>
+            <span id="site-info-security-sub" class="shields-host-label">Checking connection…</span>
+          </div>
+          <button
+            id="btn-close-site-info"
+            class="popup-close-btn"
+            type="button"
+            aria-label="Close site information"
+            title="Close"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
+            </svg>
+          </button>
+        </header>
+
+        <div class="site-info-scroll">
+          <details id="site-info-cert-details" class="site-info-card">
+            <summary class="site-info-card-summary">
+              <span id="site-info-conn-dot" class="site-info-conn-dot" data-state="neutral" aria-hidden="true"></span>
+              <span class="site-info-card-summary-copy">
+                <strong id="site-info-conn-title">Connection</strong>
+                <span id="site-info-conn-desc">Inspect TLS certificate</span>
+              </span>
+            </summary>
+            <div id="site-info-cert-body" class="site-info-cert-body">
+              <p id="site-info-cert-empty" class="site-info-muted">No TLS certificate for this page.</p>
+              <dl id="site-info-cert-grid" class="site-info-cert-grid" hidden>
+                <div class="site-info-cert-row"><dt>Issued to</dt><dd id="cert-subject">—</dd></div>
+                <div class="site-info-cert-row"><dt>Issued by</dt><dd id="cert-issuer">—</dd></div>
+                <div class="site-info-cert-row"><dt>Valid from</dt><dd id="cert-valid-from">—</dd></div>
+                <div class="site-info-cert-row"><dt>Valid until</dt><dd id="cert-valid-until">—</dd></div>
+                <div id="cert-sans-row" class="site-info-cert-row" hidden><dt>Domains</dt><dd id="cert-sans">—</dd></div>
+                <div id="cert-fp-row" class="site-info-cert-row" hidden><dt>SHA-256</dt><dd id="cert-fingerprint" class="site-info-mono">—</dd></div>
+                <div id="cert-chain-row" class="site-info-cert-row" hidden><dt>Chain</dt><dd id="cert-chain">—</dd></div>
+              </dl>
+              <ul id="site-info-cert-errors" class="site-info-cert-errors" hidden></ul>
+            </div>
+          </details>
+
+          <details id="site-info-storage-details" class="site-info-card">
+            <summary class="site-info-card-summary">
+              <span class="site-info-card-summary-copy">
+                <strong>Cookies &amp; site data</strong>
+                <span id="site-info-storage-summary">Loading…</span>
+              </span>
+            </summary>
+            <div class="site-info-storage-body">
+              <div id="site-info-storage-tags" class="site-info-storage-tags" hidden></div>
+              <ul id="site-info-cookie-list" class="site-info-cookie-list" hidden></ul>
+              <p id="site-info-cookie-empty" class="site-info-muted" hidden>No cookies stored for this site.</p>
+              <div class="site-info-storage-actions">
+                <button id="btn-clear-site-data" class="site-info-danger-btn" type="button">Clear cookies &amp; site data</button>
+              </div>
+            </div>
+          </details>
+
+          <section id="site-info-permissions-section" class="site-info-permissions" aria-label="Site permissions">
+            <div class="site-info-section-head">
+              <span class="shields-group-label">Site permissions</span>
+              <button id="btn-reset-site-perms" class="site-info-link-btn" type="button" hidden>Reset all</button>
+            </div>
+            <div class="site-info-perm-list">
+              <div class="site-info-perm-row" data-perm="camera">
+                <span class="site-info-perm-name">Camera</span>
+                <div class="site-info-perm-seg" role="radiogroup" aria-label="Camera permission">
+                  <button type="button" role="radio" aria-checked="true" data-perm-kind="camera" data-perm-state="ask">Ask</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="camera" data-perm-state="allow">Allow</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="camera" data-perm-state="block">Block</button>
+                </div>
+              </div>
+              <div class="site-info-perm-row" data-perm="microphone">
+                <span class="site-info-perm-name">Microphone</span>
+                <div class="site-info-perm-seg" role="radiogroup" aria-label="Microphone permission">
+                  <button type="button" role="radio" aria-checked="true" data-perm-kind="microphone" data-perm-state="ask">Ask</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="microphone" data-perm-state="allow">Allow</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="microphone" data-perm-state="block">Block</button>
+                </div>
+              </div>
+              <div class="site-info-perm-row" data-perm="location">
+                <span class="site-info-perm-name">Location</span>
+                <div class="site-info-perm-seg" role="radiogroup" aria-label="Location permission">
+                  <button type="button" role="radio" aria-checked="true" data-perm-kind="location" data-perm-state="ask">Ask</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="location" data-perm-state="allow">Allow</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="location" data-perm-state="block">Block</button>
+                </div>
+              </div>
+              <div class="site-info-perm-row" data-perm="notifications">
+                <span class="site-info-perm-name">Notifications</span>
+                <div class="site-info-perm-seg" role="radiogroup" aria-label="Notifications permission">
+                  <button type="button" role="radio" aria-checked="true" data-perm-kind="notifications" data-perm-state="ask">Ask</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="notifications" data-perm-state="allow">Allow</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="notifications" data-perm-state="block">Block</button>
+                </div>
+              </div>
+              <div class="site-info-perm-row" data-perm="autoplay">
+                <span class="site-info-perm-name">Autoplay</span>
+                <div class="site-info-perm-seg" role="radiogroup" aria-label="Autoplay permission">
+                  <button type="button" role="radio" aria-checked="true" data-perm-kind="autoplay" data-perm-state="ask">Muted</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="autoplay" data-perm-state="allow">Allow</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="autoplay" data-perm-state="block">Block</button>
+                </div>
+              </div>
+              <div class="site-info-perm-row" data-perm="popups">
+                <span class="site-info-perm-name">Popups</span>
+                <div class="site-info-perm-seg" role="radiogroup" aria-label="Popups permission">
+                  <button type="button" role="radio" aria-checked="true" data-perm-kind="popups" data-perm-state="ask">Default</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="popups" data-perm-state="allow">Allow</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="popups" data-perm-state="block">Block</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <div id="site-info-reload-banner" class="site-info-reload-banner" hidden>
+            <span id="site-info-reload-copy">Reload page to apply changes</span>
+            <button id="btn-site-info-reload" class="site-info-reload-btn" type="button">Reload</button>
+          </div>
+        </div>
+      </div>
+
       <div id="view-shields" class="popup-view shields-popup-view" hidden>
         <header class="popup-header shields-popup-header">
           <div class="shields-header-meta">
@@ -839,10 +1254,9 @@
         <footer class="downloads-popup-footer">
           <button id="btn-shields-settings" class="downloads-footer-btn" type="button">
             <span>Global defaults &amp; custom filters</span>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M9.5 2.5h4v4" />
-              <path d="M7.5 8.5 13.5 2.5" />
-              <path d="M13.5 9.5v3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3" />
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M13.5 3.5a1.35 1.35 0 0 0 0 2.7h2.4l-6.15 6.15a1.35 1.35 0 1 0 1.9 1.9l6.15-6.15v2.4a1.35 1.35 0 1 0 2.7 0V4.85a1.35 1.35 0 0 0-1.35-1.35H13.5Z" />
+              <path d="M6.2 5.5h4.3a1.35 1.35 0 1 1 0 2.7H6.6c-.22 0-.4.18-.4.4v8.8c0 .22.18.4.4.4h8.8c.22 0 .4-.18.4-.4v-3.9a1.35 1.35 0 1 1 2.7 0v4.3a2.7 2.7 0 0 1-2.7 2.7H6.2a2.7 2.7 0 0 1-2.7-2.7V8.2a2.7 2.7 0 0 1 2.7-2.7Z" />
             </svg>
           </button>
         </footer>
@@ -858,8 +1272,8 @@
             aria-label="Close"
             title="Close"
           >
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5" />
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
             </svg>
           </button>
         </header>
@@ -873,10 +1287,9 @@
         <footer class="downloads-popup-footer">
           <button id="btn-full-downloads" class="downloads-footer-btn" type="button">
             <span>Full download history</span>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M9.5 2.5h4v4" />
-              <path d="M7.5 8.5 13.5 2.5" />
-              <path d="M13.5 9.5v3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3" />
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M13.5 3.5a1.35 1.35 0 0 0 0 2.7h2.4l-6.15 6.15a1.35 1.35 0 1 0 1.9 1.9l6.15-6.15v2.4a1.35 1.35 0 1 0 2.7 0V4.85a1.35 1.35 0 0 0-1.35-1.35H13.5Z" />
+              <path d="M6.2 5.5h4.3a1.35 1.35 0 1 1 0 2.7H6.6c-.22 0-.4.18-.4.4v8.8c0 .22.18.4.4.4h8.8c.22 0 .4-.18.4-.4v-3.9a1.35 1.35 0 1 1 2.7 0v4.3a2.7 2.7 0 0 1-2.7 2.7H6.2a2.7 2.7 0 0 1-2.7-2.7V8.2a2.7 2.7 0 0 1 2.7-2.7Z" />
             </svg>
           </button>
         </footer>
@@ -899,7 +1312,7 @@
           </button>
           <button id="btn-menu-private" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+N">
             <span class="menu-item-left">
-              <img src="/src/assets/icons/private-menu.png" class="private-menu-icon" width="16" height="16" alt="" aria-hidden="true" />
+              <img src="/src/assets/icons/private-menu.svg" class="private-menu-icon" width="16" height="16" alt="" aria-hidden="true" />
               <span>New private window</span>
             </span>
             <span class="shortcut-hint">Ctrl+Shift+N</span>
@@ -918,6 +1331,16 @@
             </span>
             <span class="shortcut-hint">Ctrl+H</span>
           </button>
+          <button id="btn-menu-delete-data" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+Delete">
+            <span class="menu-item-left">
+              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M9.5 2.5h5A1.5 1.5 0 0 1 16 4v1h3.25a1.25 1.25 0 1 1 0 2.5H4.75a1.25 1.25 0 1 1 0-2.5H8V4a1.5 1.5 0 0 1 1.5-1.5Z" />
+                <path fill-rule="evenodd" d="M6 9h12l-.85 9.85A2.8 2.8 0 0 1 14.36 21.5H9.64a2.8 2.8 0 0 1-2.79-2.65L6 9Zm4.2 3a1 1 0 0 0-1 1v4.2a1 1 0 1 0 2 0V13a1 1 0 0 0-1-1Zm3.6 0a1 1 0 0 0-1 1v4.2a1 1 0 1 0 2 0V13a1 1 0 0 0-1-1Z" clip-rule="evenodd" />
+              </svg>
+              <span>Delete browsing data…</span>
+            </span>
+            <span class="shortcut-hint">Ctrl+Shift+Del</span>
+          </button>
           <div class="menu-divider" role="separator"></div>
           <div id="menu-zoom-row" class="menu-zoom-row">
             <span class="menu-zoom-label">Zoom</span>
@@ -931,13 +1354,58 @@
               <button id="btn-zoom-in" class="zoom-step-btn" type="button" aria-label="Zoom in" title="Zoom in (Ctrl++)">
                 <img id="icon-menu-add" class="icon-img" width="12" height="12" alt="" aria-hidden="true" />
               </button>
+              <button id="btn-fullscreen" class="zoom-step-btn zoom-fullscreen-btn" type="button" aria-label="Toggle fullscreen" aria-pressed="false" title="Fullscreen (Alt+F)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M4.4 3h4.2a1.4 1.4 0 1 1 0 2.8H5.8v2.8a1.4 1.4 0 1 1-2.8 0V4.4A1.4 1.4 0 0 1 4.4 3ZM19.6 3A1.4 1.4 0 0 1 21 4.4v4.2a1.4 1.4 0 1 1-2.8 0V5.8h-2.8a1.4 1.4 0 1 1 0-2.8h4.2ZM4.4 14a1.4 1.4 0 0 1 1.4 1.4v2.8h2.8a1.4 1.4 0 1 1 0 2.8H4.4A1.4 1.4 0 0 1 3 19.6v-4.2A1.4 1.4 0 0 1 4.4 14Zm15.2 0a1.4 1.4 0 0 1 1.4 1.4v4.2a1.4 1.4 0 0 1-1.4 1.4h-4.2a1.4 1.4 0 1 1 0-2.8h2.8v-2.8a1.4 1.4 0 0 1 1.4-1.4Z" />
+                </svg>
+              </button>
             </div>
           </div>
+          <div class="menu-divider" role="separator"></div>
+          <button id="btn-menu-save-page" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+S">
+            <span class="menu-item-left">
+              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" d="M7.3 2.5h6.1c.74 0 1.45.3 1.98.82l3.3 3.3c.52.53.82 1.24.82 1.98v10.1a2.8 2.8 0 0 1-2.8 2.8H7.3a2.8 2.8 0 0 1-2.8-2.8V5.3a2.8 2.8 0 0 1 2.8-2.8ZM12 9.2a1.15 1.15 0 0 1 1.15 1.15v3.4l1.15-1.15a1.15 1.15 0 1 1 1.62 1.62l-3.1 3.1a1.15 1.15 0 0 1-1.64 0l-3.1-3.1a1.15 1.15 0 1 1 1.62-1.62l1.15 1.15v-3.4A1.15 1.15 0 0 1 12 9.2Z" clip-rule="evenodd" />
+              </svg>
+              <span>Save page as…</span>
+            </span>
+            <span class="shortcut-hint">Ctrl+S</span>
+          </button>
+          <button id="btn-menu-page-qr" class="menu-item" type="button" role="menuitem">
+            <span class="menu-item-left">
+              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" d="M5 3h3.5a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM15.5 3H19a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2h-3.5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM5 13.5h3.5a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3.5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2Z" clip-rule="evenodd" />
+                <rect x="13.5" y="13.5" width="3.2" height="3.2" rx="1" />
+                <rect x="17.8" y="13.5" width="3.2" height="7.5" rx="1" />
+                <rect x="13.5" y="17.8" width="3.2" height="3.2" rx="1" />
+              </svg>
+              <span>Create QR for this page</span>
+            </span>
+          </button>
+          <button id="btn-menu-webapp" class="menu-item" type="button" role="menuitem">
+            <span class="menu-item-left">
+              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" d="M5.7 4h12.6A3.2 3.2 0 0 1 21.5 7.2v9.6a3.2 3.2 0 0 1-3.2 3.2H5.7a3.2 3.2 0 0 1-3.2-3.2V7.2A3.2 3.2 0 0 1 5.7 4ZM12 7.8a1.2 1.2 0 0 0-1.2 1.2v1.8H9a1.2 1.2 0 1 0 0 2.4h1.8V15a1.2 1.2 0 1 0 2.4 0v-1.8H15a1.2 1.2 0 1 0 0-2.4h-1.8V9A1.2 1.2 0 0 0 12 7.8Z" clip-rule="evenodd" />
+              </svg>
+              <span>Create desktop shortcut…</span>
+            </span>
+          </button>
+          <button id="btn-menu-task-manager" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Shift+Escape">
+            <span class="menu-item-left">
+              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="3" y="12" width="4.6" height="9" rx="1.8" />
+                <rect x="9.7" y="4" width="4.6" height="17" rx="1.8" />
+                <rect x="16.4" y="8" width="4.6" height="13" rx="1.8" />
+              </svg>
+              <span>Task manager</span>
+            </span>
+            <span class="shortcut-hint">Shift+Esc</span>
+          </button>
           <div class="menu-divider" role="separator"></div>
           <button id="btn-menu-inspect" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="F12 Control+Shift+I">
             <span class="menu-item-left">
               <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path fill-rule="evenodd" d="M8.7 6.3a1 1 0 0 1 0 1.4L4.42 12l4.29 4.3a1 1 0 0 1-1.42 1.4l-5-5a1 1 0 0 1 0-1.4l5-5a1 1 0 0 1 1.42 0Zm6.6 0a1 1 0 0 1 1.4 0l5 5a1 1 0 0 1 0 1.4l-5 5a1 1 0 1 1-1.4-1.4L19.58 12l-4.29-4.3a1 1 0 0 1 0-1.4Zm-1.95-1.25a1 1 0 0 1 .6 1.28l-3.4 12a1 1 0 1 1-1.92-.55l3.4-12a1 1 0 0 1 1.32-.73Z" clip-rule="evenodd" />
+                <path d="M8.9 6.1a1.25 1.25 0 0 1 0 1.77L4.77 12l4.13 4.13a1.25 1.25 0 1 1-1.77 1.77l-5-5a1.25 1.25 0 0 1 0-1.77l5-5a1.25 1.25 0 0 1 1.77 0Zm6.2 0a1.25 1.25 0 0 1 1.77 0l5 5a1.25 1.25 0 0 1 0 1.77l-5 5a1.25 1.25 0 1 1-1.77-1.77L19.23 12l-4.13-4.13a1.25 1.25 0 0 1 0-1.77Zm-1.5-1.2a1.2 1.2 0 0 1 .76 1.52l-3.3 11.9a1.2 1.2 0 1 1-2.32-.64l3.3-11.9a1.2 1.2 0 0 1 1.56-.88Z" />
               </svg>
               <span id="menu-inspector-label">Web Inspector</span>
             </span>
@@ -974,20 +1442,72 @@
       <span id="find-count" class="find-count" aria-live="polite"></span>
       <span class="find-sep" aria-hidden="true"></span>
       <button id="btn-find-prev" class="find-nav-btn" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 10 8 6l4 4" />
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M5.8 14.4a1.3 1.3 0 0 0 1.84 0L12 10.04l4.36 4.36a1.3 1.3 0 1 0 1.84-1.84l-5.28-5.28a1.3 1.3 0 0 0-1.84 0L5.8 12.56a1.3 1.3 0 0 0 0 1.84Z" />
         </svg>
       </button>
       <button id="btn-find-next" class="find-nav-btn" type="button" aria-label="Next match" title="Next match (Enter)">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 6 8 10l4-4" />
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M5.8 9.6a1.3 1.3 0 0 1 1.84 0L12 13.96l4.36-4.36a1.3 1.3 0 1 1 1.84 1.84l-5.28 5.28a1.3 1.3 0 0 1-1.84 0L5.8 11.44a1.3 1.3 0 0 1 0-1.84Z" />
         </svg>
       </button>
       <button id="btn-find-close" class="find-nav-btn" type="button" aria-label="Close find" title="Close (Esc)">
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-          <path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5" />
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
         </svg>
       </button>
+    </section>
+
+    <!-- Live Per-Site Permission Request Prompt -->
+    <section
+      id="permission-prompt"
+      class="permission-prompt floating-glass"
+      role="alertdialog"
+      aria-labelledby="permission-prompt-title"
+      aria-describedby="permission-prompt-copy"
+      hidden
+    >
+      <div class="permission-prompt-header">
+        <div class="permission-prompt-meta">
+          <strong id="permission-prompt-title" class="permission-prompt-title">example.com</strong>
+          <p id="permission-prompt-copy" class="permission-prompt-copy">wants to access your camera</p>
+        </div>
+        <button id="btn-perm-dismiss" class="popup-close-btn" type="button" aria-label="Dismiss permission request" title="Dismiss">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
+          </svg>
+        </button>
+      </div>
+      <div class="permission-prompt-actions">
+        <button id="btn-perm-block" class="permission-prompt-btn" type="button">Block</button>
+        <button id="btn-perm-allow" class="permission-prompt-btn is-primary" type="button">Allow</button>
+      </div>
+    </section>
+
+    <!-- Save Password Prompt -->
+    <section
+      id="save-password-prompt"
+      class="permission-prompt save-password-prompt floating-glass"
+      role="alertdialog"
+      aria-labelledby="save-pw-title"
+      aria-describedby="save-pw-copy"
+      hidden
+    >
+      <div class="permission-prompt-header">
+        <div class="permission-prompt-meta">
+          <strong id="save-pw-title" class="permission-prompt-title">Save password?</strong>
+          <p id="save-pw-copy" class="permission-prompt-copy">user on example.com</p>
+        </div>
+        <button id="btn-save-pw-never" class="popup-close-btn" type="button" aria-label="Dismiss save password" title="Not now">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
+          </svg>
+        </button>
+      </div>
+      <div class="permission-prompt-actions">
+        <button id="btn-save-pw-dismiss" class="permission-prompt-btn" type="button">Not now</button>
+        <button id="btn-save-pw-confirm" class="permission-prompt-btn is-primary" type="button">Save</button>
+      </div>
     </section>
 
     <!-- Live Download Details Popover (opened via right-click on an ongoing download) -->
@@ -1001,8 +1521,8 @@
       <header class="download-details-header">
         <h3 class="download-details-heading">Download details</h3>
         <button id="btn-close-download-details" class="popup-close-btn" type="button" aria-label="Close details">
-          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-            <path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5" />
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
           </svg>
         </button>
       </header>
@@ -1072,7 +1592,9 @@
       <div id="tab-context-menu" class="tab-context-menu" role="menu" aria-label="Tab actions"></div>
     </div>
     <dialog id="vertical-tabs-prompt" class="nimble-dialog vertical-tabs-prompt" aria-labelledby="vertical-tabs-title" aria-describedby="vertical-tabs-copy">
-      <svg width="44" height="44" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="7.5" width="35" height="29" rx="5"/><path d="M17 8v28M9 15h4m-4 6h4m-4 6h4" stroke-linecap="round"/></svg>
+      <svg width="44" height="44" viewBox="0 0 44 44" fill="currentColor" aria-hidden="true">
+        <path fill-rule="evenodd" d="M10 7h24a6 6 0 0 1 6 6v18a6 6 0 0 1-6 6H10a6 6 0 0 1-6-6V13a6 6 0 0 1 6-6Zm8.5 3.5a2 2 0 0 0-2 2v19a2 2 0 0 0 2 2h15a3 3 0 0 0 3-3v-17a3 3 0 0 0-3-3h-15Zm-10 2.75a1.4 1.4 0 0 0 0 2.8h4.5a1.4 1.4 0 1 0 0-2.8H8.5Zm0 6.5a1.4 1.4 0 0 0 0 2.8h4.5a1.4 1.4 0 1 0 0-2.8H8.5Zm0 6.5a1.4 1.4 0 0 0 0 2.8h4.5a1.4 1.4 0 1 0 0-2.8H8.5Z" clip-rule="evenodd" />
+      </svg>
       <h2 id="vertical-tabs-title">Switch to vertical tabs?</h2>
       <p id="vertical-tabs-copy">With 10 or more tabs open, a left-side list gives titles more room.</p>
       <div class="vertical-tabs-actions">
@@ -1094,15 +1616,15 @@
           <input id="responsive-height" type="number" required min="160" max="4096" step="1" inputmode="numeric" aria-label="Viewport height in CSS pixels" title="Height in CSS pixels" />
           <span class="responsive-unit" aria-hidden="true">CSS px</span>
           <button id="btn-responsive-apply" class="inspector-button" type="submit" aria-label="Apply viewport dimensions" title="Apply dimensions" hidden>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m3.5 8 3 3 6-6"/>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M19.45 6.45a1.45 1.45 0 0 1 0 2.05l-8.4 8.4a1.45 1.45 0 0 1-2.05 0l-4.45-4.45a1.45 1.45 0 1 1 2.05-2.05l3.42 3.43 7.38-7.38a1.45 1.45 0 0 1 2.05 0Z" />
             </svg>
           </button>
         </form>
         <span id="responsive-scroll-hint" class="responsive-unit" title="Scroll to see the full viewport at 1:1 scale" hidden>1:1 scroll</span>
         <button id="btn-rotate-viewport" class="inspector-button responsive-rotate" type="button" aria-label="Rotate viewport" title="Rotate viewport">
-          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M15.5 9a5.7 5.7 0 1 0-1.2 4.8M15.6 5.4V9h-3.7"/>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 4.2a7.8 7.8 0 0 1 6.3 3.2V5.3a1.2 1.2 0 1 1 2.4 0v5.1c0 .66-.54 1.2-1.2 1.2h-5.1a1.2 1.2 0 1 1 0-2.4h2.15A5.4 5.4 0 1 0 17.3 13a1.2 1.2 0 1 1 2.36.44A7.8 7.8 0 1 1 12 4.2Z" />
           </svg>
         </button>
       </div>
@@ -1111,9 +1633,8 @@
     <div id="tab-search-layer" class="tab-search-layer" hidden>
       <section id="tab-search-popover" class="tab-search-popover" role="dialog" aria-label="Search tabs">
         <div class="tab-search-header">
-          <svg class="tab-search-magnifier" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="7" />
-            <path d="m20 20-3.5-3.5" />
+          <svg class="tab-search-magnifier" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M10.6 3.1a7.5 7.5 0 1 0 4.42 13.56l4.02 4.02a1.2 1.2 0 0 0 1.7-1.7l-4.03-4.01A7.5 7.5 0 0 0 10.6 3.1Zm0 2.4a5.1 5.1 0 1 1 0 10.2 5.1 5.1 0 0 1 0-10.2Z" clip-rule="evenodd" />
           </svg>
           <input id="tab-search-input" class="tab-search-input" type="text" placeholder="Search Tabs" autocomplete="off" spellcheck="false" aria-label="Search tabs" />
           <kbd class="tab-search-shortcut">Ctrl+Shift+A</kbd>
@@ -1126,8 +1647,8 @@
           <div id="tab-search-closed-section" class="tab-search-section" hidden>
             <button id="tab-search-closed-toggle" class="tab-search-section-toggle" type="button" aria-expanded="true" aria-controls="tab-search-closed-list">
               <span>Recently Closed</span>
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4 9.75 8 5.75 12 9.75" />
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M5.8 14.4a1.3 1.3 0 0 0 1.84 0L12 10.04l4.36 4.36a1.3 1.3 0 1 0 1.84-1.84l-5.28-5.28a1.3 1.3 0 0 0-1.84 0L5.8 12.56a1.3 1.3 0 0 0 0 1.84Z" />
               </svg>
             </button>
             <div id="tab-search-closed-list" class="tab-search-list" role="listbox" aria-label="Recently closed tabs"></div>
@@ -1152,7 +1673,175 @@
       <p class="qr-dialog-destination" id="qr-dialog-destination" dir="auto"></p>
       <p id="qr-dialog-status" class="nimble-dialog-status" role="status" hidden></p>
       <div class="qr-dialog-actions">
+        <button id="btn-copy-qr" class="nimble-dialog-action" type="button" disabled>Copy QR</button>
         <button id="btn-save-qr" class="nimble-dialog-action" type="button" disabled>Save PNG</button>
+      </div>
+    </dialog>
+
+    <dialog id="webapp-dialog" class="nimble-dialog webapp-dialog" aria-labelledby="webapp-dialog-title">
+      <header class="nimble-dialog-heading">
+        <h2 id="webapp-dialog-title">Create desktop shortcut</h2>
+        <button id="btn-close-webapp" class="nimble-dialog-close" type="button" aria-label="Close shortcut dialog" autofocus>×</button>
+      </header>
+      <form id="webapp-form" class="webapp-form" novalidate>
+        <label class="webapp-field">
+          <span>Shortcut name</span>
+          <input id="webapp-name-input" class="webapp-name-input" type="text" maxlength="80" autocomplete="off" spellcheck="false" required />
+        </label>
+        <label class="delete-data-option">
+          <input id="chk-webapp-standalone" type="checkbox" checked />
+          <span class="delete-data-option-copy">
+            <strong>Open in Web App mode</strong>
+            <small>Launches in a distraction-free app window (--app)</small>
+          </span>
+        </label>
+        <label class="delete-data-option">
+          <input id="chk-webapp-desktop" type="checkbox" checked />
+          <span class="delete-data-option-copy">
+            <strong>Also place on Desktop</strong>
+            <small>Adds a .desktop launcher to ~/Desktop in addition to the app menu</small>
+          </span>
+        </label>
+        <p id="webapp-status" class="nimble-dialog-status" role="status" hidden></p>
+        <div class="delete-data-actions">
+          <button id="btn-cancel-webapp" class="nimble-dialog-action" type="button">Cancel</button>
+          <button id="btn-confirm-webapp" class="nimble-dialog-action" type="submit">Create shortcut</button>
+        </div>
+      </form>
+    </dialog>
+
+    <p id="shell-toast" class="shell-toast" role="status" aria-live="polite" hidden></p>
+
+    <dialog id="task-manager-dialog" class="nimble-dialog task-manager-dialog" aria-labelledby="task-manager-title">
+      <header class="nimble-dialog-heading">
+        <div>
+          <h2 id="task-manager-title">Browser Task Manager</h2>
+          <p id="task-manager-summary" class="delete-data-subtitle">Measuring CPU &amp; memory…</p>
+        </div>
+        <button id="btn-close-task-manager" class="nimble-dialog-close" type="button" aria-label="Close task manager" autofocus>×</button>
+      </header>
+      <div class="task-manager-scroll">
+        <h3 class="task-manager-section-title">Open tabs</h3>
+        <div id="task-manager-tabs" class="task-manager-list" role="list"></div>
+        <h3 class="task-manager-section-title">Browser &amp; WebKit processes</h3>
+        <div id="task-manager-procs" class="task-manager-list" role="list"></div>
+      </div>
+    </dialog>
+
+    <dialog id="translate-dialog" class="nimble-dialog translate-selection-dialog" aria-labelledby="translate-dialog-title">
+      <header class="nimble-dialog-heading translate-dialog-heading">
+        <div>
+          <h2 id="translate-dialog-title">Translate selection</h2>
+          <p id="translate-detected-lang" class="delete-data-subtitle">Detecting language…</p>
+        </div>
+        <button id="btn-close-translate" class="nimble-dialog-close" type="button" aria-label="Close translation" autofocus>×</button>
+      </header>
+      <div class="translate-selection-body">
+        <div class="translate-pane">
+          <span class="translate-pane-label">Highlighted text</span>
+          <p id="translate-source-text" class="translate-text-box is-source"></p>
+        </div>
+        <div class="translate-target-bar">
+          <span class="translate-pane-label" id="translate-lang-label">Translate to</span>
+          <div class="translate-target-controls">
+            <button
+              id="translate-lang-trigger"
+              class="glass-select-trigger"
+              type="button"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-labelledby="translate-lang-label translate-lang-trigger-label"
+              aria-controls="translate-lang-menu"
+            >
+              <span id="translate-lang-trigger-label">English</span>
+              <svg class="glass-select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M5.8 9.6a1.3 1.3 0 0 1 1.84 0L12 13.96l4.36-4.36a1.3 1.3 0 1 1 1.84 1.84l-5.28 5.28a1.3 1.3 0 0 1-1.84 0L5.8 11.44a1.3 1.3 0 0 1 0-1.84Z" />
+              </svg>
+            </button>
+            <button id="btn-set-preferred-lang" class="settings-dir-btn is-subtle" type="button" hidden>Set as preferred</button>
+          </div>
+        </div>
+        <div class="translate-pane">
+          <p id="translate-result-text" class="translate-text-box is-result" aria-live="polite">Translating…</p>
+        </div>
+      </div>
+      <div class="translate-selection-actions">
+        <button id="btn-copy-translation" class="nimble-dialog-action" type="button" disabled>Copy translation</button>
+        <button id="btn-cancel-translate" class="nimble-dialog-action" type="button">Close</button>
+      </div>
+      <div id="translate-lang-menu" class="glass-select-popup" role="listbox" aria-label="Target language" hidden></div>
+    </dialog>
+
+    <dialog id="delete-data-dialog" class="nimble-dialog delete-data-dialog" aria-labelledby="delete-data-title">
+      <header class="nimble-dialog-heading">
+        <div>
+          <h2 id="delete-data-title">Delete browsing data</h2>
+          <p id="delete-data-private-note" class="delete-data-subtitle" hidden>Private window — clears only this private session.</p>
+        </div>
+        <button id="btn-close-delete-data" class="nimble-dialog-close" type="button" aria-label="Close delete browsing data" autofocus>×</button>
+      </header>
+
+      <div class="delete-data-range-row">
+        <label class="delete-data-range-label" for="delete-data-range">Time range</label>
+        <select id="delete-data-range" class="delete-data-range-select">
+          <option value="last-hour">Last hour</option>
+          <option value="last-24-hours">Last 24 hours</option>
+          <option value="last-7-days">Last 7 days</option>
+          <option value="last-30-days">Last 30 days</option>
+          <option value="all-time" selected>All time</option>
+        </select>
+      </div>
+
+      <div class="delete-data-options" role="group" aria-label="Data categories to delete">
+        <label class="delete-data-option" id="delete-opt-history-row">
+          <input id="chk-delete-history" type="checkbox" checked />
+          <span class="delete-data-option-copy">
+            <strong>Browsing history</strong>
+            <small id="delete-meta-history">Clears visited pages and Quick sites</small>
+          </span>
+        </label>
+        <label class="delete-data-option">
+          <input id="chk-delete-cookies" type="checkbox" checked />
+          <span class="delete-data-option-copy">
+            <strong>Cookies and other site data</strong>
+            <small id="delete-meta-cookies">Signs you out of most websites</small>
+          </span>
+        </label>
+        <label class="delete-data-option">
+          <input id="chk-delete-cache" type="checkbox" checked />
+          <span class="delete-data-option-copy">
+            <strong>Cached images and files</strong>
+            <small id="delete-meta-cache">Frees disk and memory cache</small>
+          </span>
+        </label>
+        <label class="delete-data-option">
+          <input id="chk-delete-downloads" type="checkbox" />
+          <span class="delete-data-option-copy">
+            <strong>Download history</strong>
+            <small id="delete-meta-downloads">Removes history records; keeps saved files</small>
+          </span>
+        </label>
+        <label class="delete-data-option">
+          <input id="chk-delete-permissions" type="checkbox" />
+          <span class="delete-data-option-copy">
+            <strong>Site permissions</strong>
+            <small id="delete-meta-permissions">Resets camera, mic, location, notifications, autoplay &amp; popups</small>
+          </span>
+        </label>
+        <label class="delete-data-option" id="delete-opt-wallpapers-row">
+          <input id="chk-delete-wallpapers" type="checkbox" />
+          <span class="delete-data-option-copy">
+            <strong>Wallpaper cache</strong>
+            <small id="delete-meta-wallpapers">Removes custom uploaded wallpapers</small>
+          </span>
+        </label>
+      </div>
+
+      <p id="delete-data-status" class="nimble-dialog-status" role="status" hidden></p>
+
+      <div class="delete-data-actions">
+        <button id="btn-cancel-delete-data" class="nimble-dialog-action" type="button">Cancel</button>
+        <button id="btn-confirm-delete-data" class="nimble-dialog-action delete-data-confirm" type="button">Delete data</button>
       </div>
     </dialog>
 

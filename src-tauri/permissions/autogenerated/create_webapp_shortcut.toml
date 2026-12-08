@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-webapp-shortcut"
+description = "Enables the create_webapp_shortcut command without any pre-configured scope."
+commands.allow = ["create_webapp_shortcut"]
+
+[[permission]]
+identifier = "deny-create-webapp-shortcut"
+description = "Denies the create_webapp_shortcut command without any pre-configured scope."
+commands.deny = ["create_webapp_shortcut"]

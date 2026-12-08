@@ -29,6 +29,7 @@ fn recording_callbacks(log: Rc<RefCell<Vec<&'static str>>>) -> LinkMenuCallbacks
     let l2 = Rc::clone(&log);
     let l3 = Rc::clone(&log);
     let l4 = Rc::clone(&log);
+    let l5 = Rc::clone(&log);
     let private = Rc::clone(&log);
     LinkMenuCallbacks {
         open_in_new_tab: Box::new(move || l1.borrow_mut().push("new-tab")),
@@ -36,6 +37,7 @@ fn recording_callbacks(log: Rc<RefCell<Vec<&'static str>>>) -> LinkMenuCallbacks
         open_in_private_window: Box::new(move || private.borrow_mut().push("private-window")),
         copy_link_address: Box::new(move || l3.borrow_mut().push("copy-link")),
         create_qr: Box::new(move || l4.borrow_mut().push("create-qr")),
+        copy_link_qr: Box::new(move || l5.borrow_mut().push("copy-link-qr")),
     }
 }
 
@@ -49,6 +51,7 @@ fn verifies_native_gtk_link_menu_order_enabled_private_and_preserved_actions() {
             "Open in private window",
             "Copy link address",
             "Create QR for this link",
+            "Copy link as QR image",
         ]
     );
 
@@ -84,10 +87,10 @@ fn verifies_native_gtk_link_menu_order_enabled_private_and_preserved_actions() {
 
     let items = plain_menu.items();
     assert!(
-        items.len() >= 7,
-        "expected 5 link items + separator + Inspect"
+        items.len() >= 8,
+        "expected 6 link items + separator + Inspect"
     );
-    let top_names: Vec<String> = items[..5]
+    let top_names: Vec<String> = items[..6]
         .iter()
         .map(|it| it.gaction().expect("custom gaction").name().to_string())
         .collect();
@@ -99,18 +102,17 @@ fn verifies_native_gtk_link_menu_order_enabled_private_and_preserved_actions() {
             "nimble-open-link-private-window",
             "nimble-copy-link-address",
             "nimble-create-link-qr",
+            "nimble-copy-link-qr",
         ]
     );
 
     // All link actions, including the private window action, are enabled.
-    assert!(items[0].gaction().unwrap().is_enabled());
-    assert!(items[1].gaction().unwrap().is_enabled());
-    assert!(items[2].gaction().unwrap().is_enabled());
-    assert!(items[3].gaction().unwrap().is_enabled());
-    assert!(items[4].gaction().unwrap().is_enabled());
+    for item in &items[..6] {
+        assert!(item.gaction().unwrap().is_enabled());
+    }
 
-    assert!(items[5].is_separator());
-    assert_eq!(items[6].stock_action(), ContextMenuAction::InspectElement);
+    assert!(items[6].is_separator());
+    assert_eq!(items[7].stock_action(), ContextMenuAction::InspectElement);
 
     // Stock link duplicates must not remain.
     for item in &items {
@@ -123,11 +125,9 @@ fn verifies_native_gtk_link_menu_order_enabled_private_and_preserved_actions() {
     }
 
     // Each link action dispatches its own handler.
-    items[0].gaction().unwrap().activate(None);
-    items[1].gaction().unwrap().activate(None);
-    items[2].gaction().unwrap().activate(None);
-    items[3].gaction().unwrap().activate(None);
-    items[4].gaction().unwrap().activate(None);
+    for item in &items[..6] {
+        item.gaction().unwrap().activate(None);
+    }
     assert_eq!(
         *calls.borrow(),
         vec![
@@ -135,7 +135,8 @@ fn verifies_native_gtk_link_menu_order_enabled_private_and_preserved_actions() {
             "new-window",
             "private-window",
             "copy-link",
-            "create-qr"
+            "create-qr",
+            "copy-link-qr",
         ]
     );
 
@@ -180,12 +181,12 @@ fn verifies_native_gtk_link_menu_order_enabled_private_and_preserved_actions() {
         "nimble-open-link-new-tab"
     );
     assert_eq!(
-        linked_items[4].gaction().unwrap().name().as_str(),
-        "nimble-create-link-qr"
+        linked_items[5].gaction().unwrap().name().as_str(),
+        "nimble-copy-link-qr"
     );
-    assert!(linked_items[5].is_separator());
+    assert!(linked_items[6].is_separator());
     let preserved_actions: Vec<ContextMenuAction> =
-        linked_items[6..].iter().map(|i| i.stock_action()).collect();
+        linked_items[7..].iter().map(|i| i.stock_action()).collect();
     assert!(preserved_actions.contains(&ContextMenuAction::OpenImageInNewWindow));
     assert!(preserved_actions.contains(&ContextMenuAction::DownloadImageToDisk));
     assert!(preserved_actions.contains(&ContextMenuAction::CopyImageToClipboard));

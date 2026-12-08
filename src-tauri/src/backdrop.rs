@@ -24,6 +24,7 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(300);
 // continuously animating pages (e.g. CSS/SVG hero loops) to avoid hammering GPU readback.
 const STEADY_RESAMPLE_INTERVAL: Duration = Duration::from_millis(900);
 const TOOLBAR_SETTLE: Duration = Duration::from_millis(120);
+const ZOOM_SETTLE: Duration = Duration::from_millis(260);
 const DOWNSAMPLE: f64 = 6.0;
 const BLUR_RADIUS: f32 = 11.0;
 const BLEED: f64 = 48.0;
@@ -104,6 +105,7 @@ struct BackdropCoordinator {
     generation: u64,
     last_target: Option<BackdropTarget>,
     ready_at: Option<Instant>,
+    zoom_paused_until: Option<Instant>,
     last_snapshot_at: Option<Instant>,
     last_frame: Option<(u32, u32, Vec<u8>)>,
     has_image: bool,
@@ -174,6 +176,7 @@ pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
             let Some(target) = target else {
                 coord.last_target = None;
                 coord.ready_at = None;
+                coord.zoom_paused_until = None;
                 coord.last_snapshot_at = None;
                 coord.last_frame = None;
                 coord.dirty = false;
@@ -209,6 +212,28 @@ pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
 
         if should_start_timer {
             start_sampler_loop(app_handle, win_label);
+        }
+    });
+}
+
+pub(super) fn defer_during_zoom(win: &str) {
+    if !BACKDROP_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = Instant::now();
+    COORDINATORS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut()
+            && let Some(coord) = map.get_mut(win)
+            && coord.last_target.is_some()
+        {
+            if coord.zoom_paused_until.is_none_or(|until| now >= until) {
+                // Prevent an in-flight capture from repainting the chrome mid-gesture.
+                coord.generation = coord.generation.wrapping_add(1);
+                coord.last_frame = None;
+                coord.dirty = true;
+                coord.immediate = true;
+            }
+            coord.zoom_paused_until = Some(now + ZOOM_SETTLE);
         }
     });
 }
@@ -252,10 +277,15 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
             if !BACKDROP_ACTIVE.load(Ordering::Relaxed) {
                 return glib::Propagation::Proceed;
             }
+            let now = Instant::now();
             COORDINATORS.with(|cell| {
                 if let Some(coord) = cell.borrow_mut().get_mut(&win_for_draw)
+                    && !coord.pending
                     && !coord.dirty
                     && coord.last_target.is_some_and(|t| t.tab_id == id)
+                    && coord.last_snapshot_at.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= Duration::from_millis(450)
+                    })
                 {
                     coord.dirty = true;
                 }
@@ -313,6 +343,7 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 coord.timer_active = false;
                 coord.last_target = None;
                 coord.ready_at = None;
+                coord.zoom_paused_until = None;
                 coord.last_snapshot_at = None;
                 coord.last_frame = None;
                 coord.dirty = false;
@@ -332,7 +363,11 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 coord.immediate = true;
             }
 
-            if coord.pending || coord.ready_at.is_some_and(|ready| now < ready) || !coord.dirty {
+            if coord.pending
+                || coord.ready_at.is_some_and(|ready| now < ready)
+                || coord.zoom_paused_until.is_some_and(|until| now < until)
+                || !coord.dirty
+            {
                 return Some(None);
             }
 

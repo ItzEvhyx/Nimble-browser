@@ -1322,40 +1322,92 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
 
   let lastTrustedTarget = null;
   let lastTrustedAt = 0;
+  let lastHoverSweepAt = 0;
+
+  function isClickTrapOverlay(el) {
+    if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
+    const tag = el.tagName;
+    if (tag !== 'A' && tag !== 'DIV' && tag !== 'INS' && tag !== 'IFRAME') return false;
+    // Fast-path: never touch real modals, dialogs, media players, or elements with visible text.
+    if (el.getAttribute && (el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true')) return false;
+    if (tag !== 'IFRAME' && el.children && el.children.length > 0 && tag !== 'A') return false;
+    if (tag !== 'IFRAME' && el.textContent && el.textContent.trim().length > 0) return false;
+
+    const style = window.getComputedStyle(el);
+    const pos = style.position;
+    if (pos !== 'fixed' && pos !== 'absolute') return false;
+    const z = parseInt(style.zIndex, 10) || 0;
+    if (z < 999) return false;
+    const opacity = parseFloat(style.opacity);
+    const bg = style.backgroundColor || '';
+    const isTransparent = opacity <= 0.05 || bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent';
+    if (!isTransparent) return false;
+
+    const rect = el.getBoundingClientRect();
+    const coversViewport = rect.width >= window.innerWidth * 0.45 && rect.height >= window.innerHeight * 0.45;
+    if (!coversViewport) return false;
+
+    if (tag === 'A') {
+      const href = el.getAttribute('href') || '';
+      const parsed = parseUrlSafe(href);
+      return !href || (parsed && !isSameOriginUrl(parsed) && !OAUTH_RE.test(parsed.href));
+    }
+    if (tag === 'IFRAME') {
+      const src = el.getAttribute('src') || '';
+      const parsed = parseUrlSafe(src);
+      return !src || src === 'about:blank' || (parsed && !isSameOriginUrl(parsed) && AD_POP_RE.test(parsed.href));
+    }
+    // Transparent empty DIV/INS covering the viewport at z-index >= 999 (Monetag / Adcash / PopAds click-trap).
+    return opacity <= 0.05 || z >= 9999;
+  }
+
+  function neutralizeOverlay(el, ev, forwardClick) {
+    const href = (el.getAttribute && (el.getAttribute('href') || el.getAttribute('src'))) || '';
+    const parsed = parseUrlSafe(href);
+    try { el.remove(); } catch (_) {}
+    reportBlock((parsed && parsed.hostname) || host);
+    if (ev) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (forwardClick && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+        const under = document.elementFromPoint(ev.clientX, ev.clientY);
+        if (under && under !== document.body && under !== document.documentElement && !isClickTrapOverlay(under)) {
+          lastTrustedTarget = under;
+          lastTrustedAt = Date.now();
+          try { under.click(); } catch (_) {}
+        }
+      }
+    }
+  }
+
   function recordInteraction(ev) {
     if (!ev || ev.isTrusted === false) return;
     lastTrustedTarget = ev.target || null;
     lastTrustedAt = Date.now();
 
-    // Neutralize invisible full-screen click-hijack overlays (common on streaming sites).
     const el = ev.target;
-    if (el && el.nodeType === 1 && el !== document.body && el !== document.documentElement) {
+    if (el && el.nodeType === 1) {
       try {
-        const tag = el.tagName;
-        if (tag === 'A' || tag === 'DIV' || tag === 'INS') {
-          const style = window.getComputedStyle(el);
-          const pos = style.position;
-          const z = parseInt(style.zIndex, 10) || 0;
-          const opacity = parseFloat(style.opacity);
-          if ((pos === 'fixed' || pos === 'absolute') && z >= 999) {
-            const rect = el.getBoundingClientRect();
-            const coversViewport = rect.width >= window.innerWidth * 0.45 && rect.height >= window.innerHeight * 0.45;
-            const isTransparent = opacity <= 0.05 || (style.backgroundColor === 'rgba(0, 0, 0, 0)' && (el.innerText || '').trim().length === 0 && el.children.length === 0);
-            if (coversViewport && isTransparent && (tag === 'A' || el.children.length === 0)) {
-              const href = el.getAttribute && el.getAttribute('href');
-              const parsed = parseUrlSafe(href);
-              if (tag === 'A' && parsed && !isSameOriginUrl(parsed) && !OAUTH_RE.test(parsed.href)) {
-                ev.preventDefault();
-                ev.stopImmediatePropagation();
-                el.remove();
-                reportBlock(parsed.hostname || host);
-              }
-            }
-          }
+        if (isClickTrapOverlay(el)) {
+          // On pointerdown remove the trap before mouseup/click; on click also forward click underneath.
+          neutralizeOverlay(el, ev, ev.type === 'click');
         }
       } catch (_) {}
     }
   }
+
+  // Proactively strip invisible full-screen click-traps on hover so the very first click reaches the site.
+  window.addEventListener('pointermove', function(ev) {
+    const now = Date.now();
+    if (now - lastHoverSweepAt < 350) return;
+    lastHoverSweepAt = now;
+    const el = ev && ev.target;
+    if (el && el.nodeType === 1) {
+      try {
+        if (isClickTrapOverlay(el)) neutralizeOverlay(el, null, false);
+      } catch (_) {}
+    }
+  }, { passive: true, capture: true });
   window.addEventListener('pointerdown', recordInteraction, true);
   window.addEventListener('click', recordInteraction, true);
 
@@ -1513,21 +1565,36 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
   }
 
   if (isPinterest) {
+    // Debounced, scroll-safe promoted-pin hiding: never run synchronous full-DOM queries
+    // mid-scroll and avoid `display: none` which breaks Pinterest's virtualized masonry math.
+    let sweepTimer = 0;
+    let lastScrollAt = 0;
     const hidePromoted = () => {
+      sweepTimer = 0;
+      if (Date.now() - lastScrollAt < 240) {
+        sweepTimer = window.setTimeout(hidePromoted, 260);
+        return;
+      }
       const badges = document.querySelectorAll('[data-test-id="promoted-badge"], [data-test-id="pin-promoted"]');
       for (const el of badges) {
         const card = el.closest('[data-test-id="pin"], [role="listitem"]') || el;
-        if (card.style.display !== 'none') {
-          card.style.display = 'none';
-          reportBlock('ads.pinterest.com');
-        }
+        if (card.dataset && card.dataset.nimblePromotedHidden === '1') continue;
+        if (card.dataset) card.dataset.nimblePromotedHidden = '1';
+        card.style.visibility = 'hidden';
+        card.style.pointerEvents = 'none';
+        reportBlock('ads.pinterest.com');
       }
     };
-    const observer = new MutationObserver(hidePromoted);
+    const scheduleSweep = () => {
+      if (sweepTimer) return;
+      sweepTimer = window.setTimeout(hidePromoted, 250);
+    };
+    window.addEventListener('scroll', () => { lastScrollAt = Date.now(); }, { passive: true, capture: true });
+    const observer = new MutationObserver(scheduleSweep);
     const startObserver = () => {
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
-        hidePromoted();
+        scheduleSweep();
       }
     };
     if (document.readyState === 'loading') {
@@ -1818,12 +1885,47 @@ pub mod linux {
             Ok(compiled.rule_count)
         }
 
-        pub fn apply_to_manager(&self, manager: &UserContentManager, config: &SiteShieldsConfig) {
+        pub fn apply_to_manager(
+            &self,
+            manager: &UserContentManager,
+            config: &SiteShieldsConfig,
+        ) -> bool {
+            use glib::object::ObjectType;
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            thread_local! {
+                static APPLIED_STATE: RefCell<HashMap<usize, (SiteShieldsConfig, u64)>> =
+                    RefCell::new(HashMap::new());
+            }
+
+            let mut hasher = DefaultHasher::new();
+            self.custom_source.hash(&mut hasher);
+            let custom_hash = hasher.finish();
+            let ptr = manager.as_ptr() as usize;
+
+            let already_synced = APPLIED_STATE.with(|map| {
+                map.borrow()
+                    .get(&ptr)
+                    .is_some_and(|(prev_cfg, prev_hash)| prev_cfg == config && *prev_hash == custom_hash)
+            });
+            if already_synced {
+                return false;
+            }
+
             manager.remove_all_filters();
             manager.remove_all_scripts();
 
+            APPLIED_STATE.with(|map| {
+                let mut m = map.borrow_mut();
+                if m.len() > 256 {
+                    m.clear();
+                }
+                m.insert(ptr, (config.clone(), custom_hash));
+            });
+
             if !config.enabled {
-                return;
+                return true;
             }
 
             match config.level {
@@ -1854,6 +1956,7 @@ pub mod linux {
             if config.block_third_party_cookies {
                 add_filter_to_manager(manager, &self.block_3p_cookies);
             }
+            true
         }
     }
 
@@ -1879,15 +1982,17 @@ pub mod linux {
         custom_rules: &str,
         manager: &UserContentManager,
         config: &SiteShieldsConfig,
-    ) {
+    ) -> bool {
         if ensure_engine(store_dir, custom_rules).is_err() {
-            return;
+            return false;
         }
         ENGINE.with(|slot| {
             if let Some(engine) = slot.borrow().as_ref() {
-                engine.apply_to_manager(manager, config);
+                engine.apply_to_manager(manager, config)
+            } else {
+                false
             }
-        });
+        })
     }
 
     pub fn update_custom_rules_in_engine(

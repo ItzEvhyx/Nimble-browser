@@ -191,6 +191,26 @@ impl HistoryStore {
         true
     }
 
+    pub fn count_since(&self, cutoff_ms: Option<u64>) -> usize {
+        match cutoff_ms {
+            None => self.entries.len(),
+            Some(cutoff) => self
+                .entries
+                .iter()
+                .filter(|entry| entry.visited_at_ms >= cutoff)
+                .count(),
+        }
+    }
+
+    pub fn clear_since(&mut self, cutoff_ms: Option<u64>) -> usize {
+        let before = self.entries.len();
+        match cutoff_ms {
+            None => self.entries.clear(),
+            Some(cutoff) => self.entries.retain(|entry| entry.visited_at_ms < cutoff),
+        }
+        before.saturating_sub(self.entries.len())
+    }
+
     pub fn entries(&self) -> Vec<HistoryEntry> {
         self.entries.clone()
     }
@@ -242,6 +262,17 @@ mod tests {
         assert_eq!(reloaded.entries().len(), 1);
 
         assert!(reloaded.clear_all());
+        assert!(reloaded.entries().is_empty());
+
+        // Time-range clearing removes only entries at or after the cutoff.
+        assert!(reloaded.record_visit("https://old.example/", "Old", None, 10_000));
+        assert!(reloaded.record_visit("https://mid.example/", "Mid", None, 50_000));
+        assert!(reloaded.record_visit("https://new.example/", "New", None, 90_000));
+        assert_eq!(reloaded.count_since(Some(50_000)), 2);
+        assert_eq!(reloaded.clear_since(Some(50_000)), 2);
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].title, "Old");
+        assert_eq!(reloaded.clear_since(None), 1);
         assert!(reloaded.entries().is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);

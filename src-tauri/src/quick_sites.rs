@@ -306,6 +306,15 @@ impl QuickSiteStore {
         self.sites.len() != before
     }
 
+    pub fn clear_since(&mut self, cutoff_ms: Option<u64>) -> bool {
+        let before = self.sites.len();
+        match cutoff_ms {
+            None => self.sites.clear(),
+            Some(cutoff) => self.sites.retain(|s| s.last_visited_ms < cutoff),
+        }
+        self.sites.len() != before
+    }
+
     pub fn top_sites(&self) -> Vec<QuickSiteRecord> {
         let mut ranked: Vec<QuickSiteRecord> = self
             .sites

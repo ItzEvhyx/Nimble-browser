@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-copy-url-as-qr-to-clipboard"
+description = "Enables the copy_url_as_qr_to_clipboard command without any pre-configured scope."
+commands.allow = ["copy_url_as_qr_to_clipboard"]
+
+[[permission]]
+identifier = "deny-copy-url-as-qr-to-clipboard"
+description = "Denies the copy_url_as_qr_to_clipboard command without any pre-configured scope."
+commands.deny = ["copy_url_as_qr_to_clipboard"]

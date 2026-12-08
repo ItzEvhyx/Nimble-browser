@@ -71,6 +71,10 @@ pub fn zoom_level_from_percent(percent: u32) -> f64 {
     f64::from(clamp_zoom(percent)) / 100.0
 }
 
+pub const DEFAULT_TAB_SLEEP_MINUTES: u32 = 120;
+pub const DEFAULT_FONT_SIZE: u32 = 16;
+pub const MIN_FONT_SIZE_LIMIT: u32 = 24;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPreferences {
@@ -92,6 +96,26 @@ pub struct UserPreferences {
     pub muted_origins: Vec<String>,
     #[serde(default = "default_inspector_dock_width")]
     pub inspector_dock_width: u32,
+    #[serde(default = "default_tab_sleep_minutes")]
+    pub tab_sleep_minutes: u32,
+    #[serde(default)]
+    pub sleep_exclusions: Vec<String>,
+    #[serde(default)]
+    pub default_font_family: String,
+    #[serde(default = "default_font_size")]
+    pub default_font_size: u32,
+    #[serde(default)]
+    pub minimum_font_size: u32,
+    #[serde(default)]
+    pub caret_browsing: bool,
+    #[serde(default = "default_true")]
+    pub spellcheck_enabled: bool,
+    #[serde(default = "default_spellcheck_languages")]
+    pub spellcheck_languages: Vec<String>,
+    #[serde(default = "default_translate_language")]
+    pub translate_language: String,
+    #[serde(default)]
+    pub translate_endpoint: String,
 }
 
 fn default_version() -> u32 {
@@ -100,6 +124,62 @@ fn default_version() -> u32 {
 
 fn default_inspector_dock_width() -> u32 {
     DEFAULT_INSPECTOR_DOCK_WIDTH
+}
+
+fn default_tab_sleep_minutes() -> u32 {
+    DEFAULT_TAB_SLEEP_MINUTES
+}
+
+fn default_font_size() -> u32 {
+    DEFAULT_FONT_SIZE
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_spellcheck_languages() -> Vec<String> {
+    vec!["en_US".to_string()]
+}
+
+fn default_translate_language() -> String {
+    "en".to_string()
+}
+
+pub fn translate_language_label(code: &str) -> &'static str {
+    match code {
+        "en" => "English",
+        "tl" => "Filipino (Tagalog)",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "pt" => "Portuguese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh-CN" | "zh" => "Chinese",
+        "it" => "Italian",
+        "ru" => "Russian",
+        "ar" => "Arabic",
+        "hi" => "Hindi",
+        "vi" => "Vietnamese",
+        "id" => "Indonesian",
+        "th" => "Thai",
+        _ => "preferred language",
+    }
+}
+
+pub fn sanitize_translate_language(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(12)
+        .collect();
+    if cleaned.is_empty() {
+        default_translate_language()
+    } else {
+        cleaned
+    }
 }
 
 impl Default for UserPreferences {
@@ -114,6 +194,16 @@ impl Default for UserPreferences {
             vertical_tabs: false,
             muted_origins: Vec::new(),
             inspector_dock_width: DEFAULT_INSPECTOR_DOCK_WIDTH,
+            tab_sleep_minutes: DEFAULT_TAB_SLEEP_MINUTES,
+            sleep_exclusions: Vec::new(),
+            default_font_family: String::new(),
+            default_font_size: DEFAULT_FONT_SIZE,
+            minimum_font_size: 0,
+            caret_browsing: false,
+            spellcheck_enabled: true,
+            spellcheck_languages: default_spellcheck_languages(),
+            translate_language: default_translate_language(),
+            translate_endpoint: String::new(),
         }
     }
 }
@@ -127,6 +217,16 @@ pub struct UserPreferencesUpdate {
     pub download_behavior: Option<DownloadBehavior>,
     /// `Some("")` resets to the default downloads folder; `Some("/path")` sets a custom folder.
     pub download_dir: Option<String>,
+    pub tab_sleep_minutes: Option<u32>,
+    pub sleep_exclusions: Option<Vec<String>>,
+    pub default_font_family: Option<String>,
+    pub default_font_size: Option<u32>,
+    pub minimum_font_size: Option<u32>,
+    pub caret_browsing: Option<bool>,
+    pub spellcheck_enabled: Option<bool>,
+    pub spellcheck_languages: Option<Vec<String>>,
+    pub translate_language: Option<String>,
+    pub translate_endpoint: Option<String>,
 }
 
 impl UserPreferences {
@@ -144,6 +244,13 @@ impl UserPreferences {
             .retain(|origin| crate::tab_layout::site_origin(origin).as_ref() == Some(origin));
         prefs.inspector_dock_width =
             clamp_preferred_dock_width(f64::from(prefs.inspector_dock_width));
+        prefs.default_font_size = prefs.default_font_size.clamp(10, 32);
+        prefs.minimum_font_size = prefs.minimum_font_size.clamp(0, MIN_FONT_SIZE_LIMIT);
+        prefs.sleep_exclusions = normalize_host_list(prefs.sleep_exclusions);
+        if prefs.spellcheck_languages.is_empty() {
+            prefs.spellcheck_languages = default_spellcheck_languages();
+        }
+        prefs.translate_language = sanitize_translate_language(&prefs.translate_language);
         prefs
     }
 
@@ -190,7 +297,60 @@ impl UserPreferences {
                 self.download_dir = Some(candidate.to_string_lossy().to_string());
             }
         }
+        if let Some(mins) = update.tab_sleep_minutes {
+            self.tab_sleep_minutes = mins.min(24 * 60);
+        }
+        if let Some(exclusions) = update.sleep_exclusions {
+            self.sleep_exclusions = normalize_host_list(exclusions);
+        }
+        if let Some(family) = update.default_font_family {
+            self.default_font_family = family.trim().chars().take(80).collect();
+        }
+        if let Some(size) = update.default_font_size {
+            self.default_font_size = size.clamp(10, 32);
+        }
+        if let Some(min_size) = update.minimum_font_size {
+            self.minimum_font_size = min_size.clamp(0, MIN_FONT_SIZE_LIMIT);
+        }
+        if let Some(caret) = update.caret_browsing {
+            self.caret_browsing = caret;
+        }
+        if let Some(spell) = update.spellcheck_enabled {
+            self.spellcheck_enabled = spell;
+        }
+        if let Some(langs) = update.spellcheck_languages {
+            let cleaned: Vec<String> = langs
+                .into_iter()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty() && l.len() <= 16)
+                .take(8)
+                .collect();
+            self.spellcheck_languages = if cleaned.is_empty() {
+                default_spellcheck_languages()
+            } else {
+                cleaned
+            };
+        }
+        if let Some(lang) = update.translate_language {
+            self.translate_language = sanitize_translate_language(&lang);
+        }
+        if let Some(endpoint) = update.translate_endpoint {
+            let trimmed = endpoint.trim();
+            if trimmed.is_empty() {
+                self.translate_endpoint = String::new();
+            } else if let Ok(parsed) = url::Url::parse(trimmed)
+                && matches!(parsed.scheme(), "http" | "https")
+            {
+                self.translate_endpoint = parsed.to_string();
+            } else {
+                return Err("Translation endpoint must be a valid http:// or https:// URL".to_string());
+            }
+        }
         Ok(())
+    }
+
+    pub fn reset_to_defaults(&mut self) {
+        *self = Self::default();
     }
 
     pub fn resolved_download_dir(&self, fallback: Option<PathBuf>) -> Option<PathBuf> {
@@ -202,6 +362,18 @@ impl UserPreferences {
         }
         fallback
     }
+}
+
+fn normalize_host_list(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let host = crate::shields::normalize_host(&item);
+        if !host.is_empty() && !out.iter().any(|existing| existing == &host) {
+            out.push(host);
+        }
+    }
+    out.truncate(64);
+    out
 }
 
 fn sanitize_download_dir(raw: Option<&str>) -> Option<String> {
@@ -295,6 +467,7 @@ mod tests {
                 startup: Some(StartupPreference::NewTab),
                 download_behavior: Some(DownloadBehavior::AutoSave),
                 download_dir: Some(custom_dl_dir.to_string_lossy().to_string()),
+                ..Default::default()
             })
             .expect("valid preferences update");
         prefs.inspector_dock_width = clamp_preferred_dock_width(512.4);

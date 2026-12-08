@@ -95,6 +95,18 @@ pub fn clear_session_cookies_file(profile_dir: &Path) {
     let _ = fs::remove_file(session_cookies_path(profile_dir));
 }
 
+pub fn remove_session_cookies_for_host(profile_dir: &Path, host: &str) {
+    let existing = load_session_cookies(profile_dir);
+    if existing.is_empty() {
+        return;
+    }
+    let retained: Vec<PersistedSessionCookie> = existing
+        .into_iter()
+        .filter(|cookie| !crate::site_permissions::host_matches_site_domain(&cookie.domain, host))
+        .collect();
+    let _ = save_session_cookies(profile_dir, &retained);
+}
+
 /// Parses non-expired persistent cookies from a legacy Netscape/Mozilla `cookies` text file
 /// created by wry's default `CookiePersistentStorage::Text`.
 pub fn parse_legacy_netscape_cookies(raw: &str, now_unix: i64) -> Vec<LegacyNetscapeCookie> {
@@ -153,10 +165,12 @@ fn now_unix_secs() -> i64 {
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use tauri::AppHandle;
     use webkit2gtk::{
         CacheModel, CookieAcceptPolicy, CookieManagerExt, CookiePersistentStorage, WebContext,
-        WebContextExt, WebsiteDataManager, WebsiteDataManagerExt,
+        WebContextExt, WebsiteData, WebsiteDataManager, WebsiteDataManagerExt,
+        WebsiteDataManagerExtManual, WebsiteDataTypes,
     };
 
     struct RegularContextSlot {
@@ -660,6 +674,311 @@ pub mod linux {
             });
             Ok(())
         });
+    }
+
+    fn describe_website_data_types(types: WebsiteDataTypes) -> Vec<String> {
+        let mut labels = Vec::new();
+        if types.contains(WebsiteDataTypes::COOKIES) {
+            labels.push("Cookies".to_string());
+        }
+        if types.contains(WebsiteDataTypes::LOCAL_STORAGE) {
+            labels.push("Local storage".to_string());
+        }
+        if types.contains(WebsiteDataTypes::SESSION_STORAGE) {
+            labels.push("Session storage".to_string());
+        }
+        if types.contains(WebsiteDataTypes::INDEXEDDB_DATABASES) {
+            labels.push("IndexedDB".to_string());
+        }
+        if types.contains(WebsiteDataTypes::SERVICE_WORKER_REGISTRATIONS) {
+            labels.push("Service workers".to_string());
+        }
+        if types.intersects(
+            WebsiteDataTypes::DISK_CACHE
+                | WebsiteDataTypes::MEMORY_CACHE
+                | WebsiteDataTypes::DOM_CACHE
+                | WebsiteDataTypes::OFFLINE_APPLICATION_CACHE,
+        ) {
+            labels.push("Cache".to_string());
+        }
+        if types.contains(WebsiteDataTypes::WEBSQL_DATABASES) {
+            labels.push("WebSQL".to_string());
+        }
+        labels
+    }
+
+    fn wait_for_data_manager_op<F>(start: F) -> Result<(), String>
+    where
+        F: FnOnce(Box<dyn FnOnce(Result<(), glib::Error>) + Send + 'static>),
+    {
+        let done: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let done_cb = Arc::clone(&done);
+        start(Box::new(move |res| {
+            let mapped = res.map_err(|err| err.to_string());
+            if let Ok(mut guard) = done_cb.lock() {
+                *guard = Some(mapped);
+            }
+            // Wake the GLib main loop immediately in case completion happened on a worker thread.
+            glib::MainContext::default().wakeup();
+        }));
+        let main = glib::MainContext::default();
+        loop {
+            if let Ok(mut guard) = done.lock()
+                && let Some(res) = guard.take()
+            {
+                return res;
+            }
+            main.iteration(true);
+        }
+    }
+
+    pub fn clear_website_data_sync(
+        context: &WebContext,
+        types: WebsiteDataTypes,
+        timespan_secs: Option<u64>,
+    ) -> Result<(), String> {
+        let Some(dm) = context.website_data_manager() else {
+            return Ok(());
+        };
+        let span = match timespan_secs {
+            None => glib::TimeSpan::from_seconds(0),
+            Some(secs) => glib::TimeSpan::from_seconds(secs.min(i64::MAX as u64 / 1_000_000) as i64),
+        };
+        wait_for_data_manager_op(|cb| {
+            dm.clear(types, span, None::<&gio::Cancellable>, cb);
+        })
+    }
+
+    pub fn resnapshot_regular_session_cookies(profile_dir: &Path, context: &WebContext) {
+        let persist = REGULAR_CONTEXT.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(|c| c.persist_session_cookies && c.profile_dir == profile_dir)
+        });
+        if !persist {
+            return;
+        }
+        if let Some(cookie_mgr) = context
+            .website_data_manager()
+            .and_then(|dm| dm.cookie_manager())
+        {
+            snapshot_session_cookies(&cookie_mgr, profile_dir);
+        }
+    }
+
+    pub fn inspect_site_storage_and_cookies(
+        context: &WebContext,
+        url: &str,
+        host: &str,
+    ) -> (Vec<crate::site_permissions::SiteCookieInfo>, u64, Vec<String>) {
+        use crate::site_permissions::{SiteCookieInfo, host_matches_site_domain};
+
+        let Some(dm) = context.website_data_manager() else {
+            return (Vec::new(), 0, Vec::new());
+        };
+        let main = glib::MainContext::default();
+
+        let mut cookies_out = Vec::new();
+        if let Some(cookie_mgr) = dm.cookie_manager() {
+            let mut seen = std::collections::HashSet::new();
+            let mut query_uris = Vec::new();
+            if !url.is_empty() {
+                query_uris.push(url.to_string());
+            }
+            let https_root = format!("https://{host}/");
+            if !query_uris.contains(&https_root) {
+                query_uris.push(https_root);
+            }
+            for query_uri in query_uris {
+                if let Ok(list) = main.block_on(cookie_mgr.cookies_future(&query_uri)) {
+                    for mut c in list {
+                        let name = c.name().map(|s| s.to_string()).unwrap_or_default();
+                        let domain = c.domain().map(|s| s.to_string()).unwrap_or_default();
+                        let path = c
+                            .path()
+                            .map(|s| s.to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "/".to_string());
+                        if name.is_empty() || domain.is_empty() {
+                            continue;
+                        }
+                        if !seen.insert((domain.clone(), name.clone(), path.clone())) {
+                            continue;
+                        }
+                        let expires_at_ms = c.expires().map(|dt| dt.to_unix().saturating_mul(1000));
+                        cookies_out.push(SiteCookieInfo {
+                            name,
+                            domain,
+                            path,
+                            secure: c.is_secure(),
+                            http_only: c.is_http_only(),
+                            same_site: same_site_to_str(c.same_site_policy()).to_string(),
+                            is_session: expires_at_ms.is_none(),
+                            expires_at_ms,
+                        });
+                    }
+                }
+            }
+            cookies_out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.domain.cmp(&b.domain)));
+        }
+
+        let mut total_bytes: u64 = 0;
+        let mut combined_types = WebsiteDataTypes::empty();
+        if let Ok(entries) = main.block_on(dm.fetch_future(WebsiteDataTypes::ALL)) {
+            for entry in entries {
+                let Some(entry_name) = entry.name().map(|n| n.to_string()) else {
+                    continue;
+                };
+                if host_matches_site_domain(&entry_name, host) {
+                    let entry_types = entry.types();
+                    combined_types |= entry_types;
+                    total_bytes = total_bytes.saturating_add(entry.size(entry_types));
+                }
+            }
+        }
+
+        let type_labels = describe_website_data_types(combined_types);
+        (cookies_out, total_bytes, type_labels)
+    }
+
+    pub fn delete_site_cookie_sync(
+        context: &WebContext,
+        profile_dir: Option<&Path>,
+        url: &str,
+        target_name: &str,
+        target_domain: &str,
+        target_path: &str,
+    ) -> Result<bool, String> {
+        let Some(cookie_mgr) = context
+            .website_data_manager()
+            .and_then(|dm| dm.cookie_manager())
+        else {
+            return Ok(false);
+        };
+        let main = glib::MainContext::default();
+        let mut deleted = false;
+        let mut query_uris = vec![url.to_string()];
+        let clean_dom = target_domain.trim_start_matches('.');
+        if !clean_dom.is_empty() {
+            let root = format!("https://{clean_dom}/");
+            if !query_uris.contains(&root) {
+                query_uris.push(root);
+            }
+        }
+        for query_uri in query_uris {
+            if let Ok(list) = main.block_on(cookie_mgr.cookies_future(&query_uri)) {
+                for mut cookie in list {
+                    let name = cookie.name().map(|s| s.to_string()).unwrap_or_default();
+                    let domain = cookie.domain().map(|s| s.to_string()).unwrap_or_default();
+                    let path = cookie
+                        .path()
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/".to_string());
+                    if name == target_name && domain == target_domain && path == target_path {
+                        let _ = main.block_on(cookie_mgr.delete_cookie_future(&mut cookie));
+                        deleted = true;
+                    }
+                }
+            }
+        }
+        if deleted && let Some(dir) = profile_dir {
+            resnapshot_regular_session_cookies(dir, context);
+        }
+        Ok(deleted)
+    }
+
+    pub fn clear_site_data_sync(
+        context: &WebContext,
+        profile_dir: Option<&Path>,
+        url: &str,
+        host: &str,
+    ) -> Result<(), String> {
+        use crate::site_permissions::host_matches_site_domain;
+
+        let Some(dm) = context.website_data_manager() else {
+            return Ok(());
+        };
+        let main = glib::MainContext::default();
+
+        if let Some(cookie_mgr) = dm.cookie_manager() {
+            // Delete matching cookies via CookieManager (handles both exact and parent domain cookies).
+            let mut query_uris = Vec::new();
+            if !url.is_empty() {
+                query_uris.push(url.to_string());
+            }
+            let https_root = format!("https://{host}/");
+            if !query_uris.contains(&https_root) {
+                query_uris.push(https_root);
+            }
+            for query_uri in query_uris {
+                if let Ok(list) = main.block_on(cookie_mgr.cookies_future(&query_uri)) {
+                    for mut cookie in list {
+                        let _ = main.block_on(cookie_mgr.delete_cookie_future(&mut cookie));
+                    }
+                }
+            }
+            #[allow(deprecated)]
+            {
+                cookie_mgr.delete_cookies_for_domain(host);
+            }
+        }
+
+        if let Ok(entries) = main.block_on(dm.fetch_future(WebsiteDataTypes::ALL)) {
+            let matching: Vec<WebsiteData> = entries
+                .into_iter()
+                .filter(|entry| {
+                    entry
+                        .name()
+                        .map(|n| host_matches_site_domain(n.as_str(), host))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !matching.is_empty() {
+                let refs: Vec<&WebsiteData> = matching.iter().collect();
+                let _ = wait_for_data_manager_op(|cb| {
+                    dm.remove(WebsiteDataTypes::ALL, &refs, None::<&gio::Cancellable>, cb);
+                });
+            }
+        }
+
+        if let Some(dir) = profile_dir {
+            remove_session_cookies_for_host(dir, host);
+            resnapshot_regular_session_cookies(dir, context);
+        }
+        Ok(())
+    }
+
+    pub fn measure_browsing_data_sync(context: &WebContext) -> (usize, u64) {
+        let Some(dm) = context.website_data_manager() else {
+            return (0, 0);
+        };
+        let main = glib::MainContext::default();
+        let site_data_types = WebsiteDataTypes::COOKIES
+            | WebsiteDataTypes::LOCAL_STORAGE
+            | WebsiteDataTypes::SESSION_STORAGE
+            | WebsiteDataTypes::INDEXEDDB_DATABASES
+            | WebsiteDataTypes::WEBSQL_DATABASES
+            | WebsiteDataTypes::SERVICE_WORKER_REGISTRATIONS;
+        let cache_types = WebsiteDataTypes::DISK_CACHE
+            | WebsiteDataTypes::MEMORY_CACHE
+            | WebsiteDataTypes::OFFLINE_APPLICATION_CACHE
+            | WebsiteDataTypes::DOM_CACHE;
+
+        let mut cookie_sites = 0usize;
+        let mut cache_bytes = 0u64;
+        if let Ok(entries) = main.block_on(dm.fetch_future(WebsiteDataTypes::ALL)) {
+            for entry in entries {
+                let t = entry.types();
+                if t.intersects(site_data_types) {
+                    cookie_sites = cookie_sites.saturating_add(1);
+                }
+                if t.intersects(cache_types) {
+                    cache_bytes = cache_bytes.saturating_add(entry.size(cache_types));
+                }
+            }
+        }
+        (cookie_sites, cache_bytes)
     }
 }
 

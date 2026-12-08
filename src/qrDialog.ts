@@ -5,6 +5,7 @@ import type { LinkQrDialogState, ShellSnapshot } from "./types";
 export function createQrDialog(onSnapshot: (snapshot: ShellSnapshot) => void) {
   const dialog = document.getElementById("qr-dialog") as HTMLDialogElement;
   const closeButton = document.getElementById("btn-close-qr") as HTMLButtonElement;
+  const copyButton = document.getElementById("btn-copy-qr") as HTMLButtonElement;
   const saveButton = document.getElementById("btn-save-qr") as HTMLButtonElement;
   const image = document.getElementById("qr-dialog-image") as HTMLImageElement;
   const destination = document.getElementById("qr-dialog-destination") as HTMLElement;
@@ -38,6 +39,23 @@ export function createQrDialog(onSnapshot: (snapshot: ShellSnapshot) => void) {
   dialog.addEventListener("click", (event) => {
     if (isBackdropClick(dialog, event)) void dismiss();
   });
+  copyButton.addEventListener("click", async () => {
+    const payload = current;
+    if (!payload || copyButton.disabled) return;
+    copyButton.disabled = true;
+    setStatus("");
+    try {
+      const copied = await invoke<boolean>("copy_qr_image");
+      if (current === payload && copied) setStatus("QR image copied — ready to paste.");
+    } catch (error) {
+      if (current === payload) setStatus(String(error));
+    } finally {
+      if (current === payload) {
+        copyButton.disabled = false;
+        if (dialog.open) copyButton.focus({ preventScroll: true });
+      }
+    }
+  });
   saveButton.addEventListener("click", async () => {
     const payload = current;
     if (!payload || saveButton.disabled) return;
@@ -66,6 +84,7 @@ export function createQrDialog(onSnapshot: (snapshot: ShellSnapshot) => void) {
       current = next;
       dismissing = false;
       setStatus("");
+      copyButton.disabled = true;
       saveButton.disabled = true;
       image.hidden = true;
       image.removeAttribute("src");
@@ -84,6 +103,7 @@ export function createQrDialog(onSnapshot: (snapshot: ShellSnapshot) => void) {
       void image.decode().then(() => {
         if (current === next) {
           image.hidden = false;
+          copyButton.disabled = false;
           saveButton.disabled = false;
         }
       }, () => {

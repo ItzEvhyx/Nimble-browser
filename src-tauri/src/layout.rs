@@ -23,6 +23,7 @@ const PANEL_PADDING: f64 = 22.0;
 #[serde(rename_all = "kebab-case")]
 pub enum ActiveOverlay {
     Sidebar,
+    SiteInfo,
     Shields,
     Downloads,
     Extensions,
@@ -33,13 +34,14 @@ impl ActiveOverlay {
     pub fn is_toolbar_popup(self) -> bool {
         matches!(
             self,
-            Self::Shields | Self::Downloads | Self::Extensions | Self::Menu
+            Self::SiteInfo | Self::Shields | Self::Downloads | Self::Extensions | Self::Menu
         )
     }
 
     pub fn trigger_focus_target(self) -> &'static str {
         match self {
             Self::Sidebar => "sidebar-toggle",
+            Self::SiteInfo => "site-info-btn",
             Self::Shields => "shields-btn",
             Self::Downloads => "downloads-btn",
             Self::Extensions => "extensions-btn",
@@ -151,6 +153,11 @@ pub fn compute_popup_rect(
     let extensions_width = TOOLBAR_BUTTON_SIZE;
     let extensions_right = toolbar_right - TOOLBAR_BUTTON_SIZE - gap;
     let (panel_width, panel_height, anchor_x) = match overlay {
+        ActiveOverlay::SiteInfo => {
+            let omnibox_left = toolbar.x + TOOLBAR_HOVER_PAD + if compact { 148.0 } else { 196.0 };
+            let width = 356.0;
+            (width, 480.0, omnibox_left + width / 2.0)
+        }
         // The one-pixel divider sits between Downloads and Extensions, with a gap on each side.
         ActiveOverlay::Shields => {
             let downloads_left =
@@ -163,7 +170,7 @@ pub fn compute_popup_rect(
             extensions_right - extensions_width - gap * 2.0 - 1.0 - TOOLBAR_BUTTON_SIZE / 2.0,
         ),
         ActiveOverlay::Extensions => (260.0, 170.0, extensions_right - extensions_width / 2.0),
-        ActiveOverlay::Menu => (312.0, 410.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
+        ActiveOverlay::Menu => (324.0, 648.0, toolbar_right - TOOLBAR_BUTTON_SIZE / 2.0),
         ActiveOverlay::Sidebar => return compute_sidebar_rect(viewport_width, viewport_height),
     };
     anchored_panel_rect(
@@ -323,6 +330,8 @@ mod tests {
         assert!(sidebar_hit.width > 0.0 && sidebar_hit.height > 0.0);
 
         for kind in [
+            ActiveOverlay::SiteInfo,
+            ActiveOverlay::Shields,
             ActiveOverlay::Downloads,
             ActiveOverlay::Extensions,
             ActiveOverlay::Menu,

@@ -18,8 +18,8 @@ See [browser-feature-parity.md](.agents/handoffs/browser-feature-parity.md) for 
 ## 2. Privacy, Security & Blocking *(partially overlaps with v1 M4)*
 
 - [x] **Per-site Ad & Tracker Blocker ("Shields" popup)** — Toolbar shield button with per-site on/off toggle, blocked tracker/ad counter, bundled WebKit content filter, and advanced rules (strict/standard blocking, HTTPS-Only upgrade, block scripts, block third-party cookies, custom filter lists).
-- [ ] **Site Info & Permissions Popup** — Click the security/tune icon in the address bar to view TLS certificate details, per-site cookies & storage, and toggle/revoke site permissions (camera, microphone, location, notifications, autoplay, popups).
-- [ ] **Granular "Delete browsing data" (`Ctrl+Shift+Del`)** — Modal with time-range picker and separate checkboxes for browsing history, cookies/site data, cached images/files, download history, site permissions, and wallpaper cache *(Nimble currently only has `Clear history`)*.
+- [x] **Site Info & Permissions Popup** — Click the security/tune icon in the address bar to view TLS certificate details, per-site cookies & storage, and toggle/revoke site permissions (camera, microphone, location, notifications, autoplay, popups).
+- [x] **Granular "Delete browsing data" (`Ctrl+Shift+Del`)** — Modal with time-range picker and separate checkboxes for browsing history, cookies/site data, cached images/files, download history, site permissions, and wallpaper cache *(Nimble currently only has `Clear history`)*.
 
 ---
 
@@ -31,17 +31,17 @@ See [browser-feature-parity.md](.agents/handoffs/browser-feature-parity.md) for 
 
 ## 4. Page Tools & Sharing
 
-- [ ] **Save Page As (`Ctrl+S`)** — Save the current webpage HTML/archive locally.
-- [ ] **Create QR Code for Current Page** — Generate/save a QR code for the active tab’s URL from the page context menu or address bar *(currently only available when right-clicking a link)*.
-- [ ] **Fullscreen Mode (`Alt+F11` & Zoom-row toggle)** — True distraction-free fullscreen toggle, triggered via `Alt+F11` plus a button next to the zoom controls.
-- [ ] **Create Desktop Shortcut / Web App Mode** — Save any site as a standalone `.desktop` launcher shortcut.
+- [x] **Save Page As (`Ctrl+S`)** — Save the current webpage HTML/archive locally.
+- [x] **Create QR Code for Current Page** — Generate/save a QR code for the active tab’s URL from the page context menu or address bar *(currently only available when right-clicking a link)*.
+- [x] **Fullscreen Mode (`Alt+F` & Zoom-row toggle)** — True distraction-free fullscreen toggle, triggered via `Alt+F` plus a button next to the zoom controls.
+- [x] **Create Desktop Shortcut / Web App Mode** — Save any site as a standalone `.desktop` launcher shortcut.
 
 ---
 
 ## 5. Power-User, System & Customization
 
-- [ ] **Browser Task Manager (`Shift+Esc`) & Performance Controls** — Per-tab/process CPU & RAM viewer with "End process", plus configurable tab-sleep timeout and per-site sleep exclusions *(currently hardcoded to 15 min)*.
-- [ ] **Searchable Settings + Accessibility & Reset** — Search box in Settings, default font family/size & minimum font size, caret browsing, and "Reset settings to defaults".
-- [ ] **OS Default Browser Registration** — One-click "Set Nimble as default browser" (`xdg-settings`).
-- [ ] **Local Password Manager & Autofill** — Encrypted local login vault (OS keyring-backed) and basic form autofill.
-- [ ] **Page Translation & Spellcheck** — On-demand page translation *(requires choosing a translation backend or local model to keep zero-telemetry)* and GTK spellcheck language selector.
+- [x] **Browser Task Manager (`Shift+Esc`) & Performance Controls** — Per-tab/process CPU & RAM viewer with "End process", plus configurable tab-sleep timeout and per-site sleep exclusions *(currently hardcoded to 15 min)*.
+- [x] **Searchable Settings + Accessibility & Reset** — Search box in Settings, default font family/size & minimum font size, caret browsing, and "Reset settings to defaults".
+- [x] **OS Default Browser Registration** — One-click "Set Nimble as default browser" (`xdg-settings`).
+- [x] **Local Password Manager & Autofill** — Encrypted local login vault (OS keyring-backed) and basic form autofill.
+- [x] **Highlighted Text Translation & Spellcheck** — Right-click any highlighted text to translate it into your preferred language (configurable in Settings, with optional local LibreTranslate endpoint) plus native GTK spellcheck language selector.

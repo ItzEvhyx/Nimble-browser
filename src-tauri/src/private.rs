@@ -6,6 +6,7 @@ pub(super) struct PrivateSession {
     pub preferences: UserPreferences,
     pub downloads: DownloadStore,
     pub wallpapers: WallpaperStore,
+    pub site_permissions: SitePermissionsStore,
 }
 
 impl PrivateSession {
@@ -17,6 +18,7 @@ impl PrivateSession {
             preferences,
             downloads: DownloadStore::default(),
             wallpapers: WallpaperStore::with_defaults(PathBuf::new()),
+            site_permissions: SitePermissionsStore::default(),
         }
     }
 }

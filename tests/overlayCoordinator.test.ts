@@ -42,6 +42,14 @@ test("overlay toggle replaces active popup when clicking a different trigger and
 });
 
 test("escape dismissal returns focus to the triggering control or content when none open", () => {
+  assert.deepEqual(resolveEscapeDismiss("site-info"), {
+    nextOverlay: null,
+    focusTarget: "site-info-btn",
+  });
+  assert.deepEqual(resolveEscapeDismiss("shields"), {
+    nextOverlay: null,
+    focusTarget: "shields-btn",
+  });
   assert.deepEqual(resolveEscapeDismiss("downloads"), {
     nextOverlay: null,
     focusTarget: "downloads-btn",
@@ -65,6 +73,10 @@ test("escape dismissal returns focus to the triggering control or content when n
 });
 
 test("outside click dismisses toolbar popups without stealing focus and preserves sidebar", () => {
+  assert.deepEqual(resolveOutsideClickDismiss("site-info"), {
+    nextOverlay: null,
+    focusTarget: null,
+  });
   assert.deepEqual(resolveOutsideClickDismiss("downloads"), {
     nextOverlay: null,
     focusTarget: null,

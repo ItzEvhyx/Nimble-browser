@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-end-tab-process"
+description = "Enables the end_tab_process command without any pre-configured scope."
+commands.allow = ["end_tab_process"]
+
+[[permission]]
+identifier = "deny-end-tab-process"
+description = "Denies the end_tab_process command without any pre-configured scope."
+commands.deny = ["end_tab_process"]

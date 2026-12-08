@@ -4,6 +4,9 @@ import "./styles.css";
 import { binaryPayloadLength, imageSrcFromBytes } from "./binaryImage";
 import { alignBackdrop } from "./glassBackdrop";
 import { createInspectorControls } from "./inspectorControls";
+import { isBackdropClick } from "./dialog";
+import { createPowerControls } from "./powerControls";
+import { createPrivacyControls } from "./privacyControls";
 import { createQrDialog } from "./qrDialog";
 import { createTabLayout } from "./tabLayout";
 import { createTabSearch } from "./tabSearch";
@@ -137,11 +140,28 @@ const privateCookieStatus = document.getElementById("private-cookie-status") as 
 const menuNewTabBtn = document.getElementById("btn-menu-new-tab") as HTMLButtonElement;
 const menuDownloadsBtn = document.getElementById("btn-menu-downloads") as HTMLButtonElement;
 const menuHistoryBtn = document.getElementById("btn-menu-history") as HTMLButtonElement;
+const menuDeleteDataBtn = document.getElementById("btn-menu-delete-data") as HTMLButtonElement;
 const menuZoomRow = document.getElementById("menu-zoom-row") as HTMLElement;
 const zoomOutBtn = document.getElementById("btn-zoom-out") as HTMLButtonElement;
 const zoomResetBtn = document.getElementById("btn-zoom-reset") as HTMLButtonElement;
 const zoomValueLabel = document.getElementById("zoom-value-label") as HTMLElement;
 const zoomInBtn = document.getElementById("btn-zoom-in") as HTMLButtonElement;
+const fullscreenBtn = document.getElementById("btn-fullscreen") as HTMLButtonElement;
+const menuSavePageBtn = document.getElementById("btn-menu-save-page") as HTMLButtonElement;
+const menuPageQrBtn = document.getElementById("btn-menu-page-qr") as HTMLButtonElement;
+const menuWebappBtn = document.getElementById("btn-menu-webapp") as HTMLButtonElement;
+const menuTaskManagerBtn = document.getElementById("btn-menu-task-manager") as HTMLButtonElement;
+const pageQrBtn = document.getElementById("btn-page-qr") as HTMLButtonElement;
+const webappDialog = document.getElementById("webapp-dialog") as HTMLDialogElement;
+const closeWebappBtn = document.getElementById("btn-close-webapp") as HTMLButtonElement;
+const cancelWebappBtn = document.getElementById("btn-cancel-webapp") as HTMLButtonElement;
+const webappForm = document.getElementById("webapp-form") as HTMLFormElement;
+const webappNameInput = document.getElementById("webapp-name-input") as HTMLInputElement;
+const chkWebappStandalone = document.getElementById("chk-webapp-standalone") as HTMLInputElement;
+const chkWebappDesktop = document.getElementById("chk-webapp-desktop") as HTMLInputElement;
+const webappStatus = document.getElementById("webapp-status") as HTMLElement;
+const confirmWebappBtn = document.getElementById("btn-confirm-webapp") as HTMLButtonElement;
+const shellToastEl = document.getElementById("shell-toast") as HTMLElement;
 const menuInspectBtn = document.getElementById("btn-menu-inspect") as HTMLButtonElement;
 const menuInspectorLabel = document.getElementById("menu-inspector-label")!;
 const menuSettingsBtn = document.getElementById("btn-menu-settings") as HTMLButtonElement;
@@ -167,6 +187,11 @@ const pdfOpenExternalBtn = document.getElementById("pdf-open-external") as HTMLB
 const pdfViewport = document.getElementById("pdf-viewport") as HTMLElement;
 const pdfPagesContainer = document.getElementById("pdf-pages-container") as HTMLElement;
 const pdfStatusBanner = document.getElementById("pdf-status-banner") as HTMLElement;
+
+const tabEndedStage = document.getElementById("tab-ended-stage") as HTMLElement;
+const tabEndedTitle = document.getElementById("tab-ended-title") as HTMLElement;
+const tabEndedUrl = document.getElementById("tab-ended-url") as HTMLElement;
+const reloadEndedTabBtn = document.getElementById("btn-reload-ended-tab") as HTMLButtonElement;
 
 const sidebarDrawerEl = document.getElementById("nimble-sidebar-drawer") as HTMLElement;
 const quickSitesGrid = document.getElementById("quick-sites-grid") as HTMLElement;
@@ -257,6 +282,49 @@ const wallpaperControls = createWallpaperControls(reducedMotionQuery, async () =
   }
 }, render);
 const qrDialog = createQrDialog(render);
+const privacyControls = createPrivacyControls({
+  state: () => latestSnapshot,
+  render,
+  isEditingAddress: () => isEditingAddress,
+  syncInput: syncChromeInput,
+  alignBackdrop,
+  restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
+  onDismissPopup: () => {
+    void invoke<ShellSnapshot>("dismiss_active_overlay").then(render).catch(() => {});
+  },
+  onBeforeOpenModal: () => {
+    if (tabSearch.isOpen()) tabSearch.close(false);
+    if (latestSnapshot?.toolsVisible || latestSnapshot?.activeOverlay) {
+      void invoke<ShellSnapshot>("dismiss_tools_outside").then(render).catch(() => {});
+    }
+  },
+});
+let shellToastTimer = 0;
+function showShellToast(message: string): void {
+  shellToastEl.textContent = message;
+  shellToastEl.hidden = false;
+  window.clearTimeout(shellToastTimer);
+  shellToastTimer = window.setTimeout(() => {
+    shellToastEl.hidden = true;
+  }, 2400);
+}
+
+const powerControls = createPowerControls({
+  state: () => latestSnapshot,
+  render,
+  patchPreferences,
+  flashSettingsSaved,
+  showToast: showShellToast,
+  syncInput: syncChromeInput,
+  alignBackdrop,
+  restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
+  onBeforeOpenModal: () => {
+    if (tabSearch.isOpen()) tabSearch.close(false);
+    if (latestSnapshot?.toolsVisible || latestSnapshot?.activeOverlay) {
+      void invoke<ShellSnapshot>("dismiss_tools_outside").then(render).catch(() => {});
+    }
+  },
+});
 const tabLayout = createTabLayout({
   state: () => latestSnapshot,
   tabButton: (id) => tabItems.get(id)?.querySelector<HTMLButtonElement>(".tab-select") ?? null,
@@ -265,7 +333,14 @@ const tabLayout = createTabLayout({
   syncInput: syncChromeInput,
   focusAddress: focusAndSelectAddress,
   restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
-  anotherDialogOpen: () => wallpaperControls.isOpen() || qrDialog.isOpen() || Boolean(latestSnapshot?.qrDialog),
+  anotherDialogOpen: () =>
+    wallpaperControls.isOpen()
+    || qrDialog.isOpen()
+    || webappDialog.open
+    || privacyControls.isDeleteDataOpen()
+    || powerControls.isTaskManagerOpen()
+    || powerControls.isTranslateOpen()
+    || Boolean(latestSnapshot?.qrDialog),
 });
 const tabSearch = createTabSearch({
   state: () => latestSnapshot,
@@ -372,7 +447,12 @@ function syncChromeInput(force = false): void {
       const popup = layoutRectOf(popupPanelEl);
       if (popup) rects.push(popup);
     }
-    for (const popover of [downloadDetailsPopup, findBarEl]) {
+    for (const popover of [
+      downloadDetailsPopup,
+      findBarEl,
+      privacyControls.permissionPromptEl,
+      powerControls.savePwPromptEl,
+    ]) {
       if (popover.hidden) continue;
       const { left: x, top: y, width, height } = popover.getBoundingClientRect();
       if (width > 0 && height > 0) rects.push({ x, y, width, height });
@@ -391,7 +471,20 @@ function syncChromeInput(force = false): void {
     const high = Math.min(end, visibleEnd);
     return low < high ? [{ index, midpoint: Math.round((low + high) / 2) }] : [];
   });
-  const region = { rects, suggestionsOpen, tabUi: tabSearch.isOpen() ? "search" : tabLayout.surface(), tabDropSlots };
+  const region = {
+    rects,
+    suggestionsOpen,
+    tabUi: powerControls.isTaskManagerOpen()
+      ? "task-manager"
+      : powerControls.isTranslateOpen()
+        ? "translate"
+        : privacyControls.isDeleteDataOpen() || webappDialog.open
+          ? "delete-data"
+          : tabSearch.isOpen()
+            ? "search"
+            : tabLayout.surface(),
+    tabDropSlots,
+  };
   const key = JSON.stringify(region);
   if (!force && key === previousInputRegion) return;
   previousInputRegion = key;
@@ -922,8 +1015,7 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
     applyTabFaviconOrFallback(spinner, favicon, icon, tab, loading);
     select.setAttribute("aria-current", active ? "page" : "false");
     select.setAttribute("aria-label", [tab.title, tab.pinned && "Pinned", (tab.muted || tab.siteMuted) && "Muted"].filter(Boolean).join(", "));
-    const tooltipBase = tab.url ? `${tab.title}\n${tab.url}` : tab.title;
-    select.title = tab.isUnloaded ? `${tooltipBase}\n(Sleeping — click to wake)` : tooltipBase;
+    select.title = tab.isUnloaded ? `${tab.title}\n(Sleeping — click to wake)` : tab.title;
     close.setAttribute("aria-label", `Close ${tab.title}`);
     close.title = `Close ${tab.title}`;
     const label = item.querySelector(".tab-title")!;
@@ -1325,8 +1417,8 @@ function createFileTypeIcon(kind: DownloadFileKind, deleted: boolean): HTMLEleme
 
   if (deleted) {
     wrap.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-      <path d="M6 3h8l4 4v14H6V3Z" fill="#52525b" />
-      <path d="M14 3v4h4" fill="#71717a" />
+      <path d="M7.2 2.5h6.2c.72 0 1.41.29 1.92.8l3.38 3.38c.51.51.8 1.2.8 1.92v10.1a2.8 2.8 0 0 1-2.8 2.8H7.2a2.8 2.8 0 0 1-2.8-2.8V5.3a2.8 2.8 0 0 1 2.8-2.8Z" fill="#52525b" />
+      <path d="M14 2.7v3.6c0 .94.76 1.7 1.7 1.7h3.6" fill="#71717a" />
     </svg>`;
     return wrap;
   }
@@ -1336,8 +1428,8 @@ function createFileTypeIcon(kind: DownloadFileKind, deleted: boolean): HTMLEleme
       wrap.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none">
         <path d="M5 3a2 2 0 0 1 2-2h7l5 5v15a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V3Z" fill="#e4e4e7" />
         <path d="M14 1v5h5" fill="#a1a1aa" />
-        <rect x="7" y="11" width="10" height="5.5" rx="1.4" fill="#ef4444" />
-        <path d="M9 14.5h6" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" />
+        <rect x="7" y="11" width="10" height="5.5" rx="1.6" fill="#ef4444" />
+        <rect x="8.8" y="13.1" width="6.4" height="1.4" rx="0.7" fill="#ffffff" />
       </svg>`;
       break;
     case "image":
@@ -1349,28 +1441,32 @@ function createFileTypeIcon(kind: DownloadFileKind, deleted: boolean): HTMLEleme
             <stop offset="100%" stop-color="#f59e0b" />
           </linearGradient>
         </defs>
-        <rect x="3" y="4" width="18" height="16" rx="3" fill="url(#nimble-img-grad)" />
+        <rect x="3" y="4" width="18" height="16" rx="3.2" fill="url(#nimble-img-grad)" />
         <circle cx="9" cy="9.5" r="1.7" fill="#ffffff" />
         <path d="m5 17 4.2-4.2 3 3 2.6-2.6L19 17H5Z" fill="#ffffff" fill-opacity="0.92" />
       </svg>`;
       break;
     case "archive":
       wrap.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-        <rect x="4" y="4" width="16" height="16" rx="3" fill="#eab308" fill-opacity="0.22" stroke="#facc15" stroke-width="1.5" />
-        <path d="M12 4v16M10 8h4M10 12h4M10 16h4" stroke="#fde047" stroke-width="1.4" stroke-linecap="round" />
+        <rect x="3.5" y="3.5" width="17" height="17" rx="3.5" fill="#eab308" />
+        <rect x="10.4" y="6.2" width="3.2" height="2.4" rx="1" fill="#18181b" fill-opacity="0.7" />
+        <rect x="10.4" y="10.8" width="3.2" height="2.4" rx="1" fill="#18181b" fill-opacity="0.7" />
+        <rect x="10.4" y="15.4" width="3.2" height="2.4" rx="1" fill="#18181b" fill-opacity="0.7" />
       </svg>`;
       break;
     case "video":
     case "audio":
       wrap.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-        <rect x="3" y="4" width="18" height="16" rx="3" fill="#38bdf8" fill-opacity="0.22" stroke="#38bdf8" stroke-width="1.5" />
-        <path d="m10 9 6 3-6 3V9Z" fill="#7dd3fc" />
+        <rect x="3" y="4" width="18" height="16" rx="3.5" fill="#38bdf8" />
+        <path d="M10.4 8.7a1 1 0 0 1 1.52-.85l5.1 3.3a1 1 0 0 1 0 1.7l-5.1 3.3a1 1 0 0 1-1.52-.85V8.7Z" fill="#0f172a" fill-opacity="0.85" />
       </svg>`;
       break;
     default:
       wrap.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-        <path d="M6 3h8l4 4v14H6V3Z" fill="none" stroke="#d4d4d8" stroke-width="1.7" stroke-linejoin="round" />
-        <path d="M14 3v4h4" stroke="#d4d4d8" stroke-width="1.7" stroke-linejoin="round" />
+        <path d="M7.2 2.5h6.2c.72 0 1.41.29 1.92.8l3.38 3.38c.51.51.8 1.2.8 1.92v10.1a2.8 2.8 0 0 1-2.8 2.8H7.2a2.8 2.8 0 0 1-2.8-2.8V5.3a2.8 2.8 0 0 1 2.8-2.8Z" fill="#d4d4d8" />
+        <path d="M14 2.7v3.6c0 .94.76 1.7 1.7 1.7h3.6" fill="#a1a1aa" />
+        <rect x="8" y="11.4" width="8" height="1.8" rx="0.9" fill="#3f3f46" />
+        <rect x="8" y="15.2" width="5.5" height="1.8" rx="0.9" fill="#3f3f46" />
       </svg>`;
       break;
   }
@@ -1585,24 +1681,34 @@ function createActionIconButton(
   return btn;
 }
 
+const DOWNLOAD_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 let lastDownloadsPageKey = "";
 
+function isWithinRecentDownloadWindow(item: DownloadRecord, nowMs: number): boolean {
+  if (item.status === "in-progress") return true;
+  const stamp = item.completedAtMs ?? item.startedAtMs;
+  if (!stamp || stamp <= 0) return true;
+  return nowMs - stamp <= DOWNLOAD_HISTORY_RETENTION_MS;
+}
+
 function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
-  const key = `${downloadsSearchQuery}\0${JSON.stringify(items)}`;
+  const now = Date.now();
+  const recentItems = items.filter((item) => isWithinRecentDownloadWindow(item, now));
+  const key = `${downloadsSearchQuery}\0${JSON.stringify(recentItems)}`;
   if (key === lastDownloadsPageKey) return;
   lastDownloadsPageKey = key;
 
-  const hasFinished = items.some((item) => item.status !== "in-progress");
+  const hasFinished = recentItems.some((item) => item.status !== "in-progress");
   clearAllDownloadsBtn.disabled = !hasFinished;
 
   const query = downloadsSearchQuery.trim().toLowerCase();
   const filtered = query
-    ? items.filter(
+    ? recentItems.filter(
         (item) =>
           item.filename.toLowerCase().includes(query) ||
           item.url.toLowerCase().includes(query),
       )
-    : items;
+    : recentItems;
 
   if (filtered.length === 0) {
     downloadsPageGroups.replaceChildren();
@@ -1611,15 +1717,14 @@ function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
       downloadsPageEmptyTitle.textContent = "No matching downloads";
       downloadsPageEmptyCopy.textContent = `No downloads matched "${downloadsSearchQuery.trim()}".`;
     } else {
-      downloadsPageEmptyTitle.textContent = "No downloads in the past 31 days";
+      downloadsPageEmptyTitle.textContent = "No downloads in the past 7 days";
       downloadsPageEmptyCopy.textContent =
-        "Files you download are kept here for 31 days so you can reopen or locate them quickly.";
+        "Files you download are kept here for 7 days so you can reopen or locate them quickly.";
     }
     return;
   }
 
   downloadsPageEmpty.hidden = true;
-  const now = Date.now();
   const groups = groupDownloadsByDate(filtered, now);
 
   const groupNodes = groups.map((group) => {
@@ -1722,9 +1827,9 @@ function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
           const copyBtn = createActionIconButton(
             `Copy download link for ${item.filename}`,
             "Copy download link",
-            `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M10 13a5 5 0 0 0 7.54.54l2.92-2.92a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-              <path d="M14 11a5 5 0 0 0-7.54-.54l-2.92 2.92a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+            `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M14.7 4.3a4.9 4.9 0 0 1 6.93 6.93l-2.55 2.55a4.9 4.9 0 0 1-7.43-.57 1.35 1.35 0 0 1 2.13-1.66 2.2 2.2 0 0 0 3.39.32l2.55-2.55a2.2 2.2 0 1 0-3.11-3.11l-1.36 1.36a1.35 1.35 0 1 1-1.91-1.91l1.36-1.36Z" />
+              <path d="M9.3 19.7a4.9 4.9 0 0 1-6.93-6.93l2.55-2.55a4.9 4.9 0 0 1 7.43.57 1.35 1.35 0 1 1-2.13 1.66 2.2 2.2 0 0 0-3.39-.32l-2.55 2.55a2.2 2.2 0 1 0 3.11 3.11l1.36-1.36a1.35 1.35 0 1 1 1.91 1.91l-1.36 1.36Z" />
             </svg>`,
             () => {
               void navigator.clipboard?.writeText(item.url);
@@ -1742,8 +1847,8 @@ function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
             createActionIconButton(
               `Show ${item.filename} in folder`,
               "Show in folder",
-              `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+              `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M4.8 4.5h4.3c.72 0 1.4.34 1.84.91l1.06 1.39h7.2A2.8 2.8 0 0 1 22 9.6v7.6a2.8 2.8 0 0 1-2.8 2.8H4.8A2.8 2.8 0 0 1 2 17.2V7.3a2.8 2.8 0 0 1 2.8-2.8Z" />
               </svg>`,
               () => {
                 void invoke<ShellSnapshot>("show_download_in_folder", { id: item.id })
@@ -1758,8 +1863,8 @@ function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
           createActionIconButton(
             `Remove ${item.filename} from history`,
             "Remove from history",
-            `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M4 4 12 12M12 4 4 12" />
+            `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
             </svg>`,
             () => {
               void invoke<ShellSnapshot>("remove_download", { id: item.id }).then(render);
@@ -1949,7 +2054,7 @@ function renderHistoryPage(entries: HistoryEntry[]): void {
       )
     : entries;
 
-  clearHistoryBtn.disabled = entries.length === 0;
+  clearHistoryBtn.disabled = false;
 
   if (filtered.length === 0) {
     historyPageGroups.replaceChildren();
@@ -2232,12 +2337,16 @@ function renderPopupKind(kind: ActiveOverlay | null): void {
   }
 
   popupPanelEl.dataset.kind = effectiveKind ?? "none";
+  privacyControls.viewSiteInfo.hidden = effectiveKind !== "site-info";
   viewShields.hidden = effectiveKind !== "shields";
   viewDownloads.hidden = effectiveKind !== "downloads";
   viewExtensions.hidden = effectiveKind !== "extensions";
   viewMenu.hidden = effectiveKind !== "menu";
 
   switch (effectiveKind) {
+    case "site-info":
+      popupPanelEl.setAttribute("aria-label", "Site information");
+      break;
     case "shields":
       popupPanelEl.setAttribute("aria-label", "Nimble Shields");
       break;
@@ -2295,11 +2404,14 @@ function renderConnectionBadge(
 
   if (inputError) {
     connectionBadge.hidden = false;
+    connectionBadge.classList.remove("is-clickable");
     connectionBadge.dataset.variant = "error";
     connectionBadge.textContent = "Invalid address";
     connectionBadge.title = inputError;
     return;
   }
+
+  connectionBadge.classList.toggle("is-clickable", security !== "neutral" && security !== "secure");
 
   switch (security) {
     case "tls-error":
@@ -2484,11 +2596,15 @@ function resetAddressEditing(state: ShellSnapshot | null): void {
   }
   if (state) {
     addressInput.value = addressDisplayFor(state);
+    privacyControls.renderSiteInfoTrigger(state);
   }
 }
 
+let lastSiteInfoRefreshKey = "";
+
 function render(state: ShellSnapshot): void {
   if (latestSnapshot && state !== latestSnapshot && state.revision <= latestSnapshot.revision) return;
+  const previous = latestSnapshot;
   const changedTab = latestSnapshot !== null && latestSnapshot.activeTab !== state.activeTab;
   const tabGeometryChanged = !latestSnapshot || state.preferences.verticalTabs !== latestSnapshot.preferences.verticalTabs
     || state.tabs.length !== latestSnapshot.tabs.length
@@ -2527,6 +2643,20 @@ function render(state: ShellSnapshot): void {
   document.documentElement.dataset.appearance = state.preferences.appearance;
   const privateMode = Boolean(state.privateMode);
   document.body.dataset.private = String(privateMode);
+  document.body.dataset.appMode = String(Boolean(state.appMode));
+  const wasFullscreen = Boolean(previous?.fullscreen);
+  const isFullscreen = Boolean(state.fullscreen);
+  document.body.dataset.fullscreen = String(isFullscreen);
+  fullscreenBtn.setAttribute("aria-pressed", String(isFullscreen));
+  if (!wasFullscreen && isFullscreen) {
+    showShellToast("Fullscreen — press Alt+F to exit");
+  }
+  const isWebPage = state.activePage.kind === "web" && Boolean(state.navigation.url);
+  pageQrBtn.hidden = !isWebPage || isEditingAddress;
+  menuSavePageBtn.disabled = !isWebPage;
+  menuPageQrBtn.disabled = !isWebPage;
+  menuWebappBtn.disabled = !isWebPage;
+  powerControls.renderAutofillTrigger(state, isEditingAddress);
   privateStart.hidden = !privateMode;
   privateIndicator.hidden = !privateMode;
   privateCookieSwitch.setAttribute("aria-checked", String(state.blockThirdPartyCookies ?? true));
@@ -2545,6 +2675,14 @@ function render(state: ShellSnapshot): void {
   historyPageStage.hidden = state.activePage.kind !== "history";
   settingsPageStage.hidden = state.activePage.kind !== "settings";
   pdfViewerStage.hidden = state.activePage.kind !== "pdf-viewer";
+
+  const activeTabInfo = state.tabs.find((t) => t.id === state.activeTab);
+  const showEndedStage = state.activePage.kind === "web" && Boolean(activeTabInfo?.isUnloaded);
+  tabEndedStage.hidden = !showEndedStage;
+  if (showEndedStage && activeTabInfo) {
+    tabEndedTitle.textContent = activeTabInfo.title || "Tab process ended";
+    tabEndedUrl.textContent = activeTabInfo.url || state.navigation.url || "";
+  }
 
   if (state.activePage.kind === "pdf-viewer") {
     if (changedTab) {
@@ -2582,6 +2720,7 @@ function render(state: ShellSnapshot): void {
   setTriggerState(downloadsBtn, state.activeOverlay === "downloads");
   setTriggerState(extensionsBtn, state.activeOverlay === "extensions");
   setTriggerState(menuBtn, state.activeOverlay === "menu");
+  privacyControls.renderSiteInfoTrigger(state);
   renderShieldsTrigger(state);
 
   // Blue bottom-to-top background fill inside Downloads button while downloading.
@@ -2598,6 +2737,15 @@ function render(state: ShellSnapshot): void {
     sidebarDrawerEl.style.setProperty("--sidebar-surface-x", `${state.sidebarRect.x}px`);
   }
   renderPopupKind(state.activePopup);
+  if (state.activePopup === "site-info") {
+    const infoKey = `${state.activeTab}\0${state.navigation.url}\0${state.navigation.security}\0${state.navigation.isLoading}`;
+    if (infoKey !== lastSiteInfoRefreshKey) {
+      lastSiteInfoRefreshKey = infoKey;
+      void privacyControls.refreshSiteInfo();
+    }
+  } else {
+    lastSiteInfoRefreshKey = "";
+  }
   if (state.activePopup === "shields") {
     renderShieldsPopup(state);
   } else {
@@ -2607,6 +2755,9 @@ function render(state: ShellSnapshot): void {
     renderQuickSettingsMenu(state);
   }
   const findVisibilityChanged = renderFindBar(state.findInPage);
+  const promptVisibilityChanged =
+    privacyControls.renderPermissionPrompt(state.permissionPrompt ?? null) ||
+    powerControls.renderSavePasswordPrompt(state.savePasswordPrompt ?? null);
   if (state.activePopup === "downloads") {
     renderRecentDownloadsPopup(state.downloads);
   } else {
@@ -2624,6 +2775,11 @@ function render(state: ShellSnapshot): void {
   }
   if (state.activePage.kind === "settings") {
     renderSettingsPage(state.preferences, state.shields);
+    privacyControls.renderSettingsPrivacy(state.sitePermissions);
+    powerControls.renderSettingsControls(state.preferences);
+    if (previous?.activePage.kind !== "settings") {
+      powerControls.onSettingsOpened();
+    }
   }
   renderDownloadDetailsPopover(state.downloads);
 
@@ -2677,10 +2833,11 @@ function render(state: ShellSnapshot): void {
     changedInternal ||
     popupMoved ||
     sidebarMoved ||
-    findVisibilityChanged
+    findVisibilityChanged ||
+    promptVisibilityChanged
   ) {
     alignBackdrop();
-    syncChromeInput(changedInternal || findVisibilityChanged);
+    syncChromeInput(changedInternal || findVisibilityChanged || promptVisibilityChanged);
   }
   tabLayout.render(state, changedWorkspace);
   tabSearch.render(state, changedWorkspace);
@@ -2891,7 +3048,15 @@ async function init(): Promise<void> {
 
   // Outside-click handling inside the unified shell:
   document.addEventListener("pointerdown", (event) => {
-    if (!latestSnapshot || wallpaperControls.isOpen() || qrDialog.isOpen() || tabLayout.surface()) return;
+    if (
+      !latestSnapshot ||
+      wallpaperControls.isOpen() ||
+      qrDialog.isOpen() ||
+      privacyControls.isDeleteDataOpen() ||
+      tabLayout.surface()
+    ) {
+      return;
+    }
     const target = event.target as HTMLElement | null;
     if (!target) return;
 
@@ -2907,8 +3072,13 @@ async function init(): Promise<void> {
     const inTopRow = Boolean(target.closest("#top-row"));
     const inTabBar = Boolean(target.closest(".tab-bar"));
     const onWallpaperTrigger = Boolean(target.closest("#btn-choose-wallpaper"));
+    const inPermissionPrompt = Boolean(target.closest("#permission-prompt"));
+    const inSavePasswordPrompt = Boolean(target.closest("#save-password-prompt"));
     const inOverlayTrigger = Boolean(
-      target.closest("#btn-downloads") ||
+      target.closest("#btn-site-info") ||
+        target.closest("#connection-badge.is-clickable") ||
+        target.closest("#btn-shields") ||
+        target.closest("#btn-downloads") ||
         target.closest("#btn-extensions") ||
         target.closest("#btn-menu") ||
         target.closest("#btn-sidebar-toggle"),
@@ -2924,7 +3094,14 @@ async function init(): Promise<void> {
       }
     }
 
-    if (latestSnapshot.activePopup && !inPopup && !inDetails && !inOverlayTrigger) {
+    if (
+      latestSnapshot.activePopup &&
+      !inPopup &&
+      !inDetails &&
+      !inPermissionPrompt &&
+      !inSavePasswordPrompt &&
+      !inOverlayTrigger
+    ) {
       void invoke<ShellSnapshot>("dismiss_popup_outside").then(render);
     }
   });
@@ -2984,12 +3161,35 @@ async function init(): Promise<void> {
     tabDetachIndicator.hidden = true;
   });
 
+  await currentWebview.listen<{ text: string }>("shell:translate-selection", (event) => {
+    if (event.payload?.text) {
+      powerControls.openTranslateSelection(event.payload.text);
+    }
+  });
+
   await currentWebview.listen<FocusDirective>("shell:focus", (event) => {
+    if (event.payload.target === "task-manager") {
+      powerControls.openTaskManager();
+      return;
+    }
+    if (event.payload.target === "copy-address-qr") {
+      void copyAddressAsQr();
+      return;
+    }
+    if (event.payload.target === "save-page-as") {
+      void runSavePageAs();
+      return;
+    }
+    if (event.payload.target === "delete-browsing-data") {
+      privacyControls.openDeleteDataDialog();
+      return;
+    }
     if (event.payload.target === "tab-search") {
+      if (privacyControls.isDeleteDataOpen()) privacyControls.closeDeleteDataDialog();
       tabSearch.toggle();
       return;
     }
-    if (tabLayout.surface() || tabSearch.isOpen()) return;
+    if (tabLayout.surface() || tabSearch.isOpen() || privacyControls.isDeleteDataOpen()) return;
     switch (event.payload.target) {
       case "sidebar-toggle":
         sidebarToggleBtn.focus();
@@ -3003,6 +3203,9 @@ async function init(): Promise<void> {
         } else {
           popupPanelEl.focus({ preventScroll: true });
         }
+        break;
+      case "site-info-btn":
+        privacyControls.siteInfoBtn.focus();
         break;
       case "shields-btn":
         shieldsBtn.focus();
@@ -3028,6 +3231,12 @@ async function init(): Promise<void> {
   });
 
   sidebarToggleBtn.addEventListener("click", () => void triggerOverlay("sidebar"));
+  privacyControls.siteInfoBtn.addEventListener("click", () => void triggerOverlay("site-info"));
+  connectionBadge.addEventListener("click", () => {
+    if (connectionBadge.classList.contains("is-clickable")) {
+      void triggerOverlay("site-info");
+    }
+  });
   shieldsBtn.addEventListener("click", () => void triggerOverlay("shields"));
   downloadsBtn.addEventListener("click", () => void triggerOverlay("downloads"));
   extensionsBtn.addEventListener("click", () => void triggerOverlay("extensions"));
@@ -3086,14 +3295,119 @@ async function init(): Promise<void> {
   });
 
   menuNewTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
-  menuDownloadsBtn.addEventListener("click", () => void triggerOverlay("downloads"));
+  menuDownloadsBtn.addEventListener("click", async () => {
+    const next = await invoke<ShellSnapshot>("open_downloads_tab");
+    render(next);
+  });
   menuHistoryBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("open_history_tab");
     render(next);
   });
+  menuDeleteDataBtn.addEventListener("click", () => {
+    privacyControls.openDeleteDataDialog();
+  });
   zoomOutBtn.addEventListener("click", () => void runZoom("out"));
   zoomResetBtn.addEventListener("click", () => void runZoom("reset"));
   zoomInBtn.addEventListener("click", () => void runZoom("in"));
+  async function copyAddressAsQr(): Promise<void> {
+    const start = addressInput.selectionStart ?? 0;
+    const end = addressInput.selectionEnd ?? 0;
+    const selected = start !== end ? addressInput.value.slice(start, end).trim() : "";
+    const candidate = selected || addressInput.value.trim();
+    try {
+      await invoke<string>("copy_url_as_qr_to_clipboard", { url: candidate });
+      showShellToast("QR image copied to clipboard — ready to paste");
+    } catch (err) {
+      showShellToast(String(err));
+    }
+  }
+
+  async function runSavePageAs(): Promise<void> {
+    try {
+      const savedPath = await invoke<string | null>("save_page_as");
+      if (savedPath) {
+        showShellToast("Page saved");
+      }
+    } catch (err) {
+      showShellToast(String(err));
+    }
+  }
+
+  function openWebappDialog(): void {
+    const nav = latestSnapshot?.navigation;
+    if (!latestSnapshot || latestSnapshot.activePage.kind !== "web" || !nav?.url) return;
+    if (tabSearch.isOpen()) tabSearch.close(false);
+    if (latestSnapshot.toolsVisible || latestSnapshot.activeOverlay) {
+      void invoke<ShellSnapshot>("dismiss_tools_outside").then(render).catch(() => {});
+    }
+    webappNameInput.value = nav.title?.trim() || "Nimble Web App";
+    chkWebappStandalone.checked = true;
+    chkWebappDesktop.checked = true;
+    webappStatus.hidden = true;
+    webappStatus.textContent = "";
+    confirmWebappBtn.disabled = false;
+    if (!webappDialog.open) webappDialog.showModal();
+    syncChromeInput(true);
+    webappNameInput.select();
+  }
+
+  pageQrBtn.addEventListener("click", () => {
+    void invoke<ShellSnapshot>("open_page_qr_dialog").then(render).catch((err) => showShellToast(String(err)));
+  });
+  fullscreenBtn.addEventListener("click", () => {
+    void invoke("window_action", { action: "toggle-fullscreen" }).catch(console.error);
+  });
+  reloadEndedTabBtn.addEventListener("click", async () => {
+    try {
+      const next = await invoke<ShellSnapshot>("reload_or_stop");
+      render(next);
+    } catch (err) {
+      console.error(err);
+    }
+  });
+  menuSavePageBtn.addEventListener("click", () => {
+    void invoke<ShellSnapshot>("dismiss_active_overlay").then(render).catch(() => {});
+    void runSavePageAs();
+  });
+  menuPageQrBtn.addEventListener("click", () => {
+    void invoke<ShellSnapshot>("open_page_qr_dialog").then(render).catch((err) => showShellToast(String(err)));
+  });
+  menuWebappBtn.addEventListener("click", () => openWebappDialog());
+  menuTaskManagerBtn.addEventListener("click", () => powerControls.openTaskManager());
+
+  closeWebappBtn.addEventListener("click", () => webappDialog.close());
+  cancelWebappBtn.addEventListener("click", () => webappDialog.close());
+  webappDialog.addEventListener("click", (event) => {
+    if (isBackdropClick(webappDialog, event)) webappDialog.close();
+  });
+  webappDialog.addEventListener("close", () => {
+    alignBackdrop();
+    syncChromeInput(true);
+    if (latestSnapshot?.activePage.kind === "web") {
+      void invoke("focus_content").catch(() => {});
+    }
+  });
+  webappForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    confirmWebappBtn.disabled = true;
+    webappStatus.hidden = true;
+    try {
+      await invoke<string>("create_webapp_shortcut", {
+        request: {
+          name: webappNameInput.value.trim(),
+          standaloneWindow: chkWebappStandalone.checked,
+          placeOnDesktop: chkWebappDesktop.checked,
+        },
+      });
+      webappDialog.close();
+      showShellToast("Desktop shortcut created");
+    } catch (err) {
+      webappStatus.textContent = String(err);
+      webappStatus.hidden = false;
+      confirmWebappBtn.disabled = false;
+    }
+  });
+
   menuInspectBtn.addEventListener("click", inspectorControls.toggleInspector);
   menuSettingsBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("open_settings_tab");
@@ -3142,9 +3456,8 @@ async function init(): Promise<void> {
       renderHistoryPage(latestSnapshot.history);
     }
   });
-  clearHistoryBtn.addEventListener("click", async () => {
-    const next = await invoke<ShellSnapshot>("clear_history");
-    render(next);
+  clearHistoryBtn.addEventListener("click", () => {
+    privacyControls.openDeleteDataDialog({ historyOnly: true });
   });
 
   // Settings page controls
@@ -3241,6 +3554,8 @@ async function init(): Promise<void> {
   addressInput.addEventListener("focus", () => {
     isEditingAddress = true;
     omniboxPill.classList.add("is-focused");
+    pageQrBtn.hidden = true;
+    if (latestSnapshot) privacyControls.renderSiteInfoTrigger(latestSnapshot);
     addressInput.select();
   });
 
@@ -3317,7 +3632,66 @@ async function init(): Promise<void> {
   });
 
   window.addEventListener("keydown", async (event) => {
-    if (wallpaperControls.isOpen() || qrDialog.isOpen() || tabLayout.surface()) return;
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      event.key === "Escape"
+    ) {
+      event.preventDefault();
+      powerControls.openTaskManager();
+      return;
+    }
+    if (
+      (event.altKey &&
+        !event.ctrlKey &&
+        !event.shiftKey &&
+        !event.metaKey &&
+        (event.key === "f" || event.key === "F")) ||
+      (!event.altKey &&
+        !event.ctrlKey &&
+        !event.shiftKey &&
+        !event.metaKey &&
+        event.key === "F11")
+    ) {
+      event.preventDefault();
+      void invoke("window_action", { action: "toggle-fullscreen" }).catch(console.error);
+      return;
+    }
+    if (
+      event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      (event.key === "s" || event.key === "S")
+    ) {
+      event.preventDefault();
+      void runSavePageAs();
+      return;
+    }
+    if (
+      event.ctrlKey &&
+      event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      event.key === "Delete"
+    ) {
+      event.preventDefault();
+      privacyControls.openDeleteDataDialog();
+      return;
+    }
+    if (
+      wallpaperControls.isOpen() ||
+      qrDialog.isOpen() ||
+      webappDialog.open ||
+      privacyControls.isDeleteDataOpen() ||
+      powerControls.isTaskManagerOpen() ||
+      powerControls.isTranslateOpen() ||
+      tabLayout.surface()
+    ) {
+      return;
+    }
     const activeTag = document.activeElement?.tagName;
     const isTypingInInput = activeTag === "INPUT" || activeTag === "TEXTAREA";
 

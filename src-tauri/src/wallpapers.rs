@@ -546,6 +546,45 @@ impl WallpaperStore {
         })
     }
 
+    pub fn count_custom_since(&self, cutoff_ms: Option<u64>) -> usize {
+        match cutoff_ms {
+            None => self.recent_uploads.len(),
+            Some(cutoff) => self
+                .recent_uploads
+                .iter()
+                .filter(|item| item.added_at_ms >= cutoff)
+                .count(),
+        }
+    }
+
+    pub fn clear_custom_since(
+        &mut self,
+        cutoff_ms: Option<u64>,
+    ) -> Result<(usize, WallpaperMutationOutcome), String> {
+        let Some(cutoff) = cutoff_ms else {
+            let count = self.recent_uploads.len();
+            let outcome = self.clear_custom_cache()?;
+            return Ok((count, outcome));
+        };
+        let ids_to_remove: Vec<String> = self
+            .recent_uploads
+            .iter()
+            .filter(|item| item.added_at_ms >= cutoff)
+            .map(|item| item.id.clone())
+            .collect();
+        let count = ids_to_remove.len();
+        let mut combined = WallpaperMutationOutcome {
+            switched_to_defaults: false,
+            active_asset_changed: false,
+        };
+        for id in ids_to_remove {
+            let out = self.remove_custom(&id)?;
+            combined.switched_to_defaults |= out.switched_to_defaults;
+            combined.active_asset_changed |= out.active_asset_changed;
+        }
+        Ok((count, combined))
+    }
+
     fn manifest_path(&self) -> PathBuf {
         self.root_dir.join("manifest.json")
     }

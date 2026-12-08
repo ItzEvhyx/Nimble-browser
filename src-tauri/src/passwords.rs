@@ -1,0 +1,485 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const VAULT_VERSION: u32 = 1;
+const KEYRING_SERVICE: &str = "nimble-browser";
+const KEYRING_ACCOUNT: &str = "vault-master-key";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedLogin {
+    pub id: u64,
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedLoginSummary {
+    pub id: u64,
+    pub origin: String,
+    pub username: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSavePasswordPrompt {
+    pub tab_id: u64,
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+    pub is_update: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultPlaintext {
+    version: u32,
+    next_id: u64,
+    logins: Vec<SavedLogin>,
+}
+
+impl Default for VaultPlaintext {
+    fn default() -> Self {
+        Self {
+            version: VAULT_VERSION,
+            next_id: 1,
+            logins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedVaultFile {
+    version: u32,
+    cipher_b64: String,
+    mac_hex: String,
+}
+
+pub struct PasswordVault {
+    vault_path: PathBuf,
+    fallback_key_path: PathBuf,
+    data: VaultPlaintext,
+    master_key: Option<String>,
+}
+
+fn generate_random_hex_key() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    let mut f = File::open("/dev/urandom")
+        .map_err(|err| format!("failed to open /dev/urandom for vault key: {err}"))?;
+    f.read_exact(&mut bytes)
+        .map_err(|err| format!("failed to read random vault key: {err}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn try_keyring_lookup() -> Option<String> {
+    let out = Command::new("secret-tool")
+        .args(["lookup", "service", KEYRING_SERVICE, "account", KEYRING_ACCOUNT])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn try_keyring_store(secret: &str) -> bool {
+    let Ok(mut child) = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=Nimble Browser Password Vault",
+            "service",
+            KEYRING_SERVICE,
+            "account",
+            KEYRING_ACCOUNT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(secret.as_bytes());
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+fn compute_mac(key: &str, cipher_b64: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    hasher.update(b":nimble-vault:");
+    hasher.update(cipher_b64.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn openssl_encrypt(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("openssl")
+        .args([
+            "enc",
+            "-aes-256-cbc",
+            "-pbkdf2",
+            "-iter",
+            "100000",
+            "-salt",
+            "-pass",
+            "stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to launch openssl for vault encryption: {err}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(passphrase.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.write_all(plaintext))
+            .map_err(|err| format!("failed to feed vault data to openssl: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("openssl encryption failed: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "openssl encryption error: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn openssl_decrypt(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("openssl")
+        .args([
+            "enc",
+            "-d",
+            "-aes-256-cbc",
+            "-pbkdf2",
+            "-iter",
+            "100000",
+            "-pass",
+            "stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to launch openssl for vault decryption: {err}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(passphrase.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.write_all(ciphertext))
+            .map_err(|err| format!("failed to feed vault ciphertext to openssl: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("openssl decryption failed: {err}"))?;
+    if !output.status.success() {
+        return Err("Could not decrypt password vault (wrong keyring key or corrupted file)".into());
+    }
+    Ok(output.stdout)
+}
+
+impl PasswordVault {
+    pub fn load_from_dir(app_data_dir: &Path) -> Self {
+        let vault_path = app_data_dir.join("passwords.vault.json");
+        let fallback_key_path = app_data_dir.join(".vault.key");
+        let mut vault = Self {
+            vault_path,
+            fallback_key_path,
+            data: VaultPlaintext::default(),
+            master_key: None,
+        };
+        let _ = vault.ensure_loaded();
+        vault
+    }
+
+    fn resolve_or_create_key(&mut self, create_if_missing: bool) -> Result<Option<String>, String> {
+        if let Some(ref k) = self.master_key {
+            return Ok(Some(k.clone()));
+        }
+        if let Some(k) = try_keyring_lookup() {
+            self.master_key = Some(k.clone());
+            return Ok(Some(k));
+        }
+        if let Ok(raw) = fs::read_to_string(&self.fallback_key_path) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                self.master_key = Some(trimmed.clone());
+                return Ok(Some(trimmed));
+            }
+        }
+        if !create_if_missing {
+            return Ok(None);
+        }
+        let generated = generate_random_hex_key()?;
+        if !try_keyring_store(&generated) {
+            if let Some(parent) = self.fallback_key_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("failed to create vault key dir: {err}"))?;
+            }
+            fs::write(&self.fallback_key_path, generated.as_bytes())
+                .map_err(|err| format!("failed to write fallback vault key: {err}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(
+                    &self.fallback_key_path,
+                    fs::Permissions::from_mode(0o600),
+                );
+            }
+        }
+        self.master_key = Some(generated.clone());
+        Ok(Some(generated))
+    }
+
+    fn ensure_loaded(&mut self) -> Result<(), String> {
+        if !self.vault_path.is_file() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(&self.vault_path)
+            .map_err(|err| format!("failed to read password vault: {err}"))?;
+        let enc: EncryptedVaultFile = serde_json::from_str(&raw)
+            .map_err(|err| format!("failed to parse password vault envelope: {err}"))?;
+        let Some(key) = self.resolve_or_create_key(false)? else {
+            return Err("Vault key missing from keyring".to_string());
+        };
+        if compute_mac(&key, &enc.cipher_b64) != enc.mac_hex {
+            return Err("Password vault integrity check failed".to_string());
+        }
+        let cipher_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&enc.cipher_b64)
+            .map_err(|err| format!("failed to decode vault ciphertext: {err}"))?;
+        let plain_bytes = openssl_decrypt(&cipher_bytes, &key)?;
+        let mut parsed: VaultPlaintext = serde_json::from_slice(&plain_bytes)
+            .map_err(|err| format!("failed to parse decrypted vault: {err}"))?;
+        parsed.version = VAULT_VERSION;
+        let max_id = parsed.logins.iter().map(|l| l.id).max().unwrap_or(0);
+        if parsed.next_id <= max_id {
+            parsed.next_id = max_id + 1;
+        }
+        self.data = parsed;
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        let key = self
+            .resolve_or_create_key(true)?
+            .ok_or_else(|| "failed to obtain vault master key".to_string())?;
+        if let Some(parent) = self.vault_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create vault directory: {err}"))?;
+        }
+        let plain_bytes = serde_json::to_vec(&self.data)
+            .map_err(|err| format!("failed to serialize password vault: {err}"))?;
+        let cipher_bytes = openssl_encrypt(&plain_bytes, &key)?;
+        let cipher_b64 = base64::engine::general_purpose::STANDARD.encode(&cipher_bytes);
+        let mac_hex = compute_mac(&key, &cipher_b64);
+        let envelope = EncryptedVaultFile {
+            version: VAULT_VERSION,
+            cipher_b64,
+            mac_hex,
+        };
+        let payload = serde_json::to_vec_pretty(&envelope)
+            .map_err(|err| format!("failed to serialize encrypted vault: {err}"))?;
+        let tmp = self.vault_path.with_extension("json.tmp");
+        fs::write(&tmp, payload).map_err(|err| format!("failed to write temp vault: {err}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &self.vault_path)
+            .map_err(|err| format!("failed to commit password vault: {err}"))?;
+        Ok(())
+    }
+
+    pub fn summaries(&self) -> Vec<SavedLoginSummary> {
+        let mut out: Vec<SavedLoginSummary> = self
+            .data
+            .logins
+            .iter()
+            .map(|l| SavedLoginSummary {
+                id: l.id,
+                origin: l.origin.clone(),
+                username: l.username.clone(),
+                created_at_ms: l.created_at_ms,
+                updated_at_ms: l.updated_at_ms,
+            })
+            .collect();
+        out.sort_by(|a, b| a.origin.cmp(&b.origin).then_with(|| a.username.cmp(&b.username)));
+        out
+    }
+
+    pub fn matching_for_origin(&self, origin: &str) -> Vec<&SavedLogin> {
+        self.data
+            .logins
+            .iter()
+            .filter(|l| l.origin == origin)
+            .collect()
+    }
+
+    pub fn has_exact_credential(&self, origin: &str, username: &str, password: &str) -> bool {
+        self.data
+            .logins
+            .iter()
+            .any(|l| l.origin == origin && l.username == username && l.password == password)
+    }
+
+    pub fn has_username_for_origin(&self, origin: &str, username: &str) -> bool {
+        self.data
+            .logins
+            .iter()
+            .any(|l| l.origin == origin && l.username == username)
+    }
+
+    pub fn reveal_password(&self, id: u64) -> Option<String> {
+        self.data
+            .logins
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.password.clone())
+    }
+
+    pub fn upsert(
+        &mut self,
+        origin: String,
+        username: String,
+        password: String,
+        now_ms: u64,
+    ) -> Result<SavedLoginSummary, String> {
+        let clean_origin = crate::tab_layout::site_origin(&origin)
+            .ok_or_else(|| "Origin must be a valid HTTP or HTTPS site".to_string())?;
+        let clean_user = username.trim().to_string();
+        if clean_user.is_empty() || password.is_empty() {
+            return Err("Username and password are required".to_string());
+        }
+
+        if let Some(existing) = self
+            .data
+            .logins
+            .iter_mut()
+            .find(|l| l.origin == clean_origin && l.username == clean_user)
+        {
+            existing.password = password;
+            existing.updated_at_ms = now_ms;
+            let summary = SavedLoginSummary {
+                id: existing.id,
+                origin: existing.origin.clone(),
+                username: existing.username.clone(),
+                created_at_ms: existing.created_at_ms,
+                updated_at_ms: existing.updated_at_ms,
+            };
+            self.save()?;
+            return Ok(summary);
+        }
+
+        let id = self.data.next_id;
+        self.data.next_id = self.data.next_id.saturating_add(1);
+        let entry = SavedLogin {
+            id,
+            origin: clean_origin,
+            username: clean_user,
+            password,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let summary = SavedLoginSummary {
+            id: entry.id,
+            origin: entry.origin.clone(),
+            username: entry.username.clone(),
+            created_at_ms: entry.created_at_ms,
+            updated_at_ms: entry.updated_at_ms,
+        };
+        self.data.logins.push(entry);
+        self.save()?;
+        Ok(summary)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Result<bool, String> {
+        let before = self.data.logins.len();
+        self.data.logins.retain(|l| l.id != id);
+        if self.data.logins.len() != before {
+            self.save()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn encrypts_roundtrips_updates_and_deletes_saved_logins() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nimble-vault-test-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut vault = PasswordVault {
+            vault_path: dir.join("passwords.vault.json"),
+            fallback_key_path: dir.join(".vault.key"),
+            data: VaultPlaintext::default(),
+            master_key: Some("test-master-key-0123456789abcdef".to_string()),
+        };
+
+        let created = vault
+            .upsert(
+                "https://github.com/login".to_string(),
+                "yhvhan".to_string(),
+                "s3cr3t!".to_string(),
+                1_000,
+            )
+            .expect("upsert login");
+        assert_eq!(created.origin, "https://github.com");
+
+        // Ensure ciphertext on disk does not contain plaintext password.
+        let disk_raw = fs::read_to_string(dir.join("passwords.vault.json")).unwrap();
+        assert!(!disk_raw.contains("s3cr3t!"));
+
+        let mut reloaded = PasswordVault {
+            vault_path: dir.join("passwords.vault.json"),
+            fallback_key_path: dir.join(".vault.key"),
+            data: VaultPlaintext::default(),
+            master_key: Some("test-master-key-0123456789abcdef".to_string()),
+        };
+        reloaded.ensure_loaded().expect("decrypt vault");
+        assert_eq!(reloaded.summaries().len(), 1);
+        assert_eq!(
+            reloaded.reveal_password(created.id).as_deref(),
+            Some("s3cr3t!")
+        );
+
+        assert!(reloaded.remove(created.id).expect("remove login"));
+        assert!(reloaded.summaries().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

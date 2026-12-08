@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_DOWNLOAD_HISTORY: usize = 500;
 const DOWNLOADS_SCHEMA_VERSION: u32 = 1;
-pub const RETENTION_DAYS: u64 = 31;
+pub const RETENTION_DAYS: u64 = 7;
 pub const RETENTION_WINDOW_MS: u64 = RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 fn default_file_exists() -> bool {
@@ -372,6 +372,35 @@ impl DownloadStore {
             .retain(|item| item.status == DownloadStatus::InProgress);
     }
 
+    pub fn count_finished_since(&self, cutoff_ms: Option<u64>) -> usize {
+        self.items
+            .iter()
+            .filter(|item| {
+                if item.status == DownloadStatus::InProgress {
+                    return false;
+                }
+                match cutoff_ms {
+                    None => true,
+                    Some(cutoff) => item.completed_at_ms.unwrap_or(item.started_at_ms) >= cutoff,
+                }
+            })
+            .count()
+    }
+
+    pub fn clear_finished_since(&mut self, cutoff_ms: Option<u64>) -> usize {
+        let before = self.items.len();
+        self.items.retain(|item| {
+            if item.status == DownloadStatus::InProgress {
+                return true;
+            }
+            match cutoff_ms {
+                None => false,
+                Some(cutoff) => item.completed_at_ms.unwrap_or(item.started_at_ms) < cutoff,
+            }
+        });
+        before.saturating_sub(self.items.len())
+    }
+
     pub fn prune_older_than_retention(&mut self, now_ms: u64) {
         self.items.retain(|item| {
             if item.status == DownloadStatus::InProgress {
@@ -555,10 +584,34 @@ mod tests {
         store.clear_finished();
         assert_eq!(store.items().len(), 1);
         assert_eq!(store.items()[0].id, active_id);
+
+        // Time-range download clearing preserves in-progress and older finished items.
+        let old_done = store.start_download_at(
+            "old.bin".to_string(),
+            "https://example.com/old.bin".to_string(),
+            None,
+            None,
+            1_000_000,
+        );
+        store.mark_completed_at(old_done, 1_001_000);
+        let new_done = store.start_download_at(
+            "new.bin".to_string(),
+            "https://example.com/new.bin".to_string(),
+            None,
+            None,
+            5_000_000,
+        );
+        store.mark_completed_at(new_done, 5_001_000);
+        assert_eq!(store.count_finished_since(Some(4_000_000)), 1);
+        assert_eq!(store.clear_finished_since(Some(4_000_000)), 1);
+        assert!(store.find(new_done).is_none());
+        assert!(store.find(old_done).is_some());
+        assert!(store.find(active_id).is_some());
     }
 
     #[test]
-    fn prunes_downloads_older_than_31_days_and_persists_roundtrip() {
+    fn prunes_downloads_older_than_7_days_and_persists_roundtrip() {
+        assert_eq!(RETENTION_DAYS, 7);
         let now = now_epoch_ms();
         let mut store = DownloadStore::default();
 

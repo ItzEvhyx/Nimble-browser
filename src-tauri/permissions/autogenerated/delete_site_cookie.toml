@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-site-cookie"
+description = "Enables the delete_site_cookie command without any pre-configured scope."
+commands.allow = ["delete_site_cookie"]
+
+[[permission]]
+identifier = "deny-delete-site-cookie"
+description = "Denies the delete_site_cookie command without any pre-configured scope."
+commands.deny = ["delete_site_cookie"]

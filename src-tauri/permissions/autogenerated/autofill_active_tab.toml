@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-autofill-active-tab"
+description = "Enables the autofill_active_tab command without any pre-configured scope."
+commands.allow = ["autofill_active_tab"]
+
+[[permission]]
+identifier = "deny-autofill-active-tab"
+description = "Denies the autofill_active_tab command without any pre-configured scope."
+commands.deny = ["autofill_active_tab"]
