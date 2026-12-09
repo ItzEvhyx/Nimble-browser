@@ -76,6 +76,9 @@ export const nimbleExt = {
     importJson(): Promise<ImportedJsonResult | null> {
       return callHost<ImportedJsonResult | null>("bettermarks.importJson");
     },
+    setShortcutRecording(recording: boolean): Promise<void> {
+      return callHost<void>("bettermarks.setShortcutRecording", { recording });
+    },
   },
   tabs: {
     getActive(): Promise<ExtensionTabInfo | null> {

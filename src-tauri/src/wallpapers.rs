@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +11,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+pub use crate::platform::paths::write_file_atomic;
 
 pub const MAX_CUSTOM_UPLOADS: usize = 5;
 pub const MAX_WALLPAPER_FILE_BYTES: usize = 25 * 1024 * 1024;
@@ -21,7 +23,6 @@ const THUMBNAIL_MAX_WIDTH: u32 = 360;
 const THUMBNAIL_MAX_HEIGHT: u32 = 240;
 const MANIFEST_VERSION: u32 = 1;
 
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static RNG_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct BundledWallpaper {
@@ -903,35 +904,6 @@ fn sanitize_display_filename(raw: &str, fallback: &str) -> String {
     }
 }
 
-pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("target path has no parent directory"))?;
-    fs::create_dir_all(parent)?;
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp-{}-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("nimble"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = parent.join(tmp_name);
-    let mut file = File::create_new(&tmp_path)?;
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn sha256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
 
@@ -953,7 +925,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "nimble-wp-test-{name}-{}-{}",
             std::process::id(),
-            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+            RNG_SEED_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

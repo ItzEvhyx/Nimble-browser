@@ -479,7 +479,7 @@ fn verifies_webkit_right_dock_lifecycle_detach_fallback_and_responsive_viewport_
         .translate_coordinates(&viewport, 1340, 820)
         .expect("translate scrolled Desktop coordinates");
     assert!(
-        btn_b_vis_x >= 0 && btn_b_vis_x < 792 && btn_b_vis_y >= 0 && btn_b_vis_y < 680,
+        (0..792).contains(&btn_b_vis_x) && (0..680).contains(&btn_b_vis_y),
         "scrolled Desktop btn-b should lie inside visible stage viewport, got ({btn_b_vis_x}, {btn_b_vis_y})"
     );
     dispatch_widget_click(&wv, 1340.0, 820.0);

@@ -65,6 +65,7 @@ import type {
   FocusDirective,
   HistoryEntry,
   LogicalRect,
+  PlatformInfo,
   QuickSiteRecord,
   SearchProvider,
   ShellPage,
@@ -3714,7 +3715,21 @@ async function init(): Promise<void> {
     }
   });
 
+  let platformInfo: PlatformInfo = {
+    os: "linux",
+    arch: "x86_64",
+    primaryModifier: "Ctrl",
+    supportsDockedInspector: true,
+    supportsNativeGlass: false,
+  };
+  const isPrimaryMod = (e: KeyboardEvent): boolean =>
+    platformInfo.os === "macos" ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+
   window.addEventListener("keydown", async (event) => {
+    if (extensionHost.isOpen()) {
+      return;
+    }
+    const primaryMod = isPrimaryMod(event);
     if (
       event.shiftKey &&
       !event.ctrlKey &&
@@ -3743,10 +3758,9 @@ async function init(): Promise<void> {
       return;
     }
     if (
-      event.ctrlKey &&
+      primaryMod &&
       !event.shiftKey &&
       !event.altKey &&
-      !event.metaKey &&
       (event.key === "s" || event.key === "S")
     ) {
       event.preventDefault();
@@ -3754,10 +3768,9 @@ async function init(): Promise<void> {
       return;
     }
     if (
-      event.ctrlKey &&
+      primaryMod &&
       event.shiftKey &&
       !event.altKey &&
-      !event.metaKey &&
       event.key === "Delete"
     ) {
       event.preventDefault();
@@ -3800,50 +3813,50 @@ async function init(): Promise<void> {
     }
     lastShellSlashTapMs = 0;
 
-    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
+    if (primaryMod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
       event.preventDefault();
       void invoke("window_action", { action: "new-private" }).catch(console.error);
       return;
     }
 
-    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
+    if (primaryMod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
       event.preventDefault();
       void runTabAction({ kind: "reopen-closed" });
       return;
     }
 
-    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h") {
+    if (primaryMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h") {
       event.preventDefault();
       if (!latestSnapshot?.privateMode) render(await invoke<ShellSnapshot>("open_history_tab"));
       return;
     }
 
-    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "j") {
+    if (primaryMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "j") {
       event.preventDefault();
       const next = await invoke<ShellSnapshot>("open_downloads_tab");
       render(next);
       return;
     }
 
-    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key === ",") {
+    if (primaryMod && !event.altKey && !event.shiftKey && event.key === ",") {
       event.preventDefault();
       if (!latestSnapshot?.privateMode) render(await invoke<ShellSnapshot>("open_settings_tab"));
       return;
     }
 
-    if (event.ctrlKey && !event.altKey && (event.key === "+" || event.key === "=")) {
+    if (primaryMod && !event.altKey && (event.key === "+" || event.key === "=")) {
       event.preventDefault();
       void runZoom("in");
       return;
     }
 
-    if (event.ctrlKey && !event.altKey && event.key === "-") {
+    if (primaryMod && !event.altKey && event.key === "-") {
       event.preventDefault();
       void runZoom("out");
       return;
     }
 
-    if (event.ctrlKey && !event.altKey && event.key === "0") {
+    if (primaryMod && !event.altKey && event.key === "0") {
       event.preventDefault();
       void runZoom("reset");
       return;
@@ -3851,7 +3864,7 @@ async function init(): Promise<void> {
 
     if (
       (!event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.key === "F12") ||
-      (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "i")
+      (primaryMod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "i")
     ) {
       event.preventDefault();
       if (latestSnapshot?.activePage.kind === "web") {
@@ -3860,7 +3873,7 @@ async function init(): Promise<void> {
       return;
     }
 
-    if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+    if (primaryMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
       event.preventDefault();
       void runFindAction({ kind: "open" });
       return;
@@ -3874,7 +3887,7 @@ async function init(): Promise<void> {
 
     if (
       latestSnapshot?.toolsVisible &&
-      event.ctrlKey &&
+      primaryMod &&
       !event.altKey &&
       event.key.toLowerCase() === "l"
     ) {
@@ -3926,6 +3939,20 @@ async function init(): Promise<void> {
       },
       { passive: false }
     );
+  }
+
+  try {
+    platformInfo = await invoke<PlatformInfo>("get_platform_info");
+    document.documentElement.dataset.os = platformInfo.os;
+    if (platformInfo.os === "macos") {
+      document.querySelectorAll<HTMLElement>(".menu-shortcut, .shortcut-hint").forEach((el) => {
+        if (el.textContent?.includes("Ctrl+")) {
+          el.textContent = el.textContent.replace(/Ctrl\+/g, "⌘");
+        }
+      });
+    }
+  } catch {
+    document.documentElement.dataset.os = "linux";
   }
 
   const initial = await invoke<ShellSnapshot>("get_shell_state");

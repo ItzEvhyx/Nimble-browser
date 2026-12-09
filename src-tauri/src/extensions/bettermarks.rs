@@ -466,41 +466,145 @@ fn prune_favicon_dir(dir: &Path, max_entries: usize) {
     }
 }
 
-/// Parses a BetterMarks shortcut string (e.g. "Ctrl+Shift+B", "Alt+K") and checks
-/// whether it matches the pressed modifier mask + normalized key name.
+/// Normalizes both JS `KeyboardEvent` / display key tokens (e.g. `"."`, `"↑"`, `"Space"`,
+/// `"1"`, `"!"`) and GTK/GDK keysym names (e.g. `"period"`, `"Up"`, `"space"`, `"exclam"`,
+/// `"ISO_Left_Tab"`, `"Page_Up"`) into a single canonical lowercase token for matching.
+pub fn normalize_shortcut_key(raw: &str, shift: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed {
+        "↑" => return "arrowup".to_string(),
+        "↓" => return "arrowdown".to_string(),
+        "←" => return "arrowleft".to_string(),
+        "→" => return "arrowright".to_string(),
+        " " => return "space".to_string(),
+        _ => {}
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "up" | "arrowup" | "kp_up" => "arrowup".to_string(),
+        "down" | "arrowdown" | "kp_down" => "arrowdown".to_string(),
+        "left" | "arrowleft" | "kp_left" => "arrowleft".to_string(),
+        "right" | "arrowright" | "kp_right" => "arrowright".to_string(),
+        "space" | "kp_space" => "space".to_string(),
+        "tab" | "iso_left_tab" | "kp_tab" => "tab".to_string(),
+        "return" | "enter" | "kp_enter" => "enter".to_string(),
+        "backspace" => "backspace".to_string(),
+        "delete" | "kp_delete" => "delete".to_string(),
+        "insert" | "kp_insert" => "insert".to_string(),
+        "home" | "kp_home" => "home".to_string(),
+        "end" | "kp_end" => "end".to_string(),
+        "page_up" | "pageup" | "prior" | "kp_page_up" => "pageup".to_string(),
+        "page_down" | "pagedown" | "next" | "kp_page_down" => "pagedown".to_string(),
+        "escape" | "esc" => "escape".to_string(),
+        "kp_0" => "0".to_string(),
+        "kp_1" => "1".to_string(),
+        "kp_2" => "2".to_string(),
+        "kp_3" => "3".to_string(),
+        "kp_4" => "4".to_string(),
+        "kp_5" => "5".to_string(),
+        "kp_6" => "6".to_string(),
+        "kp_7" => "7".to_string(),
+        "kp_8" => "8".to_string(),
+        "kp_9" => "9".to_string(),
+        "period" | "." | "kp_decimal" => ".".to_string(),
+        "greater" | ">" if shift => ".".to_string(),
+        "greater" | ">" => ">".to_string(),
+        "comma" | "," => ",".to_string(),
+        "less" | "<" if shift => ",".to_string(),
+        "less" | "<" => "<".to_string(),
+        "slash" | "/" | "kp_divide" => "/".to_string(),
+        "question" | "?" if shift => "/".to_string(),
+        "question" | "?" => "?".to_string(),
+        "backslash" | "\\" => "\\".to_string(),
+        "bar" | "|" if shift => "\\".to_string(),
+        "bar" | "|" => "|".to_string(),
+        "semicolon" | ";" => ";".to_string(),
+        "colon" | ":" if shift => ";".to_string(),
+        "colon" | ":" => ":".to_string(),
+        "apostrophe" | "'" => "'".to_string(),
+        "quotedbl" | "\"" if shift => "'".to_string(),
+        "quotedbl" | "\"" => "\"".to_string(),
+        "grave" | "`" => "`".to_string(),
+        "asciitilde" | "~" if shift => "`".to_string(),
+        "asciitilde" | "~" => "~".to_string(),
+        "minus" | "-" | "kp_subtract" => "-".to_string(),
+        "underscore" | "_" if shift => "-".to_string(),
+        "underscore" | "_" => "_".to_string(),
+        "equal" | "=" | "kp_equal" => "=".to_string(),
+        "plus" | "+" | "kp_add" if shift => "=".to_string(),
+        "plus" | "+" | "kp_add" => "+".to_string(),
+        "bracketleft" | "[" => "[".to_string(),
+        "braceleft" | "{" if shift => "[".to_string(),
+        "braceleft" | "{" => "{".to_string(),
+        "bracketright" | "]" => "]".to_string(),
+        "braceright" | "}" if shift => "]".to_string(),
+        "braceright" | "}" => "}".to_string(),
+        "exclam" | "!" if shift => "1".to_string(),
+        "at" | "@" if shift => "2".to_string(),
+        "numbersign" | "#" if shift => "3".to_string(),
+        "dollar" | "$" if shift => "4".to_string(),
+        "percent" | "%" if shift => "5".to_string(),
+        "asciicircum" | "^" if shift => "6".to_string(),
+        "ampersand" | "&" if shift => "7".to_string(),
+        "asterisk" | "*" if shift => "8".to_string(),
+        "parenleft" | "(" if shift => "9".to_string(),
+        "parenright" | ")" if shift => "0".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Parses a BetterMarks shortcut string (e.g. "Ctrl+Shift+B", "Alt+K", "Ctrl+Shift+1",
+/// "Ctrl+/") and checks whether it matches the pressed modifier mask + GDK key name.
 pub fn matches_shortcut_combo(
     combo: &str,
     ctrl: bool,
     shift: bool,
     alt: bool,
+    super_held: bool,
     key_name: &str,
 ) -> bool {
     let mut req_ctrl = false;
     let mut req_shift = false;
     let mut req_alt = false;
+    let mut req_super = false;
     let mut req_key: Option<String> = None;
 
-    for raw_part in combo.split('+') {
+    // Handle trailing literal '+' (e.g. "Ctrl++") gracefully
+    let mut rest = combo.trim();
+    if rest.ends_with("++") {
+        req_key = Some("+".to_string());
+        rest = &rest[..rest.len() - 1];
+    }
+
+    for raw_part in rest.split('+') {
         let part = raw_part.trim();
         if part.is_empty() {
             continue;
         }
         match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" | "cmd" | "command" | "meta" => req_ctrl = true,
+            "ctrl" | "control" => req_ctrl = true,
             "shift" => req_shift = true,
             "alt" | "option" => req_alt = true,
-            other => req_key = Some(other.to_string()),
+            "meta" | "super" | "cmd" | "command" => req_super = true,
+            _ => req_key = Some(part.to_string()),
         }
     }
 
-    let Some(expected_key) = req_key else {
+    let Some(expected_raw) = req_key else {
         return false;
     };
 
-    ctrl == req_ctrl
-        && shift == req_shift
-        && alt == req_alt
-        && key_name.eq_ignore_ascii_case(&expected_key)
+    if ctrl != req_ctrl || shift != req_shift || alt != req_alt || super_held != req_super {
+        return false;
+    }
+
+    let expected_norm = normalize_shortcut_key(&expected_raw, req_shift);
+    let actual_norm = normalize_shortcut_key(key_name, shift);
+    !expected_norm.is_empty() && expected_norm == actual_norm
 }
 
 #[cfg(test)]
@@ -637,12 +741,14 @@ mod tests {
             true,
             true,
             false,
+            false,
             "b"
         ));
         assert!(matches_shortcut_combo(
             "Ctrl+Shift+S",
             true,
             true,
+            false,
             false,
             "S"
         ));
@@ -651,11 +757,13 @@ mod tests {
             true,
             true,
             false,
+            false,
             "a"
         ));
         assert!(!matches_shortcut_combo(
             "Ctrl+Shift+B",
             true,
+            false,
             false,
             false,
             "b"
@@ -665,8 +773,57 @@ mod tests {
             false,
             true,
             true,
+            false,
             "k"
         ));
-        assert!(!matches_shortcut_combo("Ctrl+", true, false, false, ""));
+        // Shifted digits & punctuation GDK keysym normalization
+        assert!(matches_shortcut_combo(
+            "Ctrl+Shift+1",
+            true,
+            true,
+            false,
+            false,
+            "exclam"
+        ));
+        assert!(matches_shortcut_combo(
+            "Ctrl+Shift+!",
+            true,
+            true,
+            false,
+            false,
+            "exclam"
+        ));
+        assert!(matches_shortcut_combo(
+            "Ctrl+/", true, false, false, false, "slash"
+        ));
+        assert!(matches_shortcut_combo(
+            "Ctrl+.", true, false, false, false, "period"
+        ));
+        assert!(matches_shortcut_combo(
+            "Alt+↑", false, false, true, false, "Up"
+        ));
+        assert!(matches_shortcut_combo(
+            "Ctrl+Shift+Tab",
+            true,
+            true,
+            false,
+            false,
+            "ISO_Left_Tab"
+        ));
+        assert!(matches_shortcut_combo(
+            "F8", false, false, false, false, "F8"
+        ));
+        // Super held must not falsely match a non-Super shortcut
+        assert!(!matches_shortcut_combo(
+            "Ctrl+Shift+B",
+            true,
+            true,
+            false,
+            true,
+            "b"
+        ));
+        assert!(!matches_shortcut_combo(
+            "Ctrl+", true, false, false, false, ""
+        ));
     }
 }

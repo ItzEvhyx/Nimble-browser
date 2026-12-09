@@ -110,8 +110,7 @@ pub fn max_dock_width_in_content(base_content: LogicalRect, has_visible_split: b
         MIN_PAGE_WIDTH_WITH_DOCK
     };
     (base_content.width - min_page_area - INSPECTOR_DIVIDER_WIDTH)
-        .min(MAX_INSPECTOR_DOCK_WIDTH)
-        .max(MIN_INSPECTOR_DOCK_WIDTH)
+        .clamp(MIN_INSPECTOR_DOCK_WIDTH, MAX_INSPECTOR_DOCK_WIDTH)
 }
 
 pub fn compute_inspector_layout(

@@ -124,6 +124,9 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   function closeExtension(): void {
     if (!activeExtensionId) return;
     activeExtensionId = null;
+    void invoke<void>("ext_bettermarks_set_shortcut_recording", { recording: false }).catch(
+      () => {},
+    );
     backdropEl.hidden = true;
     hostEl.classList.add("is-closing");
     options.syncInput(true);

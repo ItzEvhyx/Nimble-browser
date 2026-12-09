@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::time::Instant;
 
@@ -82,7 +83,11 @@ pub fn read_system_total_memory_bytes() -> u64 {
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_system_total_memory_bytes() -> u64 {
-    0
+    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+    );
+    sys.total_memory()
 }
 
 pub fn available_cpu_cores() -> u32 {
@@ -246,12 +251,86 @@ pub fn collect_process_entries(
 
 #[cfg(not(target_os = "linux"))]
 pub fn collect_process_entries(
-    _sampler: &mut CpuSampler,
+    sampler: &mut CpuSampler,
 ) -> (Vec<TaskManagerProcessEntry>, u64, f64) {
-    (Vec::new(), 0, 0.0)
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let main_pid = std::process::id();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_memory().with_cpu(),
+    );
+
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, proc_) in sys.processes() {
+        if let Some(parent) = proc_.parent() {
+            children_by_ppid
+                .entry(parent.as_u32())
+                .or_default()
+                .push(pid.as_u32());
+        }
+    }
+
+    let mut pids = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(main_pid);
+    visited.insert(main_pid);
+    while let Some(pid) = queue.pop_front() {
+        pids.push(pid);
+        if let Some(kids) = children_by_ppid.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+
+    let mut processes = Vec::with_capacity(pids.len());
+    let mut total_memory = 0u64;
+    let mut total_cpu = 0.0f64;
+
+    for pid in pids {
+        let Some(proc_) = sys.process(Pid::from_u32(pid)) else {
+            continue;
+        };
+        let memory_bytes = proc_.memory();
+        let cpu_percent = (f64::from(proc_.cpu_usage()) * 10.0).round() / 10.0;
+        let name = proc_.name().to_string_lossy().to_string();
+        let (role, label) = if pid == main_pid {
+            ("browser".to_string(), "Browser".to_string())
+        } else if name.to_ascii_lowercase().contains("gpu") {
+            ("gpu".to_string(), "GPU Process".to_string())
+        } else if name.to_ascii_lowercase().contains("network") {
+            ("network".to_string(), "Network Process".to_string())
+        } else {
+            ("web".to_string(), format!("Web Content ({name})"))
+        };
+        total_memory = total_memory.saturating_add(memory_bytes);
+        total_cpu += cpu_percent;
+        processes.push(TaskManagerProcessEntry {
+            pid,
+            role,
+            label,
+            memory_bytes,
+            cpu_percent,
+            threads: 1,
+        });
+    }
+
+    sampler.last_sample = Some(Instant::now());
+    processes.sort_by(|a, b| {
+        (a.pid != main_pid)
+            .cmp(&(b.pid != main_pid))
+            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+    });
+    (processes, total_memory, (total_cpu * 10.0).round() / 10.0)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

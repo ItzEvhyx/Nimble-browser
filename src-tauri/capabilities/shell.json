@@ -6,6 +6,7 @@
   "webviews": ["shell-topbar", "shell-topbar-*"],
   "permissions": [
     "core:event:default",
+    "allow-get-platform-info",
     "allow-get-shell-state",
     "allow-get-wallpaper",
     "allow-get-wallpaper-asset",
@@ -97,6 +98,7 @@
     "allow-ext-bettermarks-get-favicon",
     "allow-ext-bettermarks-export-json",
     "allow-ext-bettermarks-import-json",
-    "allow-ext-bettermarks-open-urls"
+    "allow-ext-bettermarks-open-urls",
+    "allow-ext-bettermarks-set-shortcut-recording"
   ]
 }

@@ -417,9 +417,7 @@ fn start_sampler_loop(app: AppHandle, win: String) {
 
                     let should_encode = COORDINATORS.with(|cell| {
                         let mut map = cell.borrow_mut();
-                        let Some(coord) = map.get_mut(&win_clone) else {
-                            return None;
-                        };
+                        let coord = map.get_mut(&win_clone)?;
                         coord.last_snapshot_at = Some(Instant::now());
                         let current = current_target(&app_clone, &win_clone);
                         if current != Some(target) || coord.generation != expected_gen {
@@ -536,7 +534,7 @@ fn extract_downsampled_rgb(
     let mut rgb = Vec::with_capacity(w * h * 3);
     for y in 0..h {
         let row = &data[y * stride..y * stride + w * 4];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             let pixel = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
             let [_, red, green, blue] = pixel.to_be_bytes();
             rgb.push(red);

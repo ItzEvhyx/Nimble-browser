@@ -150,8 +150,6 @@ document.addEventListener("DOMContentLoaded", () => {
   modalShortcuts = document.getElementById("modal-shortcuts")!;
 
   mountBundledIconMasks();
-  injectEditStyles();
-  injectKbFocusStyles();
   bgCrop.init();
   bindEvents();
   bindKeyboardShortcuts();
@@ -171,117 +169,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   void reloadStateFromHost();
 });
-
-// =============================================
-// INLINE DYNAMIC STYLES (matching popup.js)
-// =============================================
-function injectEditStyles(): void {
-  if (document.getElementById("bm-edit-styles")) return;
-  const style = document.createElement("style");
-  style.id = "bm-edit-styles";
-  style.textContent = `
-    .category-edit {
-      position: absolute;
-      top: 5px;
-      right: 26px;
-      background: none;
-      border: none;
-      cursor: pointer;
-      font-size: 12px;
-      padding: 2px 4px;
-      border-radius: 4px;
-      color: rgba(255,255,255,0.55);
-      opacity: 0;
-      transition: opacity 0.15s, color 0.15s, transform 0.12s;
-      line-height: 1;
-      z-index: 3;
-    }
-    .category-card:hover .category-edit,
-    .favourites-card:hover .category-edit {
-      opacity: 1;
-    }
-    .category-edit:hover {
-      color: var(--accent);
-      transform: scale(1.2);
-    }
-    .modal-name-row-hidden {
-      display: none !important;
-    }
-  `;
-  document.head.appendChild(style);
-}
-
-function injectKbFocusStyles(): void {
-  if (document.getElementById("bm-kb-styles")) return;
-  const style = document.createElement("style");
-  style.id = "bm-kb-styles";
-  style.textContent = `
-    .bookmark-item.kb-focused {
-      outline: 2px solid var(--accent, #fff);
-      outline-offset: -2px;
-      background: rgba(255,255,255,0.07) !important;
-    }
-    .bookmark-pin {
-      background: none;
-      border: none;
-      cursor: pointer;
-      font-size: 14px;
-      padding: 2px 4px;
-      border-radius: 4px;
-      color: var(--subtext, rgba(255,255,255,0.5));
-      opacity: 0;
-      transition: opacity 0.15s, color 0.15s, transform 0.12s;
-      line-height: 1;
-      flex-shrink: 0;
-    }
-    .bookmark-item:hover .bookmark-pin { opacity: 1; }
-    .bookmark-pin:hover {
-      color: var(--accent, #fff);
-      opacity: 1;
-      transform: scale(1.2);
-    }
-    .bookmark-pin.pinned {
-      color: var(--accent, #fff);
-      opacity: 1;
-      filter: drop-shadow(0 0 4px var(--accent, #fff));
-    }
-    .bookmark-pin.pinned:hover {
-      filter: drop-shadow(0 0 7px var(--accent, #fff));
-      transform: scale(1.2);
-    }
-    .cat-pin-badge {
-      position: absolute;
-      top: 5px;
-      left: 6px;
-      z-index: 2;
-      font-size: 9px;
-      font-weight: 800;
-      color: var(--accent, #fff);
-      background: rgba(0,0,0,0.45);
-      border-radius: 20px;
-      padding: 1px 5px;
-      line-height: 1.6;
-      letter-spacing: 0.3px;
-      pointer-events: none;
-    }
-    .pinned-divider-wrap {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin: 4px 0 2px;
-    }
-    .pinned-divider-line {
-      flex: 1;
-      height: 1px;
-      background: rgba(255,255,255,0.15);
-    }
-    .bookmark-item.search-top-result {
-      outline: 1px solid rgba(255,255,255,0.15);
-      outline-offset: -1px;
-    }
-  `;
-  document.head.appendChild(style);
-}
 
 // =============================================
 // SIDEBAR & MODAL THEMING
@@ -482,9 +369,11 @@ function updateCategoryPinBadge(catId: string): void {
 // =============================================
 function buildEditBtn(catId: string, nameAllowed: boolean): HTMLButtonElement {
   const btn = document.createElement("button");
+  btn.type = "button";
   btn.className = "category-edit";
   btn.title = nameAllowed ? "Edit category" : "Edit background";
-  btn.textContent = "✎";
+  btn.setAttribute("aria-label", btn.title);
+  btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   btn.addEventListener("click", (e) => {
     e.stopPropagation();
     openEditCategoryModal(catId, nameAllowed);
@@ -515,16 +404,17 @@ function renderCategories(): void {
   favCard.dataset.id = FAVOURITES_ID;
 
   if (state.settings.favouritesBg) {
+    favCard.classList.add("has-custom-bg");
     applyCardBackground(favCard, state.settings.favouritesBg);
-    favCard.style.setProperty("background-size", "cover", "important");
-    favCard.style.setProperty("background-position", "center", "important");
+    favCard.style.backgroundSize = "cover";
+    favCard.style.backgroundPosition = "center";
   }
 
   favCard.innerHTML = `
-    <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:1;gap:2px;">
-      <span style="font-size:22px;line-height:1">★</span>
-      <span class="category-label" style="position:static;font-size:11px">Favourites</span>
-      <span class="fav-count" style="font-size:9px;opacity:0.7">${totalPinned} saved</span>
+    <div class="favourites-card-body">
+      <span class="favourites-star" aria-hidden="true">★</span>
+      <span class="category-label favourites-label">Favourites</span>
+      <span class="fav-count">${totalPinned} saved</span>
     </div>`;
   favCard.appendChild(buildEditBtn(FAVOURITES_ID, false));
   favCard.addEventListener("click", () => selectCategory(FAVOURITES_ID));
@@ -2185,34 +2075,119 @@ function bindShortcutRows(): void {
   });
 }
 
+const DEFAULT_SHORTCUT_HINT = "Changes take effect immediately across all Nimble windows.";
+
+function setShortcutHint(text: string): void {
+  const hint = document.getElementById("shortcut-hint");
+  if (hint) hint.textContent = text;
+}
+
+function isModifierOnlyKey(key: string): boolean {
+  return ["Control", "Shift", "Alt", "Meta", "AltGraph"].includes(key);
+}
+
+function normalizeEventKeyForShortcut(e: KeyboardEvent): string {
+  if (/^Key[A-Z]$/.test(e.code)) {
+    return e.code.slice(3);
+  }
+  if (/^Digit[0-9]$/.test(e.code)) {
+    return e.code.slice(5);
+  }
+  const codeMap: Record<string, string> = {
+    Slash: "/",
+    Period: ".",
+    Comma: ",",
+    Semicolon: ";",
+    Quote: "'",
+    Backquote: "`",
+    Minus: "-",
+    Equal: "=",
+    BracketLeft: "[",
+    BracketRight: "]",
+    Backslash: "\\",
+    Space: "Space",
+    Tab: "Tab",
+    Backspace: "Backspace",
+    Delete: "Delete",
+    Insert: "Insert",
+    Home: "Home",
+    End: "End",
+    PageUp: "PageUp",
+    PageDown: "PageDown",
+    ArrowUp: "↑",
+    ArrowDown: "↓",
+    ArrowLeft: "←",
+    ArrowRight: "→",
+  };
+  if (codeMap[e.code]) return codeMap[e.code];
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)) return e.key;
+  if (e.key.length === 1) return e.key.toUpperCase();
+  return e.key;
+}
+
+function isValidShortcutCombo(combo: string): boolean {
+  if (!combo) return false;
+  const parts = combo.split("+").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return false;
+  const modifiers = new Set(["Ctrl", "Alt", "Shift", "Super", "Meta"]);
+  const mainKeys = parts.filter((p) => !modifiers.has(p));
+  if (mainKeys.length !== 1) return false;
+  const hasModifier = parts.length > 1;
+  const isFnKey = /^F([1-9]|1[0-9]|2[0-4])$/i.test(mainKeys[0]);
+  return hasModifier || isFnKey;
+}
+
 function startShortcutRecording(action: ShortcutActionKey): void {
   cancelShortcutRecording();
   shortcutRecordingAction = action;
   shortcutRecordingKeys = [];
+  void nimbleExt.bettermarks.setShortcutRecording(true).catch(() => {});
 
   document.querySelectorAll(".shortcut-row").forEach((r) => r.classList.remove("recording"));
   document.querySelector(`.shortcut-row[data-action="${action}"]`)?.classList.add("recording");
 
   const keysEl = document.getElementById(`shortcut-keys-${action}`);
   if (keysEl) keysEl.textContent = "Press keys...";
+  setShortcutHint("Press your preferred key combination, then press Enter to save or Esc to cancel.");
 
   shortcutKeydownHandler = (e: KeyboardEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    e.stopImmediatePropagation();
 
-    if (e.key === "Escape") {
+    const noMods = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+    if (e.key === "Escape" && noMods) {
       cancelShortcutRecording();
       syncShortcutDisplay();
       return;
     }
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && noMods) {
       confirmShortcutRecording();
+      return;
+    }
+    if (e.repeat) {
       return;
     }
 
     const combo = buildShortcutCombo(e);
+    if (isModifierOnlyKey(e.key)) {
+      if (shortcutRecordingKeys.length === 0 && keysEl) {
+        keysEl.textContent = combo ? `${combo}+...` : "Press keys...";
+      }
+      return;
+    }
+
+    if (!isValidShortcutCombo(combo)) {
+      if (keysEl && shortcutRecordingKeys.length === 0) {
+        keysEl.textContent = "Add Ctrl/Alt/Shift";
+      }
+      setShortcutHint("Include a modifier key (Ctrl, Alt, or Shift) or use a function key (F1–F12).");
+      return;
+    }
+
     if (keysEl) keysEl.textContent = combo;
     shortcutRecordingKeys = [combo];
+    setShortcutHint(`Captured ${combo} — press Enter to save or Esc to cancel.`);
   };
 
   document.addEventListener("keydown", shortcutKeydownHandler, true);
@@ -2220,24 +2195,13 @@ function startShortcutRecording(action: ShortcutActionKey): void {
 
 function buildShortcutCombo(e: KeyboardEvent): string {
   const parts: string[] = [];
-  if (e.ctrlKey || e.metaKey) parts.push("Ctrl");
+  if (e.ctrlKey) parts.push("Ctrl");
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Super");
 
-  if (!["Control", "Shift", "Alt", "Meta"].includes(e.key)) {
-    let keyName = e.key.length === 1 ? e.key.toUpperCase() : e.key;
-    const keyMap: Record<string, string> = {
-      ArrowUp: "↑",
-      ArrowDown: "↓",
-      ArrowLeft: "←",
-      ArrowRight: "→",
-      " ": "Space",
-      Backspace: "Backspace",
-      Delete: "Delete",
-      Tab: "Tab",
-    };
-    if (keyMap[e.key]) keyName = keyMap[e.key];
-    parts.push(keyName);
+  if (!isModifierOnlyKey(e.key)) {
+    parts.push(normalizeEventKeyForShortcut(e));
   }
   return parts.join("+");
 }
@@ -2245,10 +2209,11 @@ function buildShortcutCombo(e: KeyboardEvent): string {
 function confirmShortcutRecording(): void {
   if (!shortcutRecordingAction || shortcutRecordingKeys.length === 0) {
     cancelShortcutRecording();
+    syncShortcutDisplay();
     return;
   }
   const combo = shortcutRecordingKeys[0];
-  if (!combo || combo.endsWith("+") || ["Ctrl", "Shift", "Alt"].includes(combo)) {
+  if (!isValidShortcutCombo(combo)) {
     cancelShortcutRecording();
     syncShortcutDisplay();
     return;
@@ -2264,6 +2229,7 @@ function confirmShortcutRecording(): void {
 }
 
 function cancelShortcutRecording(): void {
+  const wasRecording = shortcutRecordingAction !== null || shortcutKeydownHandler !== null;
   if (shortcutKeydownHandler) {
     document.removeEventListener("keydown", shortcutKeydownHandler, true);
     shortcutKeydownHandler = null;
@@ -2271,7 +2237,17 @@ function cancelShortcutRecording(): void {
   shortcutRecordingAction = null;
   shortcutRecordingKeys = [];
   document.querySelectorAll(".shortcut-row").forEach((r) => r.classList.remove("recording"));
+  setShortcutHint(DEFAULT_SHORTCUT_HINT);
+  if (wasRecording) {
+    void nimbleExt.bettermarks.setShortcutRecording(false).catch(() => {});
+  }
 }
+
+window.addEventListener("beforeunload", () => {
+  if (shortcutRecordingAction !== null) {
+    void nimbleExt.bettermarks.setShortcutRecording(false).catch(() => {});
+  }
+});
 
 // =============================================
 // BIND ALL UI EVENTS

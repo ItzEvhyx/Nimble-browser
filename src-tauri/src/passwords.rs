@@ -1,13 +1,20 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const VAULT_VERSION: u32 = 1;
+use crate::platform::paths::{set_private_file_permissions, write_file_atomic};
+
+const VAULT_VERSION_LEGACY_OPENSSL: u32 = 1;
+const VAULT_VERSION: u32 = 2;
 const KEYRING_SERVICE: &str = "nimble-browser";
 const KEYRING_ACCOUNT: &str = "vault-master-key";
 
@@ -64,7 +71,10 @@ impl Default for VaultPlaintext {
 #[serde(rename_all = "camelCase")]
 struct EncryptedVaultFile {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nonce_b64: Option<String>,
     cipher_b64: String,
+    #[serde(default)]
     mac_hex: String,
 }
 
@@ -77,52 +87,122 @@ pub struct PasswordVault {
 
 fn generate_random_hex_key() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    let mut f = File::open("/dev/urandom")
-        .map_err(|err| format!("failed to open /dev/urandom for vault key: {err}"))?;
-    f.read_exact(&mut bytes)
-        .map_err(|err| format!("failed to read random vault key: {err}"))?;
+    getrandom::fill(&mut bytes)
+        .map_err(|err| format!("failed to generate random vault key: {err}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn try_keyring_lookup() -> Option<String> {
-    let out = Command::new("secret-tool")
-        .args([
-            "lookup",
-            "service",
-            KEYRING_SERVICE,
-            "account",
-            KEYRING_ACCOUNT,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        && let Ok(val) = entry.get_password()
+    {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
     }
-    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!val.is_empty()).then_some(val)
+
+    // Legacy Linux fallback: look up keys stored by older `secret-tool` builds.
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("secret-tool")
+            .args([
+                "lookup",
+                "service",
+                KEYRING_SERVICE,
+                "account",
+                KEYRING_ACCOUNT,
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+
+    None
 }
 
 fn try_keyring_store(secret: &str) -> bool {
-    let Ok(mut child) = Command::new("secret-tool")
-        .args([
-            "store",
-            "--label=Nimble Browser Password Vault",
-            "service",
-            KEYRING_SERVICE,
-            "account",
-            KEYRING_ACCOUNT,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(secret.as_bytes());
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        && entry.set_password(secret).is_ok()
+    {
+        return true;
     }
-    child.wait().is_ok_and(|s| s.success())
+
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(mut child) = Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=Nimble Browser Password Vault",
+                "service",
+                KEYRING_SERVICE,
+                "account",
+                KEYRING_ACCOUNT,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(secret.as_bytes());
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = secret;
+        false
+    }
+}
+
+fn derive_aes_key(master_key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nimble-vault-v2:");
+    hasher.update(master_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn aes_gcm_encrypt(plaintext: &[u8], master_key: &str) -> Result<([u8; 12], Vec<u8>), String> {
+    let key = derive_aes_key(master_key);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|err| format!("failed to initialize AES-256-GCM cipher: {err}"))?;
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|err| format!("failed to generate vault nonce: {err}"))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|_| "failed to encrypt password vault".to_string())?;
+    Ok((nonce_bytes, ciphertext))
+}
+
+fn aes_gcm_decrypt(
+    nonce_bytes: &[u8],
+    ciphertext: &[u8],
+    master_key: &str,
+) -> Result<Vec<u8>, String> {
+    if nonce_bytes.len() != 12 {
+        return Err("invalid password vault nonce length".to_string());
+    }
+    let key = derive_aes_key(master_key);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|err| format!("failed to initialize AES-256-GCM cipher: {err}"))?;
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher.decrypt(nonce, ciphertext).map_err(|_| {
+        "Could not decrypt password vault (wrong keyring key or corrupted file)".into()
+    })
 }
 
 fn compute_mac(key: &str, cipher_b64: &str) -> String {
@@ -137,44 +217,8 @@ fn compute_mac(key: &str, cipher_b64: &str) -> String {
         .collect()
 }
 
-fn openssl_encrypt(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("openssl")
-        .args([
-            "enc",
-            "-aes-256-cbc",
-            "-pbkdf2",
-            "-iter",
-            "100000",
-            "-salt",
-            "-pass",
-            "stdin",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("failed to launch openssl for vault encryption: {err}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(passphrase.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.write_all(plaintext))
-            .map_err(|err| format!("failed to feed vault data to openssl: {err}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("openssl encryption failed: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "openssl encryption error: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
-}
-
-fn openssl_decrypt(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
+#[cfg(target_os = "linux")]
+fn legacy_openssl_decrypt(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
     let mut child = Command::new("openssl")
         .args([
             "enc",
@@ -190,24 +234,29 @@ fn openssl_decrypt(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>, Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("failed to launch openssl for vault decryption: {err}"))?;
+        .map_err(|err| format!("failed to launch openssl for legacy vault migration: {err}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(passphrase.as_bytes())
             .and_then(|_| stdin.write_all(b"\n"))
             .and_then(|_| stdin.write_all(ciphertext))
-            .map_err(|err| format!("failed to feed vault ciphertext to openssl: {err}"))?;
+            .map_err(|err| format!("failed to feed legacy vault ciphertext to openssl: {err}"))?;
     }
     let output = child
         .wait_with_output()
-        .map_err(|err| format!("openssl decryption failed: {err}"))?;
+        .map_err(|err| format!("openssl legacy decryption failed: {err}"))?;
     if !output.status.success() {
         return Err(
-            "Could not decrypt password vault (wrong keyring key or corrupted file)".into(),
+            "Could not decrypt legacy password vault (wrong keyring key or corrupted file)".into(),
         );
     }
     Ok(output.stdout)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn legacy_openssl_decrypt(_ciphertext: &[u8], _passphrase: &str) -> Result<Vec<u8>, String> {
+    Err("Legacy Linux v1 openssl vault format is not supported on this OS".to_string())
 }
 
 impl PasswordVault {
@@ -272,13 +321,25 @@ impl PasswordVault {
         let Some(key) = self.resolve_or_create_key(false)? else {
             return Err("Vault key missing from keyring".to_string());
         };
-        if compute_mac(&key, &enc.cipher_b64) != enc.mac_hex {
-            return Err("Password vault integrity check failed".to_string());
-        }
         let cipher_bytes = base64::engine::general_purpose::STANDARD
             .decode(&enc.cipher_b64)
             .map_err(|err| format!("failed to decode vault ciphertext: {err}"))?;
-        let plain_bytes = openssl_decrypt(&cipher_bytes, &key)?;
+        let plain_bytes = if enc.version == VAULT_VERSION_LEGACY_OPENSSL && enc.nonce_b64.is_none()
+        {
+            if compute_mac(&key, &enc.cipher_b64) != enc.mac_hex {
+                return Err("Password vault integrity check failed".to_string());
+            }
+            legacy_openssl_decrypt(&cipher_bytes, &key)?
+        } else {
+            let nonce_b64 = enc
+                .nonce_b64
+                .as_deref()
+                .ok_or_else(|| "Password vault missing AES-GCM nonce".to_string())?;
+            let nonce_bytes = base64::engine::general_purpose::STANDARD
+                .decode(nonce_b64)
+                .map_err(|err| format!("failed to decode vault nonce: {err}"))?;
+            aes_gcm_decrypt(&nonce_bytes, &cipher_bytes, &key)?
+        };
         let mut parsed: VaultPlaintext = serde_json::from_slice(&plain_bytes)
             .map_err(|err| format!("failed to parse decrypted vault: {err}"))?;
         parsed.version = VAULT_VERSION;
@@ -294,31 +355,23 @@ impl PasswordVault {
         let key = self
             .resolve_or_create_key(true)?
             .ok_or_else(|| "failed to obtain vault master key".to_string())?;
-        if let Some(parent) = self.vault_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create vault directory: {err}"))?;
-        }
         let plain_bytes = serde_json::to_vec(&self.data)
             .map_err(|err| format!("failed to serialize password vault: {err}"))?;
-        let cipher_bytes = openssl_encrypt(&plain_bytes, &key)?;
+        let (nonce_bytes, cipher_bytes) = aes_gcm_encrypt(&plain_bytes, &key)?;
+        let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
         let cipher_b64 = base64::engine::general_purpose::STANDARD.encode(&cipher_bytes);
         let mac_hex = compute_mac(&key, &cipher_b64);
         let envelope = EncryptedVaultFile {
             version: VAULT_VERSION,
+            nonce_b64: Some(nonce_b64),
             cipher_b64,
             mac_hex,
         };
         let payload = serde_json::to_vec_pretty(&envelope)
             .map_err(|err| format!("failed to serialize encrypted vault: {err}"))?;
-        let tmp = self.vault_path.with_extension("json.tmp");
-        fs::write(&tmp, payload).map_err(|err| format!("failed to write temp vault: {err}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, &self.vault_path)
+        write_file_atomic(&self.vault_path, &payload)
             .map_err(|err| format!("failed to commit password vault: {err}"))?;
+        set_private_file_permissions(&self.vault_path);
         Ok(())
     }
 

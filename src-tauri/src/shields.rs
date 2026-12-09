@@ -1128,7 +1128,7 @@ pub fn is_ad_redirect_url(raw_url: &str, opener_url: Option<&str>) -> bool {
         return true;
     }
 
-    let has_ad_query = query.contains("zoneid=")
+    query.contains("zoneid=")
         || query.contains("zone_id=")
         || query.contains("clickid=")
         || query.contains("click_id=")
@@ -1136,9 +1136,7 @@ pub fn is_ad_redirect_url(raw_url: &str, opener_url: Option<&str>) -> bool {
         || query.contains("popunder=")
         || query.contains("utm_source=pop")
         || (query.contains("subid=")
-            && (path.contains("redirect") || path.contains("click") || path.contains("go")));
-
-    has_ad_query
+            && (path.contains("redirect") || path.contains("click") || path.contains("go")))
 }
 
 /// Detects cross-site popunder landing destinations (e.g. e-commerce affiliate spam / gambling

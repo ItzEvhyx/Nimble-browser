@@ -1,5 +1,13 @@
 export type SearchProvider = "google" | "brave";
 
+export interface PlatformInfo {
+  os: "linux" | "windows" | "macos";
+  arch: string;
+  primaryModifier: "Ctrl" | "⌘";
+  supportsDockedInspector: boolean;
+  supportsNativeGlass: boolean;
+}
+
 export interface AddressSuggestion {
   id: string;
   kind: "open-tab" | "history" | "quick-site" | "pinned-project" | "search";

@@ -9,6 +9,7 @@ mod layout;
 mod navigation;
 mod passwords;
 mod pinned_projects;
+pub mod platform;
 mod preferences;
 mod private;
 mod qr;
@@ -572,6 +573,7 @@ struct BrowserState {
     site_permissions: SitePermissionsStore,
     passwords: PasswordVault,
     bettermarks: BetterMarksStore,
+    shortcut_recording: bool,
     cpu_sampler: CpuSampler,
     windows: HashMap<String, ShellInner>,
 }
@@ -1812,12 +1814,11 @@ fn dock_linux_inspector_widget(
             inspector_dock.remove(&child);
         }
     }
-    if let Some(parent) = iwv.parent() {
-        if parent != inspector_dock
-            && let Ok(container) = parent.downcast::<gtk::Container>()
-        {
-            container.remove(iwv);
-        }
+    if let Some(parent) = iwv.parent()
+        && parent != inspector_dock
+        && let Ok(container) = parent.downcast::<gtk::Container>()
+    {
+        container.remove(iwv);
     }
     if iwv.parent().is_none() {
         inspector_dock.pack_start(iwv, true, true, 0);
@@ -2228,6 +2229,7 @@ struct SurfaceSyncPlan {
     detach_inspector_tab: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recompute_layout_and_visibility(
     inner: &mut ShellInner,
     workspace_store: &mut WorkspaceStore,
@@ -3320,23 +3322,11 @@ fn fetch_icon_url_bytes(url: &str) -> Option<Vec<u8>> {
     if !is_http_or_https_url(&parsed) {
         return None;
     }
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "6",
-            "--max-filesize",
-            "524288",
-            "-A",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        ])
-        .arg(parsed.as_str())
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.is_empty() {
+    let bytes = platform::http_get_bytes(parsed.as_str(), 524_288, 6).ok()?;
+    if bytes.is_empty() {
         return None;
     }
-    Some(output.stdout)
+    Some(bytes)
 }
 
 fn fetch_high_res_site_icon_data_url(
@@ -6097,7 +6087,7 @@ fn create_content_with_session(
         let handle = app.clone();
         let win = win.to_string();
         let profile_dir = profile.to_path_buf();
-        return run_on_gtk_main_sync(app, move || {
+        run_on_gtk_main_sync(app, move || {
             use gtk::prelude::WidgetExt;
             use webkit2gtk::{BackForwardListExt, WebViewExt, WebViewSessionState};
 
@@ -6167,7 +6157,7 @@ fn create_content_with_session(
             }
             load_uri_allowing_local_html(&view, url.as_str());
             Ok(())
-        });
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -6419,6 +6409,7 @@ fn schedule_tab_selection_save(app: &AppHandle) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_tabs_ready_to_sleep(
     active_tab: u64,
     tabs: &[TabSummary],
@@ -6722,7 +6713,6 @@ fn attach_browser_window_chrome(
         if matches!(event, WindowEvent::Destroyed) {
             let state = app_handle_for_events.state::<ShellState>();
             cleanup_closed_window(&app_handle_for_events, &state, &win_for_events);
-            return;
         }
         #[cfg(not(target_os = "linux"))]
         match event {
@@ -7934,8 +7924,7 @@ fn adopt_tab(
 
     if matches!(target_page, ShellPage::Web)
         && let Some(url) = target_url
-    {
-        if let Err(error) = create_content_with_session(
+        && let Err(error) = create_content_with_session(
             app,
             target_win,
             id,
@@ -7944,10 +7933,10 @@ fn adopt_tab(
             bounds,
             false,
             session,
-        ) {
-            let _ = close_tab_internal(app, &state, target_win, id, false);
-            return Err(error);
-        }
+        )
+    {
+        let _ = close_tab_internal(app, &state, target_win, id, false);
+        return Err(error);
     }
 
     let snap = activate_tab(app, &state, target_win, id)?;
@@ -8856,8 +8845,21 @@ async fn pick_wallpaper_file(app: &AppHandle, win: &str) -> Result<Option<PathBu
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn pick_wallpaper_file(_app: &AppHandle, _win: &str) -> Result<Option<PathBuf>, String> {
-    Err("Native wallpaper file chooser is only supported on Linux.".to_string())
+async fn pick_wallpaper_file(app: &AppHandle, _win: &str) -> Result<Option<PathBuf>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(app_handle
+            .dialog()
+            .file()
+            .set_title("Choose Wallpaper Image — Nimble")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok()))
+    })
+    .await
+    .map_err(|err| format!("wallpaper picker task failed: {err}"))?
 }
 
 #[cfg(target_os = "linux")]
@@ -8893,12 +8895,30 @@ async fn pick_qr_save_path(
 
 #[cfg(not(target_os = "linux"))]
 async fn pick_qr_save_path(
-    _app: &AppHandle,
+    app: &AppHandle,
     _win: &str,
-    _suggested_filename: String,
-    _initial_dir: Option<PathBuf>,
+    suggested_filename: String,
+    initial_dir: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, String> {
-    Err("Native QR save dialog is only supported on Linux.".to_string())
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app_handle
+            .dialog()
+            .file()
+            .set_title("Save QR Code — Nimble")
+            .set_file_name(&suggested_filename)
+            .add_filter("PNG Image", &["png"]);
+        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+            builder = builder.set_directory(dir);
+        }
+        Ok(builder
+            .blocking_save_file()
+            .and_then(|fp| fp.into_path().ok()))
+    })
+    .await
+    .map_err(|err| format!("QR save dialog task failed: {err}"))?
 }
 
 fn focus_trusted_shell(app: &AppHandle, win: &str) {
@@ -9151,8 +9171,8 @@ fn copy_qr_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn copy_qr_png_to_clipboard(_png_bytes: &[u8]) -> Result<(), String> {
-    Err("Clipboard image copy is only supported on Linux.".to_string())
+fn copy_qr_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
+    platform::copy_png_to_clipboard(png_bytes)
 }
 
 fn open_page_qr_dialog_internal(
@@ -9279,12 +9299,30 @@ async fn pick_save_page_path(
 
 #[cfg(not(target_os = "linux"))]
 async fn pick_save_page_path(
-    _app: &AppHandle,
+    app: &AppHandle,
     _win: &str,
-    _suggested_filename: String,
-    _initial_dir: Option<PathBuf>,
+    suggested_filename: String,
+    initial_dir: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, String> {
-    Err("Save Page As is only supported on Linux.".to_string())
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app_handle
+            .dialog()
+            .file()
+            .set_title("Save Page As — Nimble")
+            .set_file_name(&suggested_filename)
+            .add_filter("Webpage", &["html", "htm"]);
+        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+            builder = builder.set_directory(dir);
+        }
+        Ok(builder
+            .blocking_save_file()
+            .and_then(|fp| fp.into_path().ok()))
+    })
+    .await
+    .map_err(|err| format!("Save Page As dialog task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -9413,7 +9451,7 @@ async fn save_page_as(
                         None,
                     ))
                     .map_err(|err| format!("failed to read page HTML: {err}"))?;
-                let html = format!("<!DOCTYPE html>\n{}", res.to_string());
+                let html = format!("<!DOCTYPE html>\n{}", res);
                 write_file_atomic(&dest_clone, html.as_bytes())
                     .map_err(|err| format!("failed to write HTML file: {err}"))?;
             } else {
@@ -9936,6 +9974,90 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             super_pressed.set(false);
             last_super_tap.set(None);
 
+            let shell_state = app_handle.state::<ShellState>();
+            let (is_recording_shortcut, tab_ui_open, bm_shortcuts) = {
+                let browser = shell_state
+                    .browser
+                    .lock()
+                    .expect("shell state lock poisoned");
+                let tab_ui = browser
+                    .windows
+                    .get(&w)
+                    .is_some_and(|inner| inner.snapshot.tab_ui.is_some());
+                (
+                    browser.shortcut_recording,
+                    tab_ui,
+                    browser.bettermarks.shortcuts(),
+                )
+            };
+
+            // While the user is recording a custom extension shortcut inside the shell,
+            // let every keystroke (including Ctrl+S, Ctrl+L, Escape, current bindings, etc.)
+            // flow directly to the shortcut recorder without GTK intercepting it.
+            if is_recording_shortcut && is_shell_focused(&gtk_window, &w) {
+                return false;
+            }
+
+            // Built-in BetterMarks shortcuts take precedence over default browser shortcuts so
+            // any user-remapped combo (e.g. Ctrl+S, Ctrl+D, Alt+K, Ctrl+Shift+1, Ctrl+/) works
+            // reliably across both web pages and the browser shell.
+            if !(tab_ui_open && is_shell_focused(&gtk_window, &w))
+                && let Some(key_name) = key.name()
+            {
+                let key_str = key_name.as_str();
+                let ctrl_held = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift_held = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                let alt_held = mods.contains(gdk::ModifierType::MOD1_MASK);
+                let super_held = mods.contains(gdk::ModifierType::SUPER_MASK)
+                    || mods.contains(gdk::ModifierType::META_MASK);
+
+                let bm_target = if matches_shortcut_combo(
+                    &bm_shortcuts._execute_action,
+                    ctrl_held,
+                    shift_held,
+                    alt_held,
+                    super_held,
+                    key_str,
+                ) {
+                    Some("ext:bettermarks:toggle")
+                } else if matches_shortcut_combo(
+                    &bm_shortcuts.trigger_bookmark,
+                    ctrl_held,
+                    shift_held,
+                    alt_held,
+                    super_held,
+                    key_str,
+                ) {
+                    Some("ext:bettermarks:categorize")
+                } else if matches_shortcut_combo(
+                    &bm_shortcuts.bookmark_all_tabs,
+                    ctrl_held,
+                    shift_held,
+                    alt_held,
+                    super_held,
+                    key_str,
+                ) {
+                    Some("ext:bettermarks:bookmark-all")
+                } else {
+                    None
+                };
+
+                if let Some(target) = bm_target {
+                    let topbar_label = topbar_label_for_window(&w);
+                    if let Some(topbar) = app_handle.get_webview(&topbar_label) {
+                        let _ = topbar.set_focus();
+                    }
+                    let _ = app_handle.emit_to(
+                        &topbar_label,
+                        SHELL_FOCUS_EVENT,
+                        FocusDirective {
+                            target: target.to_string(),
+                        },
+                    );
+                    return true;
+                }
+            }
+
             let ctrl = mods == gdk::ModifierType::CONTROL_MASK;
             let alt = mods == gdk::ModifierType::MOD1_MASK;
             let ctrl_shift =
@@ -9983,74 +10105,8 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 );
                 return true;
             }
-            let shell_state = app_handle.state::<ShellState>();
-            let tab_ui_open = shell_state
-                .browser
-                .lock()
-                .expect("shell state lock poisoned")
-                .windows
-                .get(&w)
-                .is_some_and(|inner| inner.snapshot.tab_ui.is_some());
             if tab_ui_open && is_shell_focused(&gtk_window, &w) {
                 return false;
-            }
-
-            // Built-in BetterMarks shortcuts (supports user-remapped combos; defaults:
-            // Ctrl+Shift+B = toggle, Ctrl+Shift+S = save current tab, Ctrl+Shift+A = bookmark all tabs).
-            if let Some(key_name) = key.name() {
-                let key_str = key_name.as_str();
-                let ctrl_held = mods.contains(gdk::ModifierType::CONTROL_MASK);
-                let shift_held = mods.contains(gdk::ModifierType::SHIFT_MASK);
-                let alt_held = mods.contains(gdk::ModifierType::MOD1_MASK);
-                let bm_shortcuts = shell_state
-                    .browser
-                    .lock()
-                    .expect("shell state lock poisoned")
-                    .bettermarks
-                    .shortcuts();
-
-                let bm_target = if matches_shortcut_combo(
-                    &bm_shortcuts._execute_action,
-                    ctrl_held,
-                    shift_held,
-                    alt_held,
-                    key_str,
-                ) {
-                    Some("ext:bettermarks:toggle")
-                } else if matches_shortcut_combo(
-                    &bm_shortcuts.trigger_bookmark,
-                    ctrl_held,
-                    shift_held,
-                    alt_held,
-                    key_str,
-                ) {
-                    Some("ext:bettermarks:categorize")
-                } else if matches_shortcut_combo(
-                    &bm_shortcuts.bookmark_all_tabs,
-                    ctrl_held,
-                    shift_held,
-                    alt_held,
-                    key_str,
-                ) {
-                    Some("ext:bettermarks:bookmark-all")
-                } else {
-                    None
-                };
-
-                if let Some(target) = bm_target {
-                    let topbar_label = topbar_label_for_window(&w);
-                    if let Some(topbar) = app_handle.get_webview(&topbar_label) {
-                        let _ = topbar.set_focus();
-                    }
-                    let _ = app_handle.emit_to(
-                        &topbar_label,
-                        SHELL_FOCUS_EVENT,
-                        FocusDirective {
-                            target: target.to_string(),
-                        },
-                    );
-                    return true;
-                }
             }
 
             let inspector_focused = is_inspector_focused(&gtk_window, &w);
@@ -10747,7 +10803,7 @@ fn reload_or_stop(
             return Ok(snap);
         }
 
-        return reload_window_tab(&app, &state, &win, Some(tab_id), false);
+        reload_window_tab(&app, &state, &win, Some(tab_id), false)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -10835,6 +10891,14 @@ fn run_on_gtk_main_sync<T: Send + 'static>(
     .map_err(|err| format!("failed to dispatch to GTK main thread: {err}"))?;
     rx.recv()
         .map_err(|_| "GTK main thread channel closed".to_string())?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_on_gtk_main_sync<T: Send + 'static>(
+    _app: &AppHandle,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    f()
 }
 
 #[cfg(target_os = "linux")]
@@ -11206,24 +11270,7 @@ fn probe_pdf_page_count(path: &Path) -> u32 {
 }
 
 fn open_uri_with_os_app(uri: &str) -> Result<(), String> {
-    let gio_attempt = Command::new("gio")
-        .arg("open")
-        .arg(uri)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if gio_attempt.is_ok() {
-        return Ok(());
-    }
-    Command::new("xdg-open")
-        .arg(uri)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("failed to launch system handler: {err}"))
+    platform::open_path_with_os(Path::new(uri))
 }
 
 fn sanitize_pdf_cache_filename(suggested: &str, url: &str) -> String {
@@ -11373,24 +11420,7 @@ fn open_path_with_os_app(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("File no longer exists on disk".to_string());
     }
-    let gio_attempt = Command::new("gio")
-        .arg("open")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if gio_attempt.is_ok() {
-        return Ok(());
-    }
-    Command::new("xdg-open")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("failed to launch system handler: {err}"))
+    platform::open_path_with_os(path)
 }
 
 fn open_pdf_in_tab(
@@ -12235,7 +12265,8 @@ fn copy_login_password(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (app, pw);
+        let _ = app;
+        platform::copy_text_to_clipboard(&pw)?;
     }
     Ok(())
 }
@@ -12421,41 +12452,9 @@ fn translate_text(
             "format": "text"
         })
         .to_string();
-        let mut child = std::process::Command::new("curl")
-            .args([
-                "-sS",
-                "--fail-with-body",
-                "--max-time",
-                "12",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-                "--data-binary",
-                "@-",
-                &endpoint,
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("failed to launch curl for translation: {err}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(body.as_bytes());
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|err| format!("translation request failed: {err}"))?;
-        if !output.status.success() {
-            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(if err_msg.is_empty() {
-                format!("Translation endpoint returned an error ({endpoint})")
-            } else {
-                format!("Translation endpoint error: {err_msg}")
-            });
-        }
-        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+        let response_bytes = platform::http_post_json(&endpoint, &body, 1_048_576, 12)
+            .map_err(|err| format!("Translation endpoint error ({endpoint}): {err}"))?;
+        let parsed: serde_json::Value = serde_json::from_slice(&response_bytes)
             .map_err(|_| "Translation endpoint returned invalid JSON".to_string())?;
         let translated_text = parsed
             .get("translatedText")
@@ -12475,31 +12474,20 @@ fn translate_text(
         });
     }
 
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={lang}&dt=t"
-    );
-    let output = std::process::Command::new("curl")
-        .args([
-            "-sS",
-            "--fail",
-            "--max-time",
-            "10",
-            "-G",
-            "--data-urlencode",
-            &format!("q={capped}"),
-            &url,
-        ])
-        .output()
-        .map_err(|err| format!("failed to run translation request: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "Could not reach translation service".to_string()
-        } else {
-            format!("Translation failed: {stderr}")
-        });
-    }
-    let (translated_text, detected_source_lang) = parse_google_translate_payload(&output.stdout)?;
+    let request_url = Url::parse_with_params(
+        "https://translate.googleapis.com/translate_a/single",
+        &[
+            ("client", "gtx"),
+            ("sl", "auto"),
+            ("tl", lang.as_str()),
+            ("dt", "t"),
+            ("q", capped.as_str()),
+        ],
+    )
+    .map_err(|err| format!("failed to build translation URL: {err}"))?;
+    let response_bytes = platform::http_get_bytes(request_url.as_str(), 1_048_576, 10)
+        .map_err(|err| format!("Could not reach translation service: {err}"))?;
+    let (translated_text, detected_source_lang) = parse_google_translate_payload(&response_bytes)?;
     Ok(TranslateTextResult {
         original_text: capped,
         translated_text,
@@ -12527,7 +12515,8 @@ fn copy_plain_text(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (app, text);
+        let _ = app;
+        platform::copy_text_to_clipboard(&text)?;
     }
     Ok(())
 }
@@ -12596,7 +12585,7 @@ fn update_site_shields(
     if normalized.is_empty() {
         return Err("No active website host for Shields".to_string());
     }
-    let is_regular = state.profile_for(&win)? == None;
+    let is_regular = state.profile_for(&win)?.is_none();
     let shields_to_save = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser.shields.update_site(&normalized, patch);
@@ -13169,14 +13158,15 @@ fn delete_browsing_data(
                 .edit_site_permissions(profile, persist, |p| p.clear_since(cutoff_ms))
                 .unwrap_or(0);
         }
-        if request.wallpaper_cache && profile.is_none() {
-            if let Ok((count, outcome)) = browser.wallpapers.clear_custom_since(cutoff_ms) {
-                cleared_wallpapers = count;
-                if outcome.switched_to_defaults || outcome.active_asset_changed {
-                    for inner in browser.windows.values_mut() {
-                        if inner.private_session_id.is_none() {
-                            inner.wallpaper_state.on_switched_to_defaults();
-                        }
+        if request.wallpaper_cache
+            && profile.is_none()
+            && let Ok((count, outcome)) = browser.wallpapers.clear_custom_since(cutoff_ms)
+        {
+            cleared_wallpapers = count;
+            if outcome.switched_to_defaults || outcome.active_asset_changed {
+                for inner in browser.windows.values_mut() {
+                    if inner.private_session_id.is_none() {
+                        inner.wallpaper_state.on_switched_to_defaults();
                     }
                 }
             }
@@ -13905,6 +13895,7 @@ fn show_download_in_folder(
         return Err("File was moved or deleted".to_string());
     }
 
+    #[cfg(target_os = "linux")]
     if let Ok(file_url) = Url::from_file_path(&path) {
         let arg = format!("['{}']", file_url.as_str().replace('\'', "\\'"));
         let dbus = Command::new("gdbus")
@@ -13931,8 +13922,7 @@ fn show_download_in_folder(
         }
     }
 
-    let parent = path.parent().unwrap_or(path.as_path());
-    open_path_with_os_app(parent)?;
+    platform::reveal_path_in_folder(&path)?;
     state
         .snapshot_for(&win)
         .ok_or_else(|| "window is unavailable".to_string())
@@ -14213,10 +14203,11 @@ fn handle_external_open_on_main(
 
     let mut opened_any = false;
     for pdf_path in payload.pdfs {
-        if pdf_path.is_file() && is_pdf_path(&pdf_path) {
-            if open_pdf_in_tab(app, &state, &target_win, &pdf_path).is_ok() {
-                opened_any = true;
-            }
+        if pdf_path.is_file()
+            && is_pdf_path(&pdf_path)
+            && open_pdf_in_tab(app, &state, &target_win, &pdf_path).is_ok()
+        {
+            opened_any = true;
         }
     }
 
@@ -14227,10 +14218,9 @@ fn handle_external_open_on_main(
     for raw_url in incoming_urls {
         if let Ok(parsed) = Url::parse(raw_url.trim())
             && is_allowed_content_navigation(&parsed)
+            && open_url_in_window_tab(app, &state, &target_win, parsed).is_ok()
         {
-            if open_url_in_window_tab(app, &state, &target_win, parsed).is_ok() {
-                opened_any = true;
-            }
+            opened_any = true;
         }
     }
 
@@ -14496,11 +14486,25 @@ async fn pick_bettermarks_export_path(
 
 #[cfg(not(target_os = "linux"))]
 async fn pick_bettermarks_export_path(
-    _app: &AppHandle,
+    app: &AppHandle,
     _win: &str,
-    _suggested_filename: String,
+    suggested_filename: String,
 ) -> Result<Option<PathBuf>, String> {
-    Err("Native export dialog is only supported on Linux.".to_string())
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(app_handle
+            .dialog()
+            .file()
+            .set_title("Export BetterMarks Bookmarks — Nimble")
+            .set_file_name(&suggested_filename)
+            .add_filter("BetterMarks JSON", &["json"])
+            .blocking_save_file()
+            .and_then(|fp| fp.into_path().ok()))
+    })
+    .await
+    .map_err(|err| format!("BetterMarks export dialog task failed: {err}"))?
 }
 
 #[cfg(target_os = "linux")]
@@ -14529,10 +14533,28 @@ async fn pick_bettermarks_import_path(
 
 #[cfg(not(target_os = "linux"))]
 async fn pick_bettermarks_import_path(
-    _app: &AppHandle,
+    app: &AppHandle,
     _win: &str,
 ) -> Result<Option<PathBuf>, String> {
-    Err("Native import dialog is only supported on Linux.".to_string())
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(app_handle
+            .dialog()
+            .file()
+            .set_title("Import BetterMarks Bookmarks — Nimble")
+            .add_filter("BetterMarks JSON", &["json"])
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok()))
+    })
+    .await
+    .map_err(|err| format!("BetterMarks import dialog task failed: {err}"))?
+}
+
+#[tauri::command]
+fn get_platform_info() -> platform::PlatformInfo {
+    platform::PlatformInfo::current()
 }
 
 #[tauri::command]
@@ -14554,6 +14576,18 @@ fn ext_bettermarks_save_state(
     let _win = trusted_caller_window(&webview, &state)?;
     let mut browser = state.browser.lock().expect("shell state lock poisoned");
     browser.bettermarks.save_state(next_state)
+}
+
+#[tauri::command]
+fn ext_bettermarks_set_shortcut_recording(
+    recording: bool,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+    browser.shortcut_recording = recording;
+    Ok(())
 }
 
 #[tauri::command]
@@ -14615,23 +14649,11 @@ async fn ext_bettermarks_import_remote_bg(
         return Ok(None);
     }
     let downloaded = tauri::async_runtime::spawn_blocking(move || {
-        let output = Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "10",
-                "--max-filesize",
-                "10485760",
-                "-A",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            ])
-            .arg(parsed.as_str())
-            .output()
-            .ok()?;
-        if !output.status.success() || output.stdout.is_empty() {
+        let bytes = platform::http_get_bytes(parsed.as_str(), 10_485_760, 10).ok()?;
+        if bytes.is_empty() {
             return None;
         }
-        Some(output.stdout)
+        Some(bytes)
     })
     .await
     .ok()
@@ -14814,11 +14836,28 @@ pub fn run() {
         }
     }
 
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let forwarded = parse_startup_args(argv.into_iter().skip(1));
+            if !forwarded.open_pdfs.is_empty() || !forwarded.urls.is_empty() {
+                let state = app.state::<ShellState>();
+                let _ =
+                    apply_external_open_targets(app, &state, forwarded.open_pdfs, forwarded.urls);
+            } else if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }));
+    }
+
+    builder
         .setup(|app| {
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
+            let app_data_dir = platform::paths::resolve_app_data_dir(app.path().app_data_dir().ok())
                 .map_err(|err| format!("failed to resolve app data dir: {err}"))?;
             let profile_dir = app_data_dir.join("profiles").join("default");
             fs::create_dir_all(&profile_dir)?;
@@ -15306,6 +15345,7 @@ pub fn run() {
                     site_permissions: loaded_site_permissions,
                     passwords: loaded_passwords,
                     bettermarks: loaded_bettermarks,
+                    shortcut_recording: false,
                     cpu_sampler: CpuSampler::default(),
                     windows: windows_map,
                 }),
@@ -15387,8 +15427,7 @@ pub fn run() {
                     true,
                 )
                 .is_ok()
-                {
-                    if let Some(snapshot) = sync_shell_after_mutation(
+                    && let Some(snapshot) = sync_shell_after_mutation(
                         app.handle(),
                         &state,
                         MAIN_WINDOW_LABEL,
@@ -15404,12 +15443,12 @@ pub fn run() {
                     ) {
                         apply_all_bounds(app.handle(), MAIN_WINDOW_LABEL, &snapshot);
                     }
-                }
             }
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_platform_info,
             get_shell_state,
             get_wallpaper,
             get_wallpaper_asset,
@@ -15501,7 +15540,8 @@ pub fn run() {
             ext_bettermarks_get_favicon,
             ext_bettermarks_export_json,
             ext_bettermarks_import_json,
-            ext_bettermarks_open_urls
+            ext_bettermarks_open_urls,
+            ext_bettermarks_set_shortcut_recording
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nimble");
@@ -16098,6 +16138,7 @@ mod tests {
             bettermarks: BetterMarksStore::load_from_dir(
                 std::env::temp_dir().join("nimble-test-bm-1"),
             ),
+            shortcut_recording: false,
             cpu_sampler: CpuSampler::default(),
             windows: HashMap::new(),
         };
@@ -16161,6 +16202,7 @@ mod tests {
             bettermarks: BetterMarksStore::load_from_dir(
                 std::env::temp_dir().join("nimble-test-bm-2"),
             ),
+            shortcut_recording: false,
             cpu_sampler: CpuSampler::default(),
             windows: [
                 (MAIN_WINDOW_LABEL.to_string(), regular),
@@ -16645,8 +16687,10 @@ mod tests {
         let pp = PinnedProjectStore::default();
         let dl = DownloadStore::default();
         let hist = HistoryStore::default();
-        let mut prefs = UserPreferences::default();
-        prefs.vertical_tabs = true;
+        let prefs = UserPreferences {
+            vertical_tabs: true,
+            ..UserPreferences::default()
+        };
         let wp = test_wallpaper_store();
         let shields = ShieldsStore::default();
         let perms = SitePermissionsStore::default();

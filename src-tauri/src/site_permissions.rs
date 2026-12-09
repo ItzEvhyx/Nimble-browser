@@ -433,10 +433,11 @@ pub fn format_dn_summary(raw_dn: &str) -> String {
             if !val.trim().is_empty() && cn.is_none() {
                 cn = Some(val.trim());
             }
-        } else if let Some(val) = part.strip_prefix("O=").or_else(|| part.strip_prefix("o=")) {
-            if !val.trim().is_empty() && org.is_none() {
-                org = Some(val.trim());
-            }
+        } else if let Some(val) = part.strip_prefix("O=").or_else(|| part.strip_prefix("o="))
+            && !val.trim().is_empty()
+            && org.is_none()
+        {
+            org = Some(val.trim());
         }
     }
     match (cn, org) {

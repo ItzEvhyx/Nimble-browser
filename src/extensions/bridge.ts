@@ -67,6 +67,11 @@ export async function dispatchExtensionRpc(
     case "bettermarks.importJson":
       return invoke<ImportedJsonResult | null>("ext_bettermarks_import_json");
 
+    case "bettermarks.setShortcutRecording":
+      return invoke<void>("ext_bettermarks_set_shortcut_recording", {
+        recording: Boolean(params?.recording),
+      });
+
     case "tabs.getActive": {
       const snap = deps.getSnapshot();
       if (!snap) return null;

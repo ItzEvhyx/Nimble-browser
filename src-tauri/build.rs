@@ -44,6 +44,7 @@ fn main() {
     build_linux_procname_webext();
     let attributes =
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+            "get_platform_info",
             "get_shell_state",
             "get_wallpaper",
             "get_wallpaper_asset",
@@ -136,6 +137,7 @@ fn main() {
             "ext_bettermarks_export_json",
             "ext_bettermarks_import_json",
             "ext_bettermarks_open_urls",
+            "ext_bettermarks_set_shortcut_recording",
         ]));
 
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

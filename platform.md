@@ -1,6 +1,6 @@
 # Nimble Browser — Cross-Platform Architecture & Implementation Plan
 
-> **Status:** Planning & analysis only (no cross-platform implementation started yet).
+> **Status:** **Milestone P0 completed** (cross-platform `platform/` module, pure-Rust HTTP/crypto/keyring/clipboard/task-manager, `tauri-plugin-dialog`, `tauri-plugin-single-instance`, `get_platform_info`, and multi-OS GitHub Actions CI). Ready for Milestone P1 (`BrowserEngine` trait extraction) → P2 (Windows WebView2) → P3 (macOS WKWebView).
 > **Scope:** Bring **Nimble** from Linux-only (WebKitGTK 4.1 + GTK3) to first-class **Linux, Windows, and macOS** support while preserving Nimble's clear-glass aesthetic, security boundary, built-in extensions (BetterMarks), and low-overhead native performance.
 > **Reference Architecture:** Mirrors the proven cross-platform patterns established in **Thocci** (`/home/yhvhan/Thocci`) — OS-dispatched Rust backends, platform-agnostic state machines tested on all OSes, Tauri 2 plugins, multi-OS GitHub Actions CI/release matrices, NSIS/DMG/DEB bundles, signed auto-updates, and SHA-256 verified install scripts.
 
