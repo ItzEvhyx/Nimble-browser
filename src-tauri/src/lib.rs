@@ -15875,10 +15875,7 @@ mod tests {
             Some("https://example.com/docs/report.pdf")
         );
 
-        assert_eq!(
-            fallback_title_for_url("file:///home/user/project/index.html"),
-            "index.html"
-        );
+        assert_eq!(fallback_title_for_url(expected_file_urls[0]), "index.html");
 
         assert_eq!(
             parse_pdfinfo_pages("Title: Sample\nPages:          14\n"),
