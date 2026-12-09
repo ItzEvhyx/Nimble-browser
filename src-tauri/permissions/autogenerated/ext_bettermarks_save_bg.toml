@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ext-bettermarks-save-bg"
+description = "Enables the ext_bettermarks_save_bg command without any pre-configured scope."
+commands.allow = ["ext_bettermarks_save_bg"]
+
+[[permission]]
+identifier = "deny-ext-bettermarks-save-bg"
+description = "Denies the ext_bettermarks_save_bg command without any pre-configured scope."
+commands.deny = ["ext_bettermarks_save_bg"]

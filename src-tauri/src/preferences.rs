@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -343,7 +345,9 @@ impl UserPreferences {
             {
                 self.translate_endpoint = parsed.to_string();
             } else {
-                return Err("Translation endpoint must be a valid http:// or https:// URL".to_string());
+                return Err(
+                    "Translation endpoint must be a valid http:// or https:// URL".to_string(),
+                );
             }
         }
         Ok(())
@@ -389,16 +393,26 @@ fn sanitize_download_dir(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Resolves a non-colliding file path inside `dir` for automatic downloads (e.g. `report (1).pdf`).
-pub fn unique_download_path(dir: &Path, suggested_filename: &str) -> PathBuf {
-    let clean_name = Path::new(suggested_filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or("download");
-    let first = dir.join(clean_name);
-    if !first.exists() {
-        return first;
+const COMPOUND_ARCHIVE_EXTENSIONS: &[&str] = &[
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+];
+
+fn split_download_filename(clean_name: &str) -> (&str, Option<&str>) {
+    let lower = clean_name.to_ascii_lowercase();
+    for suffix in COMPOUND_ARCHIVE_EXTENSIONS {
+        if lower.ends_with(suffix) && clean_name.len() > suffix.len() {
+            let split_at = clean_name.len() - suffix.len();
+            let stem = &clean_name[..split_at];
+            let ext = &clean_name[split_at + 1..];
+            if !stem.is_empty() {
+                return (stem, Some(ext));
+            }
+        }
     }
 
     let path = Path::new(clean_name);
@@ -407,20 +421,63 @@ pub fn unique_download_path(dir: &Path, suggested_filename: &str) -> PathBuf {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("download");
-    let ext = path.extension().and_then(|e| e.to_str());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    (stem, ext)
+}
 
-    for n in 1..=999 {
+fn wkdownload_temp_path(path: &Path) -> PathBuf {
+    let mut raw = OsString::from(path.as_os_str());
+    raw.push(".wkdownload");
+    PathBuf::from(raw)
+}
+
+fn is_download_path_taken(path: &Path, reserved: &HashSet<PathBuf>) -> bool {
+    reserved.contains(path)
+        || path.symlink_metadata().is_ok()
+        || wkdownload_temp_path(path).symlink_metadata().is_ok()
+}
+
+/// Resolves a non-colliding file path inside `dir` (e.g. `mobprog.pdf`, then `mobprog (2).pdf`,
+/// `mobprog (3).pdf`, ...), avoiding both existing files on disk (including WebKit's in-progress
+/// `.wkdownload` temp file) and any `reserved` paths already claimed by active downloads.
+pub fn unique_download_path_excluding(
+    dir: &Path,
+    suggested_filename: &str,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
+    let clean_name = Path::new(suggested_filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("download");
+    let first = dir.join(clean_name);
+    if !is_download_path_taken(&first, reserved) {
+        return first;
+    }
+
+    let (stem, ext) = split_download_filename(clean_name);
+
+    for n in 2u32..=u32::MAX {
         let candidate_name = match ext {
-            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
-            _ => format!("{stem} ({n})"),
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
+        if !is_download_path_taken(&candidate, reserved) {
             return candidate;
         }
     }
 
     first
+}
+
+/// Resolves a non-colliding file path inside `dir` for downloads (e.g. `report (2).pdf`).
+#[allow(dead_code)]
+pub fn unique_download_path(dir: &Path, suggested_filename: &str) -> PathBuf {
+    unique_download_path_excluding(dir, suggested_filename, &HashSet::new())
 }
 
 #[cfg(test)]
@@ -494,12 +551,43 @@ mod tests {
                 .is_err()
         );
 
-        // Unique auto-save path avoids overwriting existing files.
-        let p1 = unique_download_path(&custom_dl_dir, "report.pdf");
-        assert_eq!(p1, custom_dl_dir.join("report.pdf"));
+        // Unique download paths allow multiple instances without overwriting existing or active files.
+        let p1 = unique_download_path(&custom_dl_dir, "mobprog.pdf");
+        assert_eq!(p1, custom_dl_dir.join("mobprog.pdf"));
         fs::write(&p1, b"pdf").unwrap();
-        let p2 = unique_download_path(&custom_dl_dir, "report.pdf");
-        assert_eq!(p2, custom_dl_dir.join("report (1).pdf"));
+        let p2 = unique_download_path(&custom_dl_dir, "mobprog.pdf");
+        assert_eq!(p2, custom_dl_dir.join("mobprog (2).pdf"));
+        fs::write(&p2, b"pdf-2").unwrap();
+        let p3 = unique_download_path(&custom_dl_dir, "mobprog.pdf");
+        assert_eq!(p3, custom_dl_dir.join("mobprog (3).pdf"));
+
+        // Active in-progress downloads and `.wkdownload` temp files also increment cleanly.
+        let mut reserved = HashSet::new();
+        reserved.insert(p3.clone());
+        let p4 = unique_download_path_excluding(&custom_dl_dir, "mobprog.pdf", &reserved);
+        assert_eq!(p4, custom_dl_dir.join("mobprog (4).pdf"));
+
+        let wk_temp = custom_dl_dir.join("notes.pdf.wkdownload");
+        fs::write(&wk_temp, b"partial").unwrap();
+        assert_eq!(
+            unique_download_path(&custom_dl_dir, "notes.pdf"),
+            custom_dl_dir.join("notes (2).pdf")
+        );
+
+        // Compound archive extensions and extensionless files preserve their structure.
+        let archive = custom_dl_dir.join("bundle.tar.gz");
+        fs::write(&archive, b"tar").unwrap();
+        assert_eq!(
+            unique_download_path(&custom_dl_dir, "bundle.tar.gz"),
+            custom_dl_dir.join("bundle (2).tar.gz")
+        );
+
+        let readme = custom_dl_dir.join("README");
+        fs::write(&readme, b"hi").unwrap();
+        assert_eq!(
+            unique_download_path(&custom_dl_dir, "README"),
+            custom_dl_dir.join("README (2)")
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

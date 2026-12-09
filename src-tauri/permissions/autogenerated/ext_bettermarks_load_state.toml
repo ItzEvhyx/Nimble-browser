@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ext-bettermarks-load-state"
+description = "Enables the ext_bettermarks_load_state command without any pre-configured scope."
+commands.allow = ["ext_bettermarks_load_state"]
+
+[[permission]]
+identifier = "deny-ext-bettermarks-load-state"
+description = "Denies the ext_bettermarks_load_state command without any pre-configured scope."
+commands.deny = ["ext_bettermarks_load_state"]

@@ -1,0 +1,874 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>BetterMarks</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@700;800;900&display=swap">
+  <link rel="stylesheet" href="./popup.css" />
+
+  <style>
+    #category-error,
+    #bookmark-error {
+      font-size: 11px;
+      font-family: var(--font);
+      color: #f87171;
+      text-align: center;
+      min-height: 0;
+      max-height: 0;
+      overflow: hidden;
+      opacity: 0;
+      transition: max-height 0.22s ease, opacity 0.18s ease, margin-top 0.22s ease;
+      margin-top: 0;
+    }
+    #category-error.visible,
+    #bookmark-error.visible {
+      max-height: 40px;
+      opacity: 1;
+      margin-top: -4px;
+    }
+
+    #modal-about .about-logo-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+    #modal-about .about-app-name {
+      font-size: 20px;
+      font-weight: 900;
+      font-family: var(--font);
+      color: var(--accent);
+      letter-spacing: -0.3px;
+    }
+    #modal-about .about-version {
+      font-size: 10px;
+      font-weight: 700;
+      font-family: var(--font);
+      color: var(--accent);
+      opacity: 0.55;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+      margin-bottom: 12px;
+      text-align: center;
+    }
+    #modal-about .about-desc {
+      font-size: 12px;
+      font-family: var(--font);
+      line-height: 1.7;
+      opacity: 0.75;
+      text-align: center;
+      margin-bottom: 16px;
+    }
+    #modal-about .about-features-title,
+    #modal-about .about-shortcuts-title {
+      font-size: 10px;
+      font-weight: 800;
+      font-family: var(--font);
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      opacity: 0.45;
+      margin-bottom: 8px;
+      text-align: left;
+    }
+    #modal-about .about-features {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 16px;
+    }
+    #modal-about .about-feature-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12px;
+      font-family: var(--font);
+      line-height: 1.5;
+      opacity: 0.8;
+    }
+    #modal-about .about-feature-emoji {
+      flex-shrink: 0;
+      width: 16px;
+      height: 16px;
+      color: var(--accent);
+      opacity: 0.85;
+      margin-top: 1px;
+    }
+    #modal-about .about-shortcuts {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: 16px;
+    }
+    #modal-about .about-shortcut-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-family: var(--font);
+      opacity: 0.75;
+    }
+    #modal-about .about-kbd {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 10px;
+      font-weight: 700;
+      font-family: var(--font);
+    }
+    #modal-about .about-kbd kbd {
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(255,255,255,0.18);
+      border-radius: 5px;
+      padding: 2px 6px;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 700;
+    }
+    #modal-about .about-divider {
+      height: 1px;
+      background: rgba(255,255,255,0.1);
+      margin: 12px 0;
+    }
+    #modal-about .about-credit {
+      font-size: 10.5px;
+      font-family: var(--font);
+      opacity: 0.35;
+      text-align: center;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      padding-top: 2px;
+    }
+    #modal-about .about-socials {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      margin-top: 8px;
+      padding-bottom: 4px;
+    }
+    #modal-about .about-social-icon {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.12);
+      color: var(--accent);
+      transition: background 0.2s, transform 0.15s, box-shadow 0.2s;
+      text-decoration: none;
+    }
+    #modal-about .about-social-icon:hover {
+      background: rgba(255,255,255,0.15);
+      transform: scale(1.12);
+      box-shadow: 0 0 0 2px rgba(255,255,255,0.1);
+    }
+    .modal-light #modal-about .about-social-icon {
+      background: rgba(0,0,0,0.06);
+      border-color: rgba(0,0,0,0.1);
+    }
+    .modal-light #modal-about .about-social-icon:hover {
+      background: rgba(0,0,0,0.1);
+    }
+    .modal-light #modal-about .about-kbd kbd {
+      background: rgba(0,0,0,0.08);
+      border-color: rgba(0,0,0,0.15);
+    }
+    .modal-light #modal-about .about-divider {
+      background: rgba(0,0,0,0.1);
+    }
+
+    .about-whats-new-btn {
+      display: block;
+      margin: 8px auto 0;
+      background: none;
+      border: none;
+      color: var(--accent, #fff);
+      font-family: var(--font);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      opacity: 0.7;
+      transition: opacity 0.2s, transform 0.2s;
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+    .about-whats-new-btn:hover {
+      opacity: 1;
+      transform: translateX(2px);
+    }
+    .about-slide-container { position: relative; }
+    .about-slide-page {
+      transition: opacity 0.3s ease, transform 0.35s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    .about-page-main { transform: translateX(0); opacity: 1; }
+    .about-page-changelog { display: none; opacity: 0; transform: translateX(30px); }
+    .about-slide-container.show-changelog .about-page-main { display: none; }
+    .about-slide-container.show-changelog .about-page-changelog {
+      display: block;
+      opacity: 1;
+      transform: translateX(0);
+      animation: aboutSlideIn 0.3s ease forwards;
+    }
+    @keyframes aboutSlideIn {
+      from { opacity: 0; transform: translateX(30px); }
+      to   { opacity: 1; transform: translateX(0); }
+    }
+    .about-back-btn {
+      display: inline-flex;
+      align-items: center;
+      background: none;
+      border: none;
+      color: var(--accent, #fff);
+      font-family: var(--font);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      opacity: 0.7;
+      transition: opacity 0.2s, transform 0.2s;
+      padding: 4px 8px;
+      margin-bottom: 12px;
+      border-radius: 6px;
+    }
+    .about-back-btn:hover { opacity: 1; transform: translateX(-2px); }
+    .about-changelog-title {
+      font-size: 14px;
+      font-weight: 900;
+      font-family: var(--font);
+      margin-bottom: 12px;
+      text-align: center;
+    }
+    .about-changelog-content {
+      font-size: 12px;
+      font-family: var(--font);
+      line-height: 1.7;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .changelog-entry {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      font-size: 11.5px;
+      opacity: 0.8;
+      line-height: 1.6;
+    }
+    .changelog-icon {
+      flex-shrink: 0;
+      width: 14px;
+      height: 14px;
+      margin-top: 2px;
+      opacity: 0.7;
+    }
+    .about-whats-new-btn.showing-changelog { opacity: 0.9; }
+  </style>
+</head>
+<body>
+
+  <!-- SIDEBAR -->
+  <div class="sidebar" id="sidebar">
+    <div class="logo-icon">
+      <div class="logo-mask" data-asset="logo"></div>
+    </div>
+    <div class="sidebar-divider"></div>
+    <button class="sidebar-btn" id="btn-import" title="Import Bookmarks" style="margin-bottom:6px">
+      <span class="icon-mask" style="
+        width: 20px;
+        height: 20px;
+        -webkit-mask-image: url('data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22white%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22><path d=%22M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4%22/><polyline points=%227 10 12 15 17 10%22/><line x1=%2212%22 y1=%2215%22 x2=%2212%22 y2=%223%22/></svg>');
+        mask-image: url('data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22white%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22><path d=%22M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4%22/><polyline points=%227 10 12 15 17 10%22/><line x1=%2212%22 y1=%2215%22 x2=%2212%22 y2=%223%22/></svg>');
+      "></span>
+    </button>
+    <button class="sidebar-btn" id="btn-bg" title="Change Background">
+      <div class="icon-mask" data-asset="bg"></div>
+    </button>
+    <button class="sidebar-btn" id="btn-font" title="Change Font">
+      <div class="icon-mask" data-asset="font"></div>
+    </button>
+    <button class="sidebar-btn" id="btn-color" title="Change Color Theme">
+      <div class="icon-mask" data-asset="color"></div>
+    </button>
+    <button class="sidebar-btn" id="btn-shortcuts" title="Map Shortcuts">
+      <div class="icon-mask" data-asset="keycap"></div>
+    </button>
+    <div class="sidebar-spacer"></div>
+    <div class="sidebar-divider"></div>
+    <button class="sidebar-btn" id="btn-export" title="Export Bookmarks">
+      <div class="icon-mask" data-asset="export"></div>
+    </button>
+    <button class="sidebar-btn" id="btn-about" title="About BetterMarks">
+      <span class="icon-mask" style="
+        width: 22px;
+        height: 22px;
+        -webkit-mask-image: url('data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22 fill=%22none%22><circle cx=%228%22 cy=%228%22 r=%226.5%22 stroke=%22white%22 stroke-width=%221.5%22/><rect x=%227.25%22 y=%226.5%22 width=%221.5%22 height=%225%22 rx=%220.75%22 fill=%22white%22/><rect x=%227.25%22 y=%224%22 width=%221.5%22 height=%221.5%22 rx=%220.75%22 fill=%22white%22/></svg>');
+        mask-image: url('data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22 fill=%22none%22><circle cx=%228%22 cy=%228%22 r=%226.5%22 stroke=%22white%22 stroke-width=%221.5%22/><rect x=%227.25%22 y=%226.5%22 width=%221.5%22 height=%225%22 rx=%220.75%22 fill=%22white%22/><rect x=%227.25%22 y=%224%22 width=%221.5%22 height=%221.5%22 rx=%220.75%22 fill=%22white%22/></svg>');
+      "></span>
+    </button>
+    <button class="sidebar-btn" id="btn-toggle-sidebar" title="Hide sidebar">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+        <rect x="2" y="3.5"  width="12" height="1.5" rx="0.75" fill="currentColor"/>
+        <rect x="2" y="7.25" width="12" height="1.5" rx="0.75" fill="currentColor"/>
+        <rect x="2" y="11"   width="12" height="1.5" rx="0.75" fill="currentColor"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- FLOATING HAMBURGER -->
+  <button class="fab-hamburger hidden" id="fab-hamburger" title="Show sidebar">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+      <rect x="2" y="3.5"  width="12" height="1.5" rx="0.75" fill="currentColor"/>
+      <rect x="2" y="7.25" width="12" height="1.5" rx="0.75" fill="currentColor"/>
+      <rect x="2" y="11"   width="12" height="1.5" rx="0.75" fill="currentColor"/>
+    </svg>
+  </button>
+
+  <!-- MAIN CONTENT -->
+  <div class="main" id="main-panel">
+    <div class="header">
+      <div class="brand">
+        <div class="brand-logo-mask" data-asset="logo"></div>
+        <span class="brand-name">BetterMarks</span>
+      </div>
+      <div class="search-wrap">
+        <input type="text" id="search-input" class="search-input" placeholder="Search bookmarks..." />
+        <div class="search-icon-wrap">
+          <div class="search-icon-mask" data-asset="search"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="categories-row" id="categories-row">
+      <button class="add-btn" id="open-add-category">
+        <span class="add-plus">+</span>
+        <span>Add</span>
+      </button>
+    </div>
+
+    <div class="bookmarks-list" id="bookmarks-list">
+      <div class="empty-state" id="empty-state">
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" opacity="0.3">
+          <path d="M5 4H19V21L12 17L5 21V4Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+        </svg>
+        <p>Select or create a category to see bookmarks</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADD / EDIT CATEGORY MODAL -->
+  <div class="modal-overlay hidden" id="modal-add-category">
+    <div class="modal">
+      <button class="modal-close" id="close-add-category">✕</button>
+      <h2 class="modal-title" id="modal-add-category-title">Add Category</h2>
+      <div class="modal-divider"></div>
+      <div id="modal-name-row">
+        <input type="text" class="modal-input" id="category-name-input" placeholder="Category name (e.g. Design)" />
+      </div>
+      <label class="upload-area" id="upload-bg-label">
+        <input type="file" id="upload-bg-input" accept="image/*" style="display:none"/>
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <path d="M12 16V4M12 4L8 8M12 4L16 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 20H20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span id="upload-label-text">Upload Background</span>
+      </label>
+      <p id="category-error"></p>
+      <button class="modal-confirm-btn" id="confirm-add-category">Add</button>
+    </div>
+  </div>
+
+  <!-- ADD BOOKMARK MODAL -->
+  <div class="modal-overlay hidden" id="modal-add-bookmark">
+    <div class="modal">
+      <button class="modal-close" id="close-add-bookmark">✕</button>
+      <h2 class="modal-title">Add Bookmark</h2>
+      <div class="modal-divider"></div>
+      <input type="text" class="modal-input" id="bookmark-name-input" placeholder="Bookmark name" />
+      <input type="text" class="modal-input" id="bookmark-url-input"  placeholder="URL (e.g. https://...)" />
+      <p id="bookmark-error"></p>
+      <button class="modal-confirm-btn" id="confirm-add-bookmark">Add Bookmark</button>
+    </div>
+  </div>
+
+  <!-- IMPORT MODAL -->
+  <div class="modal-overlay hidden" id="modal-import">
+    <div class="modal" style="max-width:360px;">
+      <button class="modal-close" id="close-import">✕</button>
+      <h2 class="modal-title">Import Bookmarks</h2>
+      <div class="modal-divider"></div>
+      <p class="import-modal-desc">
+        Import a BetterMarks JSON file to restore your categories, bookmarks, and settings locally in Nimble.
+      </p>
+      <button type="button" class="import-file-picker-btn" id="import-pick-file-btn">
+        <span id="import-file-label-text">Choose .json file</span>
+      </button>
+      <div class="import-progress hidden" id="import-progress">
+        <div class="import-progress-label" id="import-progress-label">Importing…</div>
+        <div class="import-progress-track">
+          <div class="import-progress-bar" id="import-progress-bar"></div>
+        </div>
+      </div>
+      <div class="import-error hidden" id="import-error"></div>
+      <div class="import-success hidden" id="import-success"></div>
+      <div class="import-btn-row" id="import-btn-row">
+        <button type="button" class="crop-btn-cancel" id="import-cancel-btn">Cancel</button>
+        <button type="button" class="modal-confirm-btn" id="import-confirm-btn" disabled>Import</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ABOUT MODAL -->
+  <div class="modal-overlay hidden" id="modal-about">
+    <div class="modal" style="max-width:340px;max-height:88vh;overflow-y:auto;">
+      <button class="modal-close" id="close-about">✕</button>
+
+      <div class="about-logo-wrap">
+        <div class="brand-logo-mask" data-asset="logo" style="width:26px;height:26px;flex-shrink:0;"></div>
+        <span class="about-app-name">BetterMarks</span>
+      </div>
+      <div class="about-version">Version 1.4.5 · Built into Nimble</div>
+      <button class="about-whats-new-btn" id="about-whats-new-btn">See what's new →</button>
+
+      <div class="about-slide-container" id="about-slide-container">
+        <div class="about-slide-page about-page-main" id="about-page-main">
+          <div class="modal-divider"></div>
+          <p class="about-desc">
+            BetterMarks transforms your browser's bookmark experience into something truly personal. Organize bookmarks into custom categories, personalize everything to your taste, and keep all your wallpapers and bookmarks stored locally in Nimble.
+          </p>
+          <div class="modal-divider"></div>
+
+          <div class="about-features-title">Features</div>
+          <div class="about-features">
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+              <span>Organize bookmarks into custom categories — create, edit, delete, and drag to reorder</span>
+            </div>
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2.5" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="2.5" fill="currentColor" stroke="none"/><circle cx="10" cy="18" r="2.5" fill="currentColor" stroke="none"/></svg></span>
+              <span>Personalize with custom local backgrounds (cropped image or color), fonts, and accent &amp; modal colors</span>
+            </div>
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="M4 9h16"/><path d="M9 4v16"/></svg></span>
+              <span>Save all open tabs at once — auto-creates an "Auto bookmarks" category with every tab</span>
+            </div>
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l4 4L19 3"/><path d="M5 19h14"/></svg></span>
+              <span>Drag &amp; drop bookmarks between categories — hold, hover a category to open it, then place anywhere</span>
+            </div>
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h4"/><path d="M14 8h4"/><path d="M8 12h8"/><path d="M6 16h4"/><path d="M14 16h4"/></svg></span>
+              <span>Mappable keyboard shortcuts — customize your key bindings directly inside Nimble</span>
+            </div>
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span>
+              <span>Import and export your bookmarks as JSON files to backup or transfer between devices</span>
+            </div>
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+              <span>Search globally across all categories instantly</span>
+            </div>
+            <div class="about-feature-item">
+              <span class="about-feature-emoji"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>
+              <span>Pin bookmarks to a dedicated Favourites category</span>
+            </div>
+          </div>
+
+          <div class="modal-divider"></div>
+
+          <div class="about-shortcuts-title">Keyboard Shortcuts</div>
+          <div class="about-shortcuts">
+            <div class="about-shortcut-row">
+              <span>Add bookmark instantly</span>
+              <span class="about-kbd"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></span>
+            </div>
+            <div class="about-shortcut-row">
+              <span>Open BetterMarks</span>
+              <span class="about-kbd"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd></span>
+            </div>
+            <div class="about-shortcut-row">
+              <span>Auto bookmark all tabs</span>
+              <span class="about-kbd"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd></span>
+            </div>
+            <div class="about-shortcut-row">
+              <span>Focus search</span>
+              <span class="about-kbd"><kbd>/</kbd></span>
+            </div>
+            <div class="about-shortcut-row">
+              <span>Navigate categories</span>
+              <span class="about-kbd"><kbd>←</kbd><kbd>→</kbd></span>
+            </div>
+            <div class="about-shortcut-row">
+              <span>Navigate bookmarks</span>
+              <span class="about-kbd"><kbd>↑</kbd><kbd>↓</kbd></span>
+            </div>
+            <div class="about-shortcut-row">
+              <span>Close panels / clear search</span>
+              <span class="about-kbd"><kbd>Esc</kbd></span>
+            </div>
+          </div>
+
+          <div class="about-divider"></div>
+          <div class="about-credit">BetterMarks — Developed by Yhvhan Suba</div>
+
+          <p style="font-size:10px;opacity:0.4;text-align:center;font-family:var(--font);margin-top:10px;">Get in touch</p>
+          <div class="about-socials">
+            <a href="https://www.linkedin.com/in/yhvhan-suba-4b985339b/" target="_blank" rel="noopener" class="about-social-icon" title="LinkedIn">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M19 0h-14c-2.761 0-5 2.239-5 5v14c0 2.761 2.239 5 5 5h14c2.762 0 5-2.239 5-5v-14c0-2.761-2.238-5-5-5zm-11 19h-3v-11h3v11zm-1.5-12.268c-.966 0-1.75-.79-1.75-1.764s.784-1.764 1.75-1.764 1.75.79 1.75 1.764-.783 1.764-1.75 1.764zm13.5 12.268h-3v-5.604c0-3.368-4-3.113-4 0v5.604h-3v-11h3v1.765c1.396-2.586 7-2.777 7 2.476v6.759z"/></svg>
+            </a>
+            <a href="https://web.telegram.org/k/#@yhvhanxx" target="_blank" rel="noopener" class="about-social-icon" title="Telegram">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.479.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>
+            </a>
+            <a href="mailto:subayhvhan@gmail.com" class="about-social-icon" title="Gmail">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M24 5.457v13.909c0 .904-.732 1.636-1.636 1.636h-3.819V11.73L12 16.64l-6.545-4.91v9.273H1.636A1.636 1.636 0 0 1 0 19.366V5.457c0-2.023 2.309-3.178 3.927-1.964L5.455 4.64 12 9.548l6.545-4.91 1.528-1.145C21.69 2.28 24 3.434 24 5.457z"/></svg>
+            </a>
+          </div>
+        </div>
+
+        <div class="about-slide-page about-page-changelog" id="about-page-changelog">
+          <button class="about-back-btn" id="about-back-btn">← Back</button>
+          <div class="about-changelog-title">What's New in 1.4.5</div>
+          <div class="about-changelog-content">
+            <div class="changelog-entry">
+              <span class="changelog-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18"/></svg></span>
+              <span>Built directly into Nimble's Extensions menu as a floating 900×675 overlay</span>
+            </div>
+            <div class="changelog-entry">
+              <span class="changelog-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="M9 9h6v6H9z"/></svg></span>
+              <span>Drag-select multiple bookmarks and open them all at once</span>
+            </div>
+            <div class="changelog-entry">
+              <span class="changelog-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></span>
+              <span>Custom wallpapers &amp; cropped backgrounds are stored locally on your machine — zero cloud dependency</span>
+            </div>
+            <div class="changelog-entry">
+              <span class="changelog-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h4"/><path d="M14 8h4"/><path d="M8 12h8"/></svg></span>
+              <span>Live remappable shortcuts directly wired into Nimble (Ctrl+Shift+B, Ctrl+Shift+S, Ctrl+Shift+A)</span>
+            </div>
+            <div class="changelog-entry">
+              <span class="changelog-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg></span>
+              <span>Full JSON export &amp; import compatibility with BetterMarks on Brave and Chrome</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BACKGROUND PANEL -->
+  <div class="modal-overlay hidden" id="panel-bg">
+    <div class="modal modal-wide">
+      <button class="modal-close" id="close-panel-bg">✕</button>
+      <h2 class="modal-title">Background</h2>
+      <div class="modal-divider"></div>
+      <div class="tab-row" id="bg-tab-row">
+        <button class="tab-btn active" data-tab="bg-image-tab" data-tabgroup="bg">Image</button>
+        <button class="tab-btn" data-tab="bg-color-tab" data-tabgroup="bg">Color</button>
+      </div>
+      <div id="bg-image-tab" class="tab-content">
+        <div class="bg-presets" id="bg-presets">
+          <div class="bg-preset" data-bg="none" style="background:#1a1a2e;display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,0.5);font-size:11px;font-weight:700;">None</div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#1a1a2e,#16213e)" style="background:linear-gradient(135deg,#1a1a2e,#16213e)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#0f2027,#203a43,#2c5364)" style="background:linear-gradient(135deg,#0f2027,#203a43,#2c5364)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#0d1117,#161b22)" style="background:linear-gradient(135deg,#0d1117,#161b22)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#1a0533,#3b0764)" style="background:linear-gradient(135deg,#1a0533,#3b0764)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#2d1b69,#11998e)" style="background:linear-gradient(135deg,#2d1b69,#11998e)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#4a1942,#c026d3)" style="background:linear-gradient(135deg,#4a1942,#c026d3)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#2d1b00,#5c3800)" style="background:linear-gradient(135deg,#2d1b00,#5c3800)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#7c2d12,#ea580c)" style="background:linear-gradient(135deg,#7c2d12,#ea580c)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#450a0a,#dc2626)" style="background:linear-gradient(135deg,#450a0a,#dc2626)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#002d1b,#059669)" style="background:linear-gradient(135deg,#002d1b,#059669)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#0c1445,#2563eb)" style="background:linear-gradient(135deg,#0c1445,#2563eb)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#0f172a,#7c3aed)" style="background:linear-gradient(135deg,#0f172a,#7c3aed)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#f59e0b,#dc2626)" style="background:linear-gradient(135deg,#f59e0b,#dc2626)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#06b6d4,#7c3aed)" style="background:linear-gradient(135deg,#06b6d4,#7c3aed)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#4ade80,#06b6d4)" style="background:linear-gradient(135deg,#4ade80,#06b6d4)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#fde047,#f97316)" style="background:linear-gradient(135deg,#fde047,#f97316)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#db2777,#7c3aed)" style="background:linear-gradient(135deg,#db2777,#7c3aed)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#0d9488,#2563eb)" style="background:linear-gradient(135deg,#0d9488,#2563eb)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#f8fafc,#e2e8f0)" style="background:linear-gradient(135deg,#f8fafc,#e2e8f0)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#fdf2f8,#ede9fe)" style="background:linear-gradient(135deg,#fdf2f8,#ede9fe)"></div>
+          <div class="bg-preset" data-bg="linear-gradient(135deg,#f0fdf4,#dcfce7)" style="background:linear-gradient(135deg,#f0fdf4,#dcfce7)"></div>
+        </div>
+        <label class="upload-area" style="margin-top:12px">
+          <input type="file" id="upload-bg-main" accept="image/*" style="display:none"/>
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+            <path d="M12 16V4M12 4L8 8M12 4L16 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M4 20H20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span>Upload Custom Image</span>
+        </label>
+      </div>
+      <div id="bg-color-tab" class="tab-content hidden">
+        <div class="bg-color-swatches" id="bg-color-swatches">
+          <div class="bg-swatch" data-color="#ffffff" style="background:#ffffff"></div>
+          <div class="bg-swatch" data-color="#e2e8f0" style="background:#e2e8f0"></div>
+          <div class="bg-swatch" data-color="#94a3b8" style="background:#94a3b8"></div>
+          <div class="bg-swatch" data-color="#475569" style="background:#475569"></div>
+          <div class="bg-swatch" data-color="#1e293b" style="background:#1e293b"></div>
+          <div class="bg-swatch" data-color="#0d1117" style="background:#0d1117"></div>
+          <div class="bg-swatch" data-color="#f59e0b" style="background:#f59e0b"></div>
+          <div class="bg-swatch" data-color="#ea580c" style="background:#ea580c"></div>
+          <div class="bg-swatch" data-color="#dc2626" style="background:#dc2626"></div>
+          <div class="bg-swatch" data-color="#b91c1c" style="background:#b91c1c"></div>
+          <div class="bg-swatch" data-color="#ff6b6b" style="background:#ff6b6b"></div>
+          <div class="bg-swatch" data-color="#fb7185" style="background:#fb7185"></div>
+          <div class="bg-swatch" data-color="#f43f5e" style="background:#f43f5e"></div>
+          <div class="bg-swatch" data-color="#e11d48" style="background:#e11d48"></div>
+          <div class="bg-swatch" data-color="#dc2626" style="background:#dc2626"></div>
+          <div class="bg-swatch" data-color="#c026d3" style="background:#c026d3"></div>
+          <div class="bg-swatch" data-color="#16a34a" style="background:#16a34a"></div>
+          <div class="bg-swatch" data-color="#4ade80" style="background:#4ade80"></div>
+          <div class="bg-swatch" data-color="#059669" style="background:#059669"></div>
+          <div class="bg-swatch" data-color="#0d9488" style="background:#0d9488"></div>
+          <div class="bg-swatch" data-color="#22d3ee" style="background:#22d3ee"></div>
+          <div class="bg-swatch" data-color="#00d4ff" style="background:#00d4ff"></div>
+          <div class="bg-swatch" data-color="#38bdf8" style="background:#38bdf8"></div>
+          <div class="bg-swatch" data-color="#7dd3fc" style="background:#7dd3fc"></div>
+          <div class="bg-swatch" data-color="#2563eb" style="background:#2563eb"></div>
+          <div class="bg-swatch" data-color="#4f46e5" style="background:#4f46e5"></div>
+          <div class="bg-swatch" data-color="#7c3aed" style="background:#7c3aed"></div>
+          <div class="bg-swatch" data-color="#9333ea" style="background:#9333ea"></div>
+          <div class="bg-swatch" data-color="#c4b5fd" style="background:#c4b5fd"></div>
+          <div class="bg-swatch" data-color="#fda4af" style="background:#fda4af"></div>
+          <div class="bg-swatch" data-color="#a3e635" style="background:#a3e635"></div>
+          <div class="bg-swatch" data-color="#fde047" style="background:#fde047"></div>
+        </div>
+        <div class="hex-input-wrap" style="margin-top:12px">
+          <label style="font-size:11px;opacity:0.6;display:block;margin-bottom:6px">Custom hex color</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <div id="bg-hex-preview" style="width:36px;height:36px;border-radius:8px;background:#1a1a2e;border:1.5px solid rgba(255,255,255,0.2);flex-shrink:0"></div>
+            <input type="text" class="modal-input" id="bg-hex-input" placeholder="#1a1a2e" style="margin:0;flex:1" />
+            <button class="modal-confirm-btn" id="bg-hex-apply" style="width:auto;padding:9px 14px;white-space:nowrap">Apply</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FONT PANEL -->
+  <div class="modal-overlay hidden" id="panel-font">
+    <div class="modal modal-wide">
+      <button class="modal-close" id="close-panel-font">✕</button>
+      <h2 class="modal-title">Font Style</h2>
+      <div class="modal-divider"></div>
+      <div>
+        <p class="font-embed-hint" style="margin-bottom:6px">Embed any Google Font by name — it'll be added to your list.</p>
+        <div class="font-embed-row">
+          <input type="text" class="modal-input" id="font-embed-input" placeholder="e.g. Space Mono, Bebas Neue…" />
+          <button class="font-embed-btn" id="font-embed-btn">Add Font</button>
+        </div>
+        <p class="font-embed-hint" id="font-embed-status" style="margin-top:5px;min-height:14px;color:var(--subtext)"></p>
+      </div>
+      <div class="modal-divider"></div>
+      <div class="font-options" id="font-options">
+        <button class="font-opt" data-font="'Nunito', sans-serif" style="font-family:'Nunito',sans-serif">Nunito</button>
+        <button class="font-opt" data-font="'Roboto', sans-serif" style="font-family:'Roboto',sans-serif">Roboto</button>
+        <button class="font-opt" data-font="'Open Sans', sans-serif" style="font-family:'Open Sans',sans-serif">Open Sans</button>
+        <button class="font-opt" data-font="'Lato', sans-serif" style="font-family:'Lato',sans-serif">Lato</button>
+        <button class="font-opt" data-font="'Montserrat', sans-serif" style="font-family:'Montserrat',sans-serif">Montserrat</button>
+        <button class="font-opt" data-font="'Poppins', sans-serif" style="font-family:'Poppins',sans-serif">Poppins</button>
+        <button class="font-opt" data-font="'Raleway', sans-serif" style="font-family:'Raleway',sans-serif">Raleway</button>
+        <button class="font-opt" data-font="'Oswald', sans-serif" style="font-family:'Oswald',sans-serif">Oswald</button>
+        <button class="font-opt" data-font="'Merriweather', serif" style="font-family:'Merriweather',serif">Merriweather</button>
+        <button class="font-opt" data-font="'Playfair Display', serif" style="font-family:'Playfair Display',serif">Playfair Display</button>
+        <button class="font-opt" data-font="'Source Sans 3', sans-serif" style="font-family:'Source Sans 3',sans-serif">Source Sans 3</button>
+        <button class="font-opt" data-font="'Ubuntu', sans-serif" style="font-family:'Ubuntu',sans-serif">Ubuntu</button>
+        <button class="font-opt" data-font="'PT Sans', sans-serif" style="font-family:'PT Sans',sans-serif">PT Sans</button>
+        <button class="font-opt" data-font="'Fira Sans', sans-serif" style="font-family:'Fira Sans',sans-serif">Fira Sans</button>
+        <button class="font-opt" data-font="'Noto Sans', sans-serif" style="font-family:'Noto Sans',sans-serif">Noto Sans</button>
+        <button class="font-opt" data-font="'DM Sans', sans-serif" style="font-family:'DM Sans',sans-serif">DM Sans</button>
+        <button class="font-opt" data-font="'Inconsolata', monospace" style="font-family:'Inconsolata',monospace">Inconsolata</button>
+        <button class="font-opt" data-font="'Fira Code', monospace" style="font-family:'Fira Code',monospace">Fira Code <span style="font-size:10px;opacity:0.5;margin-left:4px">code</span></button>
+        <button class="font-opt" data-font="'JetBrains Mono', monospace" style="font-family:'JetBrains Mono',monospace">JetBrains Mono <span style="font-size:10px;opacity:0.5;margin-left:4px">code</span></button>
+        <button class="font-opt" data-font="'Source Code Pro', monospace" style="font-family:'Source Code Pro',monospace">Source Code Pro <span style="font-size:10px;opacity:0.5;margin-left:4px">code</span></button>
+        <button class="font-opt" data-font="'Georgia', serif" style="font-family:Georgia,serif">Georgia</button>
+        <button class="font-opt" data-font="'Courier New', monospace" style="font-family:'Courier New',monospace">Courier New</button>
+        <button class="font-opt" data-font="'Trebuchet MS', sans-serif" style="font-family:'Trebuchet MS',sans-serif">Trebuchet MS</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- COLOR PANEL -->
+  <div class="modal-overlay hidden" id="panel-color">
+    <div class="modal modal-wide">
+      <button class="modal-close" id="close-panel-color">✕</button>
+      <h2 class="modal-title">Colors</h2>
+      <div class="modal-divider"></div>
+      <div class="tab-row" id="color-tab-row">
+        <button class="tab-btn active" data-tab="color-accent-tab" data-tabgroup="color">Accent Color</button>
+        <button class="tab-btn" data-tab="color-modal-tab" data-tabgroup="color">Modal Color</button>
+      </div>
+      <div id="color-accent-tab" class="tab-content">
+        <div class="color-swatches" id="color-swatches">
+          <div class="swatch" data-color="#ffffff" style="background:#ffffff"></div>
+          <div class="swatch" data-color="#e2e8f0" style="background:#e2e8f0"></div>
+          <div class="swatch" data-color="#94a3b8" style="background:#94a3b8"></div>
+          <div class="swatch" data-color="#475569" style="background:#475569"></div>
+          <div class="swatch" data-color="#1e293b" style="background:#1e293b;border:1.5px solid rgba(255,255,255,0.15)"></div>
+          <div class="swatch" data-color="#000000" style="background:#000000;border:1.5px solid rgba(255,255,255,0.2)"></div>
+          <div class="swatch" data-color="#f59e0b" style="background:#f59e0b"></div>
+          <div class="swatch" data-color="#ea580c" style="background:#ea580c"></div>
+          <div class="swatch" data-color="#dc2626" style="background:#dc2626"></div>
+          <div class="swatch" data-color="#b91c1c" style="background:#b91c1c"></div>
+          <div class="swatch" data-color="#ff6b6b" style="background:#ff6b6b"></div>
+          <div class="swatch" data-color="#fb7185" style="background:#fb7185"></div>
+          <div class="swatch" data-color="#f43f5e" style="background:#f43f5e"></div>
+          <div class="swatch" data-color="#e11d48" style="background:#e11d48"></div>
+          <div class="swatch" data-color="#db2777" style="background:#db2777"></div>
+          <div class="swatch" data-color="#c026d3" style="background:#c026d3"></div>
+          <div class="swatch" data-color="#16a34a" style="background:#16a34a"></div>
+          <div class="swatch" data-color="#4ade80" style="background:#4ade80"></div>
+          <div class="swatch" data-color="#059669" style="background:#059669"></div>
+          <div class="swatch" data-color="#0d9488" style="background:#0d9488"></div>
+          <div class="swatch" data-color="#22d3ee" style="background:#22d3ee"></div>
+          <div class="swatch" data-color="#00d4ff" style="background:#00d4ff"></div>
+          <div class="swatch" data-color="#38bdf8" style="background:#38bdf8"></div>
+          <div class="swatch" data-color="#7dd3fc" style="background:#7dd3fc"></div>
+          <div class="swatch" data-color="#2563eb" style="background:#2563eb"></div>
+          <div class="swatch" data-color="#4f46e5" style="background:#4f46e5"></div>
+          <div class="swatch" data-color="#7c3aed" style="background:#7c3aed"></div>
+          <div class="swatch" data-color="#9333ea" style="background:#9333ea"></div>
+          <div class="swatch" data-color="#c4b5fd" style="background:#c4b5fd"></div>
+          <div class="swatch" data-color="#fda4af" style="background:#fda4af"></div>
+          <div class="swatch" data-color="#a3e635" style="background:#a3e635"></div>
+          <div class="swatch" data-color="#fde047" style="background:#fde047"></div>
+        </div>
+        <div class="hex-input-wrap">
+          <label style="font-size:11px;opacity:0.6;display:block;margin-bottom:6px">Custom hex color</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <div id="accent-hex-preview" style="width:36px;height:36px;border-radius:8px;background:var(--accent);border:1.5px solid rgba(255,255,255,0.2);flex-shrink:0"></div>
+            <input type="text" class="modal-input" id="accent-hex-input" placeholder="#ffffff" style="margin:0;flex:1" />
+            <button class="modal-confirm-btn" id="accent-hex-apply" style="width:auto;padding:9px 14px;white-space:nowrap">Apply</button>
+          </div>
+        </div>
+      </div>
+      <div id="color-modal-tab" class="tab-content hidden">
+        <p style="font-size:11px;opacity:0.55;line-height:1.5;margin-bottom:2px;">
+          Choose the color scheme for all modals and panels — independent of your background.
+        </p>
+        <div class="modal-color-swatches" id="modal-color-swatches">
+          <div class="modal-swatch" data-modal-color="rgba(255,255,255,0.97)"   data-preview="#ffffff" style="background:#ffffff"></div>
+          <div class="modal-swatch" data-modal-color="rgba(226,232,240,0.98)"   data-preview="#e2e8f0" style="background:#e2e8f0"></div>
+          <div class="modal-swatch" data-modal-color="rgba(148,163,184,0.97)"   data-preview="#94a3b8" style="background:#94a3b8"></div>
+          <div class="modal-swatch" data-modal-color="rgba(71,85,105,0.97)"     data-preview="#475569" style="background:#475569"></div>
+          <div class="modal-swatch" data-modal-color="rgba(30,41,59,0.97)"      data-preview="#1e293b" style="background:#1e293b"></div>
+          <div class="modal-swatch" data-modal-color="rgba(0,0,0,0.97)"         data-preview="#000000" style="background:#000000;border:1.5px solid rgba(255,255,255,0.2)"></div>
+          <div class="modal-swatch" data-modal-color="rgba(245,158,11,0.97)"    data-preview="#f59e0b" style="background:#f59e0b"></div>
+          <div class="modal-swatch" data-modal-color="rgba(234,88,12,0.97)"     data-preview="#ea580c" style="background:#ea580c"></div>
+          <div class="modal-swatch" data-modal-color="rgba(220,38,38,0.97)"     data-preview="#dc2626" style="background:#dc2626"></div>
+          <div class="modal-swatch" data-modal-color="rgba(185,28,28,0.97)"     data-preview="#b91c1c" style="background:#b91c1c"></div>
+          <div class="modal-swatch" data-modal-color="rgba(255,107,107,0.97)"   data-preview="#ff6b6b" style="background:#ff6b6b"></div>
+          <div class="modal-swatch" data-modal-color="rgba(251,113,133,0.97)"   data-preview="#fb7185" style="background:#fb7185"></div>
+          <div class="modal-swatch" data-modal-color="rgba(244,63,94,0.97)"     data-preview="#f43f5e" style="background:#f43f5e"></div>
+          <div class="modal-swatch" data-modal-color="rgba(225,29,72,0.97)"     data-preview="#e11d48" style="background:#e11d48"></div>
+          <div class="modal-swatch" data-modal-color="rgba(219,39,119,0.97)"    data-preview="#db2777" style="background:#db2777"></div>
+          <div class="modal-swatch" data-modal-color="rgba(192,38,211,0.97)"    data-preview="#c026d3" style="background:#c026d3"></div>
+          <div class="modal-swatch" data-modal-color="rgba(22,163,74,0.97)"     data-preview="#16a34a" style="background:#16a34a"></div>
+          <div class="modal-swatch" data-modal-color="rgba(74,222,128,0.97)"    data-preview="#4ade80" style="background:#4ade80"></div>
+          <div class="modal-swatch" data-modal-color="rgba(5,150,105,0.97)"     data-preview="#059669" style="background:#059669"></div>
+          <div class="modal-swatch" data-modal-color="rgba(13,148,136,0.97)"    data-preview="#0d9488" style="background:#0d9488"></div>
+          <div class="modal-swatch" data-modal-color="rgba(34,211,238,0.97)"    data-preview="#22d3ee" style="background:#22d3ee"></div>
+          <div class="modal-swatch" data-modal-color="rgba(0,212,255,0.97)"     data-preview="#00d4ff" style="background:#00d4ff"></div>
+          <div class="modal-swatch" data-modal-color="rgba(56,189,248,0.97)"    data-preview="#38bdf8" style="background:#38bdf8"></div>
+          <div class="modal-swatch" data-modal-color="rgba(125,211,252,0.97)"   data-preview="#7dd3fc" style="background:#7dd3fc"></div>
+          <div class="modal-swatch" data-modal-color="rgba(37,99,235,0.97)"     data-preview="#2563eb" style="background:#2563eb"></div>
+          <div class="modal-swatch" data-modal-color="rgba(79,70,229,0.97)"     data-preview="#4f46e5" style="background:#4f46e5"></div>
+          <div class="modal-swatch" data-modal-color="rgba(124,58,237,0.97)"    data-preview="#7c3aed" style="background:#7c3aed"></div>
+          <div class="modal-swatch" data-modal-color="rgba(147,51,234,0.97)"    data-preview="#9333ea" style="background:#9333ea"></div>
+          <div class="modal-swatch" data-modal-color="rgba(196,181,253,0.97)"   data-preview="#c4b5fd" style="background:#c4b5fd"></div>
+          <div class="modal-swatch" data-modal-color="rgba(253,164,175,0.97)"   data-preview="#fda4af" style="background:#fda4af"></div>
+          <div class="modal-swatch" data-modal-color="rgba(163,230,53,0.97)"    data-preview="#a3e635" style="background:#a3e635"></div>
+          <div class="modal-swatch" data-modal-color="rgba(253,224,71,0.97)"    data-preview="#fde047" style="background:#fde047"></div>
+        </div>
+        <div class="hex-input-wrap" style="margin-top:4px">
+          <label style="font-size:11px;opacity:0.6;display:block;margin-bottom:6px">Custom hex color</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <div id="modal-hex-preview" style="width:36px;height:36px;border-radius:8px;background:#121422;border:1.5px solid rgba(255,255,255,0.2);flex-shrink:0"></div>
+            <input type="text" class="modal-input" id="modal-hex-input" placeholder="#121422" style="margin:0;flex:1" />
+            <button class="modal-confirm-btn" id="modal-hex-apply" style="width:auto;padding:9px 14px;white-space:nowrap">Apply</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SHORTCUTS MODAL -->
+  <div class="modal-overlay hidden" id="modal-shortcuts">
+    <div class="modal modal-wide">
+      <button class="modal-close" id="close-shortcuts">✕</button>
+      <h2 class="modal-title">Keyboard Shortcuts</h2>
+      <div class="modal-divider"></div>
+
+      <div style="font-size:12px;opacity:0.75;line-height:1.7;margin-bottom:14px;font-family:var(--font);text-align:left;">
+        <p style="margin:0 0 8px;">BetterMarks shortcuts work directly across Nimble. To change them:</p>
+        <ol style="margin:0;padding-left:18px;">
+          <li>Click a shortcut below and press your preferred key combo</li>
+          <li>Press <kbd style="background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.18);border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">Enter</kbd> to confirm and apply immediately</li>
+          <li>Press <kbd style="background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.18);border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">Esc</kbd> to cancel recording</li>
+        </ol>
+      </div>
+
+      <button type="button" id="reset-shortcuts-btn" style="display:block;width:100%;text-align:center;font-size:11px;font-family:var(--font);color:var(--accent);opacity:0.85;margin-bottom:14px;padding:8px 12px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);cursor:pointer;transition:background 0.2s,border-color 0.2s;">
+        Reset shortcuts to defaults
+      </button>
+
+      <div class="modal-divider"></div>
+
+      <div class="shortcuts-list" id="shortcuts-list">
+        <div class="shortcut-row" data-action="trigger_bookmark">
+          <div class="shortcut-info">
+            <span class="shortcut-label">Save bookmark</span>
+            <span class="shortcut-desc">Instantly save the current tab to a category</span>
+          </div>
+          <span class="shortcut-keys" id="shortcut-keys-trigger_bookmark">Ctrl+Shift+S</span>
+        </div>
+        <div class="shortcut-row" data-action="_execute_action">
+          <div class="shortcut-info">
+            <span class="shortcut-label">Open BetterMarks</span>
+            <span class="shortcut-desc">Toggle the BetterMarks popup overlay</span>
+          </div>
+          <span class="shortcut-keys" id="shortcut-keys-_execute_action">Ctrl+Shift+B</span>
+        </div>
+        <div class="shortcut-row" data-action="bookmark_all_tabs">
+          <div class="shortcut-info">
+            <span class="shortcut-label">Bookmark all tabs</span>
+            <span class="shortcut-desc">Save every open tab into a new category</span>
+          </div>
+          <span class="shortcut-keys" id="shortcut-keys-bookmark_all_tabs">Ctrl+Shift+A</span>
+        </div>
+      </div>
+
+      <p id="shortcut-hint" style="font-size:10px;opacity:0.4;text-align:center;font-family:var(--font);margin-top:10px;line-height:1.5;">
+        Changes take effect immediately across all Nimble windows.
+      </p>
+    </div>
+  </div>
+
+  <!-- BACKGROUND CROP MODAL -->
+  <div class="modal-overlay hidden" id="modal-bg-crop">
+    <div class="modal modal-crop">
+      <button class="modal-close" id="close-bg-crop">✕</button>
+      <h2 class="modal-title" id="bg-crop-title">Crop Background</h2>
+      <p class="crop-hint">Drag to reposition · scroll to zoom</p>
+      <div class="crop-stage">
+        <div class="crop-frame" id="bg-crop-frame">
+          <img id="bg-crop-image" alt="" draggable="false">
+        </div>
+      </div>
+      <div class="crop-actions">
+        <button type="button" class="crop-btn-cancel" id="bg-crop-cancel">Cancel</button>
+        <button type="button" class="modal-confirm-btn crop-btn-confirm" id="bg-crop-confirm">Use This</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./popup.ts"></script>
+</body>
+</html>

@@ -742,7 +742,9 @@ pub mod linux {
         };
         let span = match timespan_secs {
             None => glib::TimeSpan::from_seconds(0),
-            Some(secs) => glib::TimeSpan::from_seconds(secs.min(i64::MAX as u64 / 1_000_000) as i64),
+            Some(secs) => {
+                glib::TimeSpan::from_seconds(secs.min(i64::MAX as u64 / 1_000_000) as i64)
+            }
         };
         wait_for_data_manager_op(|cb| {
             dm.clear(types, span, None::<&gio::Cancellable>, cb);
@@ -770,7 +772,11 @@ pub mod linux {
         context: &WebContext,
         url: &str,
         host: &str,
-    ) -> (Vec<crate::site_permissions::SiteCookieInfo>, u64, Vec<String>) {
+    ) -> (
+        Vec<crate::site_permissions::SiteCookieInfo>,
+        u64,
+        Vec<String>,
+    ) {
         use crate::site_permissions::{SiteCookieInfo, host_matches_site_domain};
 
         let Some(dm) = context.website_data_manager() else {

@@ -84,6 +84,7 @@ export interface TaskManagerProcessEntry {
   label: string;
   memoryBytes: number;
   cpuPercent: number;
+  threads: number;
 }
 
 export interface TaskManagerTabEntry {
@@ -92,15 +93,20 @@ export interface TaskManagerTabEntry {
   title: string;
   url: string;
   pageKind: string;
+  faviconDataUrl: string | null;
   isActive: boolean;
   isSleeping: boolean;
   isPlayingAudio: boolean;
+  isMuted: boolean;
+  isPinned: boolean;
   canEndProcess: boolean;
 }
 
 export interface TaskManagerSnapshot {
   totalMemoryBytes: number;
+  systemMemoryBytes: number;
   totalCpuPercent: number;
+  cpuCores: number;
   processes: TaskManagerProcessEntry[];
   tabs: TaskManagerTabEntry[];
 }

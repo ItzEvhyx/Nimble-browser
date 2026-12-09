@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ext-bettermarks-export-json"
+description = "Enables the ext_bettermarks_export_json command without any pre-configured scope."
+commands.allow = ["ext_bettermarks_export_json"]
+
+[[permission]]
+identifier = "deny-ext-bettermarks-export-json"
+description = "Denies the ext_bettermarks_export_json command without any pre-configured scope."
+commands.deny = ["ext_bettermarks_export_json"]

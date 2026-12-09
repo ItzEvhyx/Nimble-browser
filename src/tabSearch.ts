@@ -3,10 +3,45 @@ import type { BrowserTab, ClosedTabSummary, ShellSnapshot, TabAction } from "./t
 type TabSearchOptions = {
   state: () => ShellSnapshot | null;
   run: (action: TabAction) => Promise<void>;
+  copyTabQr: (url: string) => Promise<void>;
+  openTabMenu?: (id: number, x: number, y: number) => void;
   syncInput: (immediate?: boolean) => void;
   restoreContentFocus: () => void;
   beforeOpen?: () => void;
 };
+
+function shareableHttpUrl(raw: string | null | undefined): string | null {
+  const candidate = (raw ?? "").trim();
+  if (!/^https?:\/\//i.test(candidate)) return null;
+  try {
+    return new URL(candidate).toString();
+  } catch {
+    return null;
+  }
+}
+
+function buildQrActionButton(
+  url: string | null,
+  titleLabel: string,
+  onCopy: (url: string) => Promise<void>,
+): HTMLButtonElement {
+  const qrBtn = document.createElement("button");
+  qrBtn.type = "button";
+  qrBtn.className = "tab-search-qr";
+  qrBtn.tabIndex = -1;
+  qrBtn.disabled = !url;
+  qrBtn.setAttribute("aria-label", `Turn link into pastable QR for ${titleLabel}`);
+  qrBtn.title = url ? "Turn link into pastable QR" : "QR unavailable for internal pages";
+  qrBtn.innerHTML =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M5 3h3.5a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM15.5 3H19a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2h-3.5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM5 13.5h3.5a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3.5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2Z" clip-rule="evenodd"/><rect x="13.5" y="13.5" width="3.2" height="3.2" rx="1"/><rect x="17.8" y="13.5" width="3.2" height="7.5" rx="1"/><rect x="13.5" y="17.8" width="3.2" height="3.2" rx="1"/></svg>';
+  qrBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (url) {
+      void onCopy(url);
+    }
+  });
+  return qrBtn;
+}
 
 type SearchRowAction =
   | { kind: "open"; id: number }
@@ -200,6 +235,9 @@ export function createTabSearch(options: TabSearchOptions) {
       mainBtn.append(iconTile, meta);
       mainBtn.addEventListener("click", () => activateRow({ kind: "open", id: tab.id }));
 
+      const shareUrl = shareableHttpUrl(tab.committedUrl || tab.url);
+      const qrBtn = buildQrActionButton(shareUrl, tab.title || "tab", options.copyTabQr);
+
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.className = "tab-search-close";
@@ -214,7 +252,12 @@ export function createTabSearch(options: TabSearchOptions) {
       });
 
       row.addEventListener("pointerenter", () => applyHighlight(rowIndex));
-      row.append(mainBtn, closeBtn);
+      row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        options.openTabMenu?.(tab.id, event.clientX, event.clientY);
+      });
+      row.append(mainBtn, qrBtn, closeBtn);
       openList.append(row);
       rowElements.push(row);
       rowActions.push({ kind: "open", id: tab.id });
@@ -258,7 +301,13 @@ export function createTabSearch(options: TabSearchOptions) {
         mainBtn.addEventListener("click", () => activateRow({ kind: "closed", index }));
         row.addEventListener("pointerenter", () => applyHighlight(rowIndex));
 
-        row.append(mainBtn);
+        const closedShareUrl = shareableHttpUrl(item.url);
+        const qrBtn = buildQrActionButton(
+          closedShareUrl,
+          item.title || item.url || "closed tab",
+          options.copyTabQr,
+        );
+        row.append(mainBtn, qrBtn);
         closedList.append(row);
         rowElements.push(row);
         rowActions.push({ kind: "closed", index });
@@ -322,6 +371,9 @@ export function createTabSearch(options: TabSearchOptions) {
     if (event.target === layer) {
       close(true);
     }
+  });
+  layer.addEventListener("contextmenu", (event) => {
+    if (event.target !== input) event.preventDefault();
   });
 
   closedToggle.addEventListener("click", () => {

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use url::Url;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -99,8 +101,172 @@ pub fn is_allowed_shell_navigation(url: &Url, allow_dev_server: bool) -> bool {
     }
 }
 
-pub fn is_allowed_content_navigation(url: &Url) -> bool {
+pub fn is_http_or_https_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
+}
+
+pub fn is_local_html_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("html")
+                || ext.eq_ignore_ascii_case("htm")
+                || ext.eq_ignore_ascii_case("xhtml")
+                || ext.eq_ignore_ascii_case("xht")
+                || ext.eq_ignore_ascii_case("mhtml")
+                || ext.eq_ignore_ascii_case("mht")
+        })
+}
+
+pub fn is_local_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub fn is_local_plain_text_or_code_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "txt"
+                    | "text"
+                    | "md"
+                    | "markdown"
+                    | "json"
+                    | "jsonl"
+                    | "geojson"
+                    | "csv"
+                    | "tsv"
+                    | "css"
+                    | "js"
+                    | "mjs"
+                    | "cjs"
+                    | "ts"
+                    | "tsx"
+                    | "jsx"
+                    | "log"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+                    | "ini"
+                    | "cfg"
+                    | "conf"
+                    | "rs"
+                    | "py"
+                    | "go"
+                    | "java"
+                    | "kt"
+                    | "c"
+                    | "h"
+                    | "cpp"
+                    | "hpp"
+                    | "cc"
+                    | "cs"
+                    | "rb"
+                    | "php"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "sql"
+                    | "dart"
+                    | "swift"
+                    | "vue"
+                    | "svelte"
+            )
+        })
+}
+
+pub fn is_browser_viewable_local_file_path(path: &Path) -> bool {
+    if is_local_html_path(path) || is_local_plain_text_or_code_path(path) {
+        return true;
+    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "svg"
+                    | "svgz"
+                    | "xml"
+                    | "xsl"
+                    | "xslt"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "jpe"
+                    | "jfif"
+                    | "gif"
+                    | "webp"
+                    | "avif"
+                    | "bmp"
+                    | "ico"
+                    | "cur"
+                    | "apng"
+                    | "mp4"
+                    | "m4v"
+                    | "webm"
+                    | "ogv"
+                    | "mov"
+                    | "mp3"
+                    | "wav"
+                    | "ogg"
+                    | "oga"
+                    | "flac"
+                    | "m4a"
+                    | "aac"
+                    | "opus"
+                    | "weba"
+            )
+        })
+}
+
+#[allow(dead_code)]
+pub fn is_allowed_local_html_url(url: &Url) -> bool {
+    url.scheme() == "file"
+        && url
+            .to_file_path()
+            .ok()
+            .is_some_and(|path| is_local_html_path(&path))
+}
+
+pub fn is_allowed_local_file_url(url: &Url) -> bool {
+    url.scheme() == "file"
+        && url.to_file_path().ok().is_some_and(|path| {
+            is_browser_viewable_local_file_path(&path) || is_local_pdf_path(&path)
+        })
+}
+
+pub fn is_allowed_content_navigation(url: &Url) -> bool {
+    is_http_or_https_url(url) || is_allowed_local_file_url(url)
+}
+
+pub fn is_allowed_content_subresource_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if is_allowed_popup_url(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("blob:") {
+        return rest.starts_with("https://") || rest.starts_with("http://");
+    }
+    if let Some(rest) = lower.strip_prefix("data:") {
+        return rest.starts_with("image/")
+            || rest.starts_with("video/")
+            || rest.starts_with("audio/")
+            || rest.starts_with("application/pdf")
+            || rest.starts_with("application/json")
+            || rest.starts_with("application/octet-stream")
+            || rest.starts_with("application/zip")
+            || rest.starts_with("application/xml")
+            || rest.starts_with("text/plain")
+            || rest.starts_with("text/csv")
+            || rest.starts_with("text/xml")
+            || rest.starts_with("text/calendar")
+            || rest.starts_with("text/vcard");
+    }
+    false
 }
 
 pub fn is_allowed_popup_url(raw: &str) -> bool {
@@ -109,7 +275,7 @@ pub fn is_allowed_popup_url(raw: &str) -> bool {
         return true;
     }
     Url::parse(trimmed)
-        .map(|u| is_allowed_content_navigation(&u))
+        .map(|u| is_http_or_https_url(&u))
         .unwrap_or(false)
 }
 
@@ -290,12 +456,37 @@ mod tests {
         assert!(is_allowed_content_navigation(
             &Url::parse("http://127.0.0.1:41234/").unwrap()
         ));
+        assert!(is_allowed_content_navigation(
+            &Url::parse("file:///home/user/project/index.html").unwrap()
+        ));
+        assert!(is_allowed_content_navigation(
+            &Url::parse("file:///home/user/page.HTM").unwrap()
+        ));
         assert!(!is_allowed_content_navigation(
             &Url::parse("tauri://localhost/index.html").unwrap()
         ));
         assert!(!is_allowed_content_navigation(
             &Url::parse("file:///etc/hosts").unwrap()
         ));
+        assert!(is_allowed_content_navigation(
+            &Url::parse("file:///home/user/photo.png").unwrap()
+        ));
+        assert!(is_allowed_content_navigation(
+            &Url::parse("file:///home/user/video.mp4").unwrap()
+        ));
+        assert!(is_allowed_content_navigation(
+            &Url::parse("file:///home/user/report.pdf").unwrap()
+        ));
+        assert!(is_allowed_content_subresource_url(
+            "blob:https://www.canva.com/1234-5678"
+        ));
+        assert!(is_allowed_content_subresource_url(
+            "data:image/png;base64,iVBORw0KGgo="
+        ));
+        assert!(!is_allowed_content_subresource_url(
+            "data:text/html,<script>alert(1)</script>"
+        ));
+        assert!(!is_allowed_popup_url("file:///home/user/index.html"));
     }
 
     #[test]

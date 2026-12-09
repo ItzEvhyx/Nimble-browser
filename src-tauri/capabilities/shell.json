@@ -87,6 +87,16 @@
     "allow-respond-save-password-prompt",
     "allow-autofill-active-tab",
     "allow-translate-text",
-    "allow-copy-plain-text"
+    "allow-copy-plain-text",
+    "allow-ext-bettermarks-load-state",
+    "allow-ext-bettermarks-save-state",
+    "allow-ext-bettermarks-save-bg",
+    "allow-ext-bettermarks-delete-bg",
+    "allow-ext-bettermarks-get-bg",
+    "allow-ext-bettermarks-import-remote-bg",
+    "allow-ext-bettermarks-get-favicon",
+    "allow-ext-bettermarks-export-json",
+    "allow-ext-bettermarks-import-json",
+    "allow-ext-bettermarks-open-urls"
   ]
 }

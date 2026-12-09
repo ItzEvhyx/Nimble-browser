@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -449,6 +449,14 @@ impl DownloadStore {
                 .as_deref()
                 .is_some_and(|dest| Path::new(dest) == path)
         })
+    }
+
+    pub fn active_destinations(&self) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .filter(|item| item.status == DownloadStatus::InProgress)
+            .filter_map(|item| item.destination.as_deref().map(PathBuf::from))
+            .collect()
     }
 
     pub fn items(&self) -> Vec<DownloadRecord> {

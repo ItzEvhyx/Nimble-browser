@@ -160,7 +160,9 @@ pub fn set_nimble_as_default_browser() -> Result<DefaultBrowserStatus, String> {
         let desktop_path = apps_dir.join("nimble.desktop");
         let needs_write = match fs::read_to_string(&desktop_path) {
             Ok(existing) => {
-                !existing.contains("MimeType=") || existing.contains("__NIMBLE_BIN__")
+                !existing.contains("MimeType=")
+                    || !existing.contains("application/pdf")
+                    || existing.contains("__NIMBLE_BIN__")
             }
             Err(_) => true,
         };
@@ -218,11 +220,15 @@ mod tests {
         assert!(BUNDLED_DESKTOP_TEMPLATE.contains("x-scheme-handler/http"));
         assert!(BUNDLED_DESKTOP_TEMPLATE.contains("x-scheme-handler/https"));
         assert!(BUNDLED_DESKTOP_TEMPLATE.contains("text/html"));
+        assert!(BUNDLED_DESKTOP_TEMPLATE.contains("application/pdf"));
     }
 
     #[test]
     fn spellcheck_detection_completes_without_panicking() {
         let status = detect_spellcheck_status();
-        assert_eq!(status.available, !status.available_languages.is_empty() || cfg!(not(target_os = "linux")));
+        assert_eq!(
+            status.available,
+            !status.available_languages.is_empty() || cfg!(not(target_os = "linux"))
+        );
     }
 }

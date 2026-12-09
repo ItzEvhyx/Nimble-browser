@@ -1,7 +1,12 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use url::{Host, Url, form_urlencoded};
+
+use crate::security::{
+    is_allowed_local_file_url, is_browser_viewable_local_file_path, is_local_pdf_path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -94,7 +99,26 @@ pub fn parse_address_bar_input(
             return Ok(ResolvedInput::Url(parsed));
         }
 
+        if lower == "file" {
+            let parsed = Url::parse(trimmed)
+                .map_err(|err| AddressParseError::InvalidUrl(err.to_string()))?;
+            if is_allowed_local_file_url(&parsed) {
+                return Ok(ResolvedInput::Url(parsed));
+            }
+            return Err(AddressParseError::UnsupportedScheme(lower));
+        }
+
         return Err(AddressParseError::UnsupportedScheme(lower));
+    }
+
+    if trimmed.starts_with('/') {
+        let local_path = Path::new(trimmed);
+        if is_browser_viewable_local_file_path(local_path) || is_local_pdf_path(local_path) {
+            let parsed = Url::from_file_path(trimmed).map_err(|()| {
+                AddressParseError::InvalidUrl("invalid local file path".to_string())
+            })?;
+            return Ok(ResolvedInput::Url(parsed));
+        }
     }
 
     if trimmed.chars().any(char::is_whitespace) {
@@ -322,6 +346,7 @@ pub fn classify_url_security(url_str: &str) -> ConnectionSecurity {
                 ConnectionSecurity::Insecure
             }
         }
+        "file" => ConnectionSecurity::Local,
         _ => ConnectionSecurity::Neutral,
     }
 }
@@ -750,6 +775,28 @@ mod tests {
         assert_eq!(
             classify_url_security("http://example.com/"),
             ConnectionSecurity::Insecure
+        );
+        assert_eq!(
+            classify_url_security("file:///home/user/project/index.html"),
+            ConnectionSecurity::Local
+        );
+
+        let local_html = parse_address_bar_input(
+            "file:///home/user/project/index.html",
+            SearchProvider::Google,
+        )
+        .unwrap();
+        assert_eq!(
+            local_html.url().as_str(),
+            "file:///home/user/project/index.html"
+        );
+
+        let bare_html_path =
+            parse_address_bar_input("/home/user/My Project/demo.htm", SearchProvider::Google)
+                .unwrap();
+        assert_eq!(
+            bare_html_path.url().as_str(),
+            "file:///home/user/My%20Project/demo.htm"
         );
     }
 

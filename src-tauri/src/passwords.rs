@@ -86,7 +86,13 @@ fn generate_random_hex_key() -> Result<String, String> {
 
 fn try_keyring_lookup() -> Option<String> {
     let out = Command::new("secret-tool")
-        .args(["lookup", "service", KEYRING_SERVICE, "account", KEYRING_ACCOUNT])
+        .args([
+            "lookup",
+            "service",
+            KEYRING_SERVICE,
+            "account",
+            KEYRING_ACCOUNT,
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -197,7 +203,9 @@ fn openssl_decrypt(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>, Strin
         .wait_with_output()
         .map_err(|err| format!("openssl decryption failed: {err}"))?;
     if !output.status.success() {
-        return Err("Could not decrypt password vault (wrong keyring key or corrupted file)".into());
+        return Err(
+            "Could not decrypt password vault (wrong keyring key or corrupted file)".into(),
+        );
     }
     Ok(output.stdout)
 }
@@ -245,10 +253,8 @@ impl PasswordVault {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(
-                    &self.fallback_key_path,
-                    fs::Permissions::from_mode(0o600),
-                );
+                let _ =
+                    fs::set_permissions(&self.fallback_key_path, fs::Permissions::from_mode(0o600));
             }
         }
         self.master_key = Some(generated.clone());
@@ -329,7 +335,11 @@ impl PasswordVault {
                 updated_at_ms: l.updated_at_ms,
             })
             .collect();
-        out.sort_by(|a, b| a.origin.cmp(&b.origin).then_with(|| a.username.cmp(&b.username)));
+        out.sort_by(|a, b| {
+            a.origin
+                .cmp(&b.origin)
+                .then_with(|| a.username.cmp(&b.username))
+        });
         out
     }
 

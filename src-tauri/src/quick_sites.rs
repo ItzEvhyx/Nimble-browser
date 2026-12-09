@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -11,6 +12,62 @@ pub const MAX_QUICK_SITES: usize = 6;
 const MAX_TRACKED_SITES: usize = 48;
 const QUICK_SITES_VERSION: u32 = 1;
 const VISIT_DEBOUNCE_MS: u64 = 30_000;
+pub const MAX_FAVICON_DATA_URL_BYTES: usize = 128 * 1024;
+pub const HIGH_RES_ICON_MIN_PX: u32 = 64;
+
+pub fn is_valid_favicon_data_url(raw: &str) -> bool {
+    raw.len() <= MAX_FAVICON_DATA_URL_BYTES
+        && (raw.starts_with("data:image/png;base64,")
+            || raw.starts_with("data:image/webp;base64,")
+            || raw.starts_with("data:image/svg+xml;base64,"))
+}
+
+pub fn favicon_pixel_size(data_url: &str) -> u32 {
+    if data_url.starts_with("data:image/svg+xml;base64,") {
+        return 512;
+    }
+    if let Some(b64) = data_url.strip_prefix("data:image/png;base64,") {
+        let prefix_len = b64.len().min(48);
+        let prefix = &b64[..prefix_len - (prefix_len % 4)];
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(prefix)
+            && bytes.len() >= 24
+            && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+            && &bytes[12..16] == b"IHDR"
+        {
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            return w.max(h);
+        }
+        return 16;
+    }
+    if data_url.starts_with("data:image/webp;base64,") {
+        return 96;
+    }
+    0
+}
+
+pub fn should_replace_favicon(existing: Option<&str>, incoming: &str) -> bool {
+    if !is_valid_favicon_data_url(incoming) {
+        return false;
+    }
+    let Some(prev) = existing else {
+        return true;
+    };
+    if prev == incoming {
+        return false;
+    }
+    let prev_px = favicon_pixel_size(prev);
+    let next_px = favicon_pixel_size(incoming);
+    if prev_px >= HIGH_RES_ICON_MIN_PX && next_px < prev_px {
+        return false;
+    }
+    next_px >= prev_px || prev_px < HIGH_RES_ICON_MIN_PX
+}
+
+pub fn canonical_origin_for_url(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    canonical_origin(&parsed)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -181,7 +238,7 @@ impl QuickSiteStore {
             site.favicon_data_url = site
                 .favicon_data_url
                 .take()
-                .filter(|s| s.starts_with("data:image/png;base64,") && s.len() <= 32 * 1024);
+                .filter(|s| is_valid_favicon_data_url(s));
 
             if let Some(existing) = store.sites.iter_mut().find(|s| s.origin == canon_origin) {
                 existing.visit_count = existing.visit_count.saturating_add(site.visit_count);
@@ -192,7 +249,9 @@ impl QuickSiteStore {
                     }
                     existing.url = site.url;
                 }
-                if existing.favicon_data_url.is_none() && site.favicon_data_url.is_some() {
+                if let Some(ref fav) = site.favicon_data_url
+                    && should_replace_favicon(existing.favicon_data_url.as_deref(), fav)
+                {
                     existing.favicon_data_url = site.favicon_data_url;
                 }
             } else {
@@ -244,8 +303,7 @@ impl QuickSiteStore {
 
         let label = clean_site_label(&parsed, raw_title);
         let root_url = raw_root_url(&parsed).unwrap_or_else(|| format!("{origin}/"));
-        let sanitized_fav = favicon_data_url
-            .filter(|s| s.starts_with("data:image/png;base64,") && s.len() <= 32 * 1024);
+        let sanitized_fav = favicon_data_url.filter(|s| is_valid_favicon_data_url(s));
 
         if let Some(existing) = self.sites.iter_mut().find(|s| s.origin == origin) {
             let mut changed = false;
@@ -258,7 +316,9 @@ impl QuickSiteStore {
                 existing.title = label;
                 changed = true;
             }
-            if sanitized_fav.is_some() && existing.favicon_data_url != sanitized_fav {
+            if let Some(ref fav) = sanitized_fav
+                && should_replace_favicon(existing.favicon_data_url.as_deref(), fav)
+            {
                 existing.favicon_data_url = sanitized_fav;
                 changed = true;
             }
@@ -278,9 +338,7 @@ impl QuickSiteStore {
     }
 
     pub fn update_favicon(&mut self, raw_url: &str, favicon_data_url: &str) -> bool {
-        if !favicon_data_url.starts_with("data:image/png;base64,")
-            || favicon_data_url.len() > 32 * 1024
-        {
+        if !is_valid_favicon_data_url(favicon_data_url) {
             return false;
         }
         let Ok(parsed) = Url::parse(raw_url.trim()) else {
@@ -289,14 +347,46 @@ impl QuickSiteStore {
         let Some(origin) = canonical_origin(&parsed) else {
             return false;
         };
+        self.update_favicon_for_origin(&origin, favicon_data_url)
+    }
+
+    pub fn update_favicon_for_origin(&mut self, origin: &str, favicon_data_url: &str) -> bool {
+        if !is_valid_favicon_data_url(favicon_data_url) {
+            return false;
+        }
         let Some(existing) = self.sites.iter_mut().find(|s| s.origin == origin) else {
             return false;
         };
-        if existing.favicon_data_url.as_deref() == Some(favicon_data_url) {
+        if !should_replace_favicon(existing.favicon_data_url.as_deref(), favicon_data_url) {
             return false;
         }
         existing.favicon_data_url = Some(favicon_data_url.to_string());
         true
+    }
+
+    pub fn needs_high_res_icon(&self, raw_url: &str) -> Option<(String, String)> {
+        let origin = canonical_origin_for_url(raw_url)?;
+        let site = self.sites.iter().find(|s| s.origin == origin)?;
+        let px = site
+            .favicon_data_url
+            .as_deref()
+            .map(favicon_pixel_size)
+            .unwrap_or(0);
+        (px < HIGH_RES_ICON_MIN_PX).then(|| (site.origin.clone(), site.url.clone()))
+    }
+
+    pub fn origins_needing_high_res_icons(&self) -> Vec<(String, String)> {
+        self.top_sites()
+            .into_iter()
+            .filter(|s| {
+                s.favicon_data_url
+                    .as_deref()
+                    .map(favicon_pixel_size)
+                    .unwrap_or(0)
+                    < HIGH_RES_ICON_MIN_PX
+            })
+            .map(|s| (s.origin, s.url))
+            .collect()
     }
 
     pub fn remove_origin(&mut self, origin: &str) -> bool {
@@ -425,5 +515,47 @@ mod tests {
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].origin, "https://pinterest.com");
         assert_eq!(top[0].visit_count, 2);
+    }
+
+    #[test]
+    fn preserves_high_res_icons_and_rejects_low_res_downgrades() {
+        fn fake_png_data_url(width: u32, height: u32) -> String {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            raw.extend_from_slice(&13u32.to_be_bytes());
+            raw.extend_from_slice(b"IHDR");
+            raw.extend_from_slice(&width.to_be_bytes());
+            raw.extend_from_slice(&height.to_be_bytes());
+            raw.extend_from_slice(&[8, 6, 0, 0, 0]);
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(raw)
+            )
+        }
+
+        let small = fake_png_data_url(24, 24);
+        let large = fake_png_data_url(128, 128);
+        assert_eq!(favicon_pixel_size(&small), 24);
+        assert_eq!(favicon_pixel_size(&large), 128);
+
+        let mut store = QuickSiteStore::default();
+        store.record_visit(
+            "https://github.com/",
+            "GitHub",
+            Some(small.clone()),
+            100_000,
+        );
+        assert_eq!(store.origins_needing_high_res_icons().len(), 1);
+
+        // Upgrading from 24px to 128px succeeds.
+        assert!(store.update_favicon_for_origin("https://github.com", &large));
+        assert!(store.origins_needing_high_res_icons().is_empty());
+
+        // Subsequent 24px WebKit favicon must NOT overwrite the crisp 128px icon.
+        assert!(!store.update_favicon("https://github.com/explore", &small));
+        assert_eq!(
+            store.top_sites()[0].favicon_data_url.as_deref(),
+            Some(large.as_str())
+        );
     }
 }

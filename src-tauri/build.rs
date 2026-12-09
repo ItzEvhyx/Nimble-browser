@@ -20,8 +20,15 @@ fn build_linux_procname_webext() {
     let cflags_str = String::from_utf8_lossy(&cflags_out.stdout);
     let out_so = out_dir.join("libnimble_procname.so");
     let mut cmd = std::process::Command::new("cc");
-    cmd.args(["-shared", "-fPIC", "-O2", "-Wall", "webext/procname.c", "-o"])
-        .arg(&out_so);
+    cmd.args([
+        "-shared",
+        "-fPIC",
+        "-O2",
+        "-Wall",
+        "webext/procname.c",
+        "-o",
+    ])
+    .arg(&out_so);
     for flag in cflags_str.split_whitespace() {
         cmd.arg(flag);
     }
@@ -119,6 +126,16 @@ fn main() {
             "autofill_active_tab",
             "translate_text",
             "copy_plain_text",
+            "ext_bettermarks_load_state",
+            "ext_bettermarks_save_state",
+            "ext_bettermarks_save_bg",
+            "ext_bettermarks_delete_bg",
+            "ext_bettermarks_get_bg",
+            "ext_bettermarks_import_remote_bg",
+            "ext_bettermarks_get_favicon",
+            "ext_bettermarks_export_json",
+            "ext_bettermarks_import_json",
+            "ext_bettermarks_open_urls",
         ]));
 
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

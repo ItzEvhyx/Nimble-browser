@@ -1905,9 +1905,9 @@ pub mod linux {
             let ptr = manager.as_ptr() as usize;
 
             let already_synced = APPLIED_STATE.with(|map| {
-                map.borrow()
-                    .get(&ptr)
-                    .is_some_and(|(prev_cfg, prev_hash)| prev_cfg == config && *prev_hash == custom_hash)
+                map.borrow().get(&ptr).is_some_and(|(prev_cfg, prev_hash)| {
+                    prev_cfg == config && *prev_hash == custom_hash
+                })
             });
             if already_synced {
                 return false;

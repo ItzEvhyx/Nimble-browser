@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod backdrop;
 mod downloads;
+mod extensions;
 mod fixture;
 mod history;
 mod inspector;
@@ -49,6 +50,10 @@ use tauri::{
 use url::Url;
 
 use crate::downloads::{DownloadRecord, DownloadStore, now_epoch_ms};
+use crate::extensions::bettermarks::{
+    BETTERMARKS_EXT_ID, BetterMarksState, BetterMarksStore, ImportedJsonFile, SavedBgAsset,
+    matches_shortcut_combo,
+};
 use crate::fixture::LoopbackFixtureServer;
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::inspector::{
@@ -70,7 +75,8 @@ use crate::passwords::{PasswordVault, PendingSavePasswordPrompt, SavedLoginSumma
 use crate::pinned_projects::{PinnedProject, PinnedProjectStore};
 use crate::preferences::{
     AppearanceMode, DEFAULT_ZOOM_PERCENT, DownloadBehavior, StartupPreference, UserPreferences,
-    UserPreferencesUpdate, ZoomAction, step_zoom, unique_download_path, zoom_level_from_percent,
+    UserPreferencesUpdate, ZoomAction, step_zoom, unique_download_path_excluding,
+    zoom_level_from_percent,
 };
 use crate::qr::{QrDialogState, generate_qr_for_url, suggested_qr_filename};
 use crate::quick_sites::{QuickSiteRecord, QuickSiteStore};
@@ -80,8 +86,9 @@ pub use crate::security::{
     window_label_for_shell,
 };
 use crate::security::{
-    PopupWindowHints, is_allowed_content_navigation, is_allowed_popup_url,
-    is_allowed_shell_navigation, should_open_as_popup_window,
+    PopupWindowHints, is_allowed_content_navigation, is_allowed_content_subresource_url,
+    is_allowed_local_file_url, is_allowed_shell_navigation, is_browser_viewable_local_file_path,
+    is_http_or_https_url, is_local_plain_text_or_code_path, should_open_as_popup_window,
 };
 use crate::session::{
     ClosedTabStack, PersistedSession, PersistedTab, select_replacement_index_after_close,
@@ -251,6 +258,10 @@ thread_local! {
         RefCell::new(HashMap::new());
     static CONFIGURED_CONTEXTS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     static INSPECTOR_OPEN_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static PENDING_USER_LOCAL_HTML_LOAD: RefCell<HashMap<usize, String>> =
+        RefCell::new(HashMap::new());
+    static PENDING_INLINE_PDF_PREVIEWS: RefCell<HashMap<usize, (String, u64, String)>> =
+        RefCell::new(HashMap::new());
     static INSPECTOR_HOOKED_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static INSPECTOR_DETACHING_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static INSPECTOR_FORCE_DETACH_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
@@ -560,6 +571,7 @@ struct BrowserState {
     shields: ShieldsStore,
     site_permissions: SitePermissionsStore,
     passwords: PasswordVault,
+    bettermarks: BetterMarksStore,
     cpu_sampler: CpuSampler,
     windows: HashMap<String, ShellInner>,
 }
@@ -617,6 +629,16 @@ impl BrowserState {
                 .filter(|session| session.id == id)
                 .map(|session| &session.downloads),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn active_download_destinations(&self) -> HashSet<PathBuf> {
+        let mut active: HashSet<PathBuf> =
+            self.downloads.active_destinations().into_iter().collect();
+        if let Some(private) = &self.private_session {
+            active.extend(private.downloads.active_destinations());
+        }
+        active
     }
 
     fn edit_downloads<T>(
@@ -826,6 +848,32 @@ fn download_window(
         .or(Some(first.0))
 }
 
+fn fallback_title_for_url(url: &str) -> String {
+    if let Ok(parsed) = Url::parse(url)
+        && parsed.scheme() == "file"
+        && let Ok(path) = parsed.to_file_path()
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && !name.is_empty()
+    {
+        return name.to_string();
+    }
+    url.to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn load_uri_allowing_local_html(wv: &webkit2gtk::WebView, uri: &str) {
+    use glib::object::ObjectType;
+    use webkit2gtk::WebViewExt;
+
+    if uri.starts_with("file://") {
+        let ptr = wv.as_ptr() as usize;
+        PENDING_USER_LOCAL_HTML_LOAD.with(|map| {
+            map.borrow_mut().insert(ptr, uri.to_string());
+        });
+    }
+    wv.load_uri(uri);
+}
+
 fn is_home_url(home_url: &str, current_url: &str) -> bool {
     current_url.is_empty() || current_url.trim_end_matches('/') == home_url.trim_end_matches('/')
 }
@@ -928,7 +976,8 @@ impl ShellSnapshot {
 }
 
 #[cfg(all(target_os = "linux", nimble_webext_embedded))]
-const PROCNAME_WEBEXT_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libnimble_procname.so"));
+const PROCNAME_WEBEXT_SO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/libnimble_procname.so"));
 
 #[cfg(target_os = "linux")]
 pub fn ensure_procname_webext_so() -> Option<PathBuf> {
@@ -1646,7 +1695,8 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
                 let (req_w, req_h) = view.size_request();
                 let alloc_mismatch = view.is_mapped()
                     && (view.allocated_width() != target_w || view.allocated_height() != target_h);
-                let needs_bounds = changed || req_w != target_w || req_h != target_h || alloc_mismatch;
+                let needs_bounds =
+                    changed || req_w != target_w || req_h != target_h || alloc_mismatch;
                 let was_visible = view.is_visible();
                 view.set_can_focus(true);
                 if needs_bounds {
@@ -2144,10 +2194,7 @@ fn observe_linux_window_allocation(app: &AppHandle, win: &str, window: &tauri::W
     });
 
     gtk_window.connect_window_state_event(move |_widget, event| {
-        if event
-            .changed_mask()
-            .contains(gdk::WindowState::FULLSCREEN)
-        {
+        if event.changed_mask().contains(gdk::WindowState::FULLSCREEN) {
             let is_fs = event
                 .new_window_state()
                 .contains(gdk::WindowState::FULLSCREEN);
@@ -2202,12 +2249,8 @@ fn recompute_layout_and_visibility(
     let vh = inner.snapshot.viewport.height;
     let fullscreen = inner.snapshot.fullscreen;
     let next_topbar = compute_topbar_rect(vw, vh, tools_visible);
-    let base_content = tab_layout::content_rect_for_state(
-        vw,
-        vh,
-        preferences.vertical_tabs,
-        fullscreen,
-    );
+    let base_content =
+        tab_layout::content_rect_for_state(vw, vh, preferences.vertical_tabs, fullscreen);
     let y_shift = if fullscreen { layout::PAGE_TOP } else { 0.0 };
     let place_above_content = |rect: LogicalRect| LogicalRect {
         x: base_content.x + rect.x,
@@ -2361,7 +2404,7 @@ fn recompute_layout_and_visibility(
                     tab.title = if is_home_url(home_url, &navigation.url) {
                         "New tab".to_string()
                     } else if navigation.title.is_empty() {
-                        navigation.url.clone()
+                        fallback_title_for_url(&navigation.url)
                     } else {
                         navigation.title.clone()
                     };
@@ -2553,12 +2596,7 @@ fn recompute_window_in_browser(
                 &private.site_permissions,
             )
         } else {
-            (
-                &*downloads,
-                &*preferences,
-                &*wallpapers,
-                &*site_permissions,
-            )
+            (&*downloads, &*preferences, &*wallpapers, &*site_permissions)
         };
     inner.snapshot.has_saved_login_for_active_site = if inner.private_session_id.is_none()
         && matches!(inner.snapshot.active_page, ShellPage::Web)
@@ -2830,6 +2868,42 @@ fn attach_webkit_downloads(
                 .map(|u| u.to_string())
                 .unwrap_or_default();
 
+            // Intercept inline web PDF responses so they preview seamlessly inside Nimble's built-in
+            // PDF viewer (like Chrome/Firefox) rather than forcing a Save dialog.
+            let inline_pdf_target = dl.web_view().and_then(|wv| {
+                use glib::object::ObjectType;
+                let ptr = wv.as_ptr() as usize;
+                PENDING_INLINE_PDF_PREVIEWS.with(|map| map.borrow_mut().remove(&ptr))
+            });
+            if let Some((pdf_win, pdf_tab_id, _pdf_url)) = inline_pdf_target {
+                let state = app_for_decide.state::<ShellState>();
+                let cache_dir = state.profile_dir.join("pdf-cache");
+                let _ = fs::create_dir_all(&cache_dir);
+                let safe_name = sanitize_pdf_cache_filename(suggested_filename, &source_url);
+                let cache_path =
+                    cache_dir.join(format!("preview-{}-{safe_name}", downloads::now_epoch_ms()));
+                let cache_path_str = cache_path.to_string_lossy().to_string();
+                dl.set_allow_overwrite(true);
+                dl.set_destination(&cache_path_str);
+
+                let app_done = app_for_decide.clone();
+                let win_done = pdf_win.clone();
+                let path_done = cache_path.clone();
+                let name_done = safe_name.clone();
+                dl.connect_finished(move |_| {
+                    let state = app_done.state::<ShellState>();
+                    let _ = open_inline_pdf_in_existing_tab(
+                        &app_done, &state, &win_done, pdf_tab_id, &path_done, &name_done,
+                    );
+                });
+
+                let path_fail = cache_path;
+                dl.connect_failed(move |_, _| {
+                    let _ = fs::remove_file(&path_fail);
+                });
+                return true;
+            }
+
             let total_bytes = dl
                 .response()
                 .map(|resp| resp.content_length())
@@ -2840,77 +2914,29 @@ fn attach_webkit_downloads(
                 return true;
             };
             let state = app_for_decide.state::<ShellState>();
-            let (dl_behavior, preferred_dir) = {
+            let (dl_behavior, preferred_dir, initial_active_destinations) = {
                 let browser = state.browser.lock().expect("shell state lock poisoned");
                 let preferences = browser.preferences_for(&target_win);
                 (
                     preferences.download_behavior,
                     preferences.resolved_download_dir(default_downloads_dir()),
+                    browser.active_download_destinations(),
                 )
             };
 
-            let chosen_path = if dl_behavior == DownloadBehavior::AutoSave
+            let (destination_str, download_id) = if dl_behavior == DownloadBehavior::AutoSave
                 && let Some(dir) = preferred_dir.clone()
             {
-                Some(unique_download_path(&dir, suggested_filename))
-            } else {
-                let parent_win = app_for_decide
-                    .get_window(&target_win)
-                    .and_then(|w| w.gtk_window().ok());
-
-                let chooser = gtk::FileChooserNative::new(
-                    Some("Save File — Nimble"),
-                    parent_win.as_ref(),
-                    gtk::FileChooserAction::Save,
-                    Some("Save"),
-                    Some("Cancel"),
-                );
-                chooser.set_do_overwrite_confirmation(true);
-                chooser.set_current_name(suggested_filename);
-                if let Some(dir) = preferred_dir {
-                    let _ = chooser.set_current_folder(dir);
-                }
-
-                let response = chooser.run();
-                let picked = if response == gtk::ResponseType::Accept {
-                    chooser.filename()
-                } else {
-                    None
-                };
-                chooser.destroy();
-                picked
-            };
-
-            let Some(path) = chosen_path else {
-                dl.cancel();
-                sync_shared_mutation_and_broadcast(
-                    &app_for_decide,
-                    &state,
-                    &target_win,
-                    |browser| {
-                        browser.edit_downloads(profile, Some(&state.downloads_path), |downloads| {
-                            downloads.record_cancelled_before_save(
-                                suggested_filename.to_string(),
-                                source_url,
-                            );
-                        });
-                        if let Some(inner) = browser.windows.get_mut(&target_win) {
-                            inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
-                        }
-                    },
-                );
-                return true;
-            };
-
-            let display_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(suggested_filename)
-                .to_string();
-            let destination_str = path.to_string_lossy().to_string();
-
-            let download_id = {
                 let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                let active_destinations = browser.active_download_destinations();
+                let path =
+                    unique_download_path_excluding(&dir, suggested_filename, &active_destinations);
+                let display_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(suggested_filename)
+                    .to_string();
+                let destination_str = path.to_string_lossy().to_string();
                 let id =
                     browser.edit_downloads(profile, Some(&state.downloads_path), |downloads| {
                         downloads.start_download(
@@ -2923,8 +2949,108 @@ fn attach_webkit_downloads(
                 if let Some(inner) = browser.windows.get_mut(&target_win) {
                     inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
                 }
-                id
+                (destination_str, id)
+            } else {
+                let parent_win = app_for_decide
+                    .get_window(&target_win)
+                    .and_then(|w| w.gtk_window().ok());
+
+                let initial_name = preferred_dir
+                    .as_deref()
+                    .map(|dir| {
+                        unique_download_path_excluding(
+                            dir,
+                            suggested_filename,
+                            &initial_active_destinations,
+                        )
+                    })
+                    .and_then(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| suggested_filename.to_string());
+
+                let chooser = gtk::FileChooserNative::new(
+                    Some("Save File — Nimble"),
+                    parent_win.as_ref(),
+                    gtk::FileChooserAction::Save,
+                    Some("Save"),
+                    Some("Cancel"),
+                );
+                chooser.set_do_overwrite_confirmation(true);
+                if let Some(dir) = preferred_dir {
+                    let _ = chooser.set_current_folder(dir);
+                }
+                chooser.set_current_name(&initial_name);
+
+                let response = chooser.run();
+                let picked = if response == gtk::ResponseType::Accept {
+                    chooser.filename()
+                } else {
+                    None
+                };
+                chooser.destroy();
+
+                let Some(picked_path) = picked else {
+                    dl.cancel();
+                    sync_shared_mutation_and_broadcast(
+                        &app_for_decide,
+                        &state,
+                        &target_win,
+                        |browser| {
+                            browser.edit_downloads(
+                                profile,
+                                Some(&state.downloads_path),
+                                |downloads| {
+                                    downloads.record_cancelled_before_save(
+                                        suggested_filename.to_string(),
+                                        source_url,
+                                    );
+                                },
+                            );
+                            if let Some(inner) = browser.windows.get_mut(&target_win) {
+                                inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+                            }
+                        },
+                    );
+                    return true;
+                };
+
+                let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                let active_destinations = browser.active_download_destinations();
+                let final_path = if active_destinations.contains(&picked_path)
+                    && let Some(parent) = picked_path.parent()
+                {
+                    let name = picked_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(suggested_filename);
+                    unique_download_path_excluding(parent, name, &active_destinations)
+                } else {
+                    picked_path
+                };
+                let display_name = final_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(suggested_filename)
+                    .to_string();
+                let destination_str = final_path.to_string_lossy().to_string();
+                let id =
+                    browser.edit_downloads(profile, Some(&state.downloads_path), |downloads| {
+                        downloads.start_download(
+                            display_name,
+                            source_url,
+                            Some(destination_str.clone()),
+                            total_bytes,
+                        )
+                    });
+                if let Some(inner) = browser.windows.get_mut(&target_win) {
+                    inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+                }
+                (destination_str, id)
             };
+
             let Some(download_id) = download_id else {
                 dl.cancel();
                 return true;
@@ -3082,34 +3208,241 @@ fn configure_content_web_context(app: &AppHandle, wv: &webkit2gtk::WebView) {
 #[cfg(target_os = "linux")]
 fn cairo_surface_to_png_data_url(surface: &gtk::cairo::Surface) -> Option<String> {
     use base64::Engine;
-    use gtk::cairo::{Context, Format, ImageSurface};
+    use gtk::cairo::{Context, Filter, Format, ImageSurface};
 
-    let target = ImageSurface::create(Format::ARgb32, 24, 24).ok()?;
-    let ctx = Context::new(&target).ok()?;
-
-    if let Ok(img) = ImageSurface::try_from(surface.clone()) {
-        let sw = f64::from(img.width());
-        let sh = f64::from(img.height());
-        if sw <= 0.0 || sh <= 0.0 {
+    let (target_w, target_h, img_opt) = if let Ok(img) = ImageSurface::try_from(surface.clone()) {
+        let sw = img.width();
+        let sh = img.height();
+        if sw <= 0 || sh <= 0 {
             return None;
         }
-        ctx.scale(24.0 / sw, 24.0 / sh);
+        let max_dim = sw.max(sh).clamp(16, 128);
+        (max_dim, max_dim, Some((img, f64::from(sw), f64::from(sh))))
+    } else {
+        (64, 64, None)
+    };
+
+    let target = ImageSurface::create(Format::ARgb32, target_w, target_h).ok()?;
+    let ctx = Context::new(&target).ok()?;
+
+    if let Some((img, sw, sh)) = img_opt {
+        let scale = (f64::from(target_w) / sw).min(f64::from(target_h) / sh);
+        let dx = (f64::from(target_w) - sw * scale) * 0.5;
+        let dy = (f64::from(target_h) - sh * scale) * 0.5;
+        ctx.translate(dx, dy);
+        ctx.scale(scale, scale);
         ctx.set_source_surface(&img, 0.0, 0.0).ok()?;
+        ctx.source().set_filter(Filter::Best);
     } else {
         ctx.set_source_surface(surface, 0.0, 0.0).ok()?;
     }
     ctx.paint().ok()?;
     drop(ctx);
 
-    let pixbuf = gdk::pixbuf_get_from_surface(&target, 0, 0, 24, 24)?;
+    let pixbuf = gdk::pixbuf_get_from_surface(&target, 0, 0, target_w, target_h)?;
     let png = pixbuf.save_to_bufferv("png", &[]).ok()?;
-    if png.is_empty() || png.len() > 24 * 1024 {
+    if png.is_empty() || png.len() > 96 * 1024 {
         return None;
     }
     Some(format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(png)
     ))
+}
+
+fn is_safe_svg_icon(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 80 * 1024 {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    let trimmed = lower.trim_start_matches('\u{feff}').trim_start();
+    let has_svg =
+        trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && lower.contains("<svg"));
+    if !has_svg || !lower.contains("</svg>") {
+        return false;
+    }
+    !lower.contains("<script")
+        && !lower.contains("javascript:")
+        && !lower.contains("<foreignobject")
+        && !lower.contains("onload=")
+        && !lower.contains("onerror=")
+        && !lower.contains("onclick=")
+}
+
+fn encode_fetched_icon_bytes(bytes: &[u8]) -> Option<(String, u32)> {
+    use base64::Engine;
+    use image::codecs::png::PngEncoder;
+    use image::imageops::FilterType;
+    use image::{ExtendedColorType, GenericImageView, ImageEncoder};
+
+    if is_safe_svg_icon(bytes) {
+        let data_url = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        if crate::quick_sites::is_valid_favicon_data_url(&data_url) {
+            return Some((data_url, 512));
+        }
+    }
+
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let (orig_w, orig_h) = decoded.dimensions();
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let quality_px = orig_w.max(orig_h);
+    let resized = if orig_w > 128 || orig_h > 128 {
+        decoded.resize(128, 128, FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut png_bytes = Vec::new();
+    PngEncoder::new(&mut png_bytes)
+        .write_image(&rgba, w, h, ExtendedColorType::Rgba8)
+        .ok()?;
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    );
+    if !crate::quick_sites::is_valid_favicon_data_url(&data_url) {
+        return None;
+    }
+    Some((data_url, quality_px))
+}
+
+fn fetch_icon_url_bytes(url: &str) -> Option<Vec<u8>> {
+    let parsed = Url::parse(url).ok()?;
+    if !is_http_or_https_url(&parsed) {
+        return None;
+    }
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "6",
+            "--max-filesize",
+            "524288",
+            "-A",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ])
+        .arg(parsed.as_str())
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(output.stdout)
+}
+
+fn fetch_high_res_site_icon_data_url(
+    origin: &str,
+    page_url: &str,
+    dom_candidates: &[String],
+) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for c in dom_candidates {
+        if !candidates.contains(c) {
+            candidates.push(c.clone());
+        }
+    }
+    if let Ok(parsed) = Url::parse(page_url).or_else(|_| Url::parse(origin))
+        && let Some(host) = parsed.host_str()
+    {
+        let root = if let Some(port) = parsed.port() {
+            format!("{}://{}:{port}", parsed.scheme(), host)
+        } else {
+            format!("{}://{}", parsed.scheme(), host)
+        };
+        let touch = format!("{root}/apple-touch-icon.png");
+        if !candidates.contains(&touch) {
+            candidates.push(touch);
+        }
+        if !crate::navigation::is_loopback_url(&parsed) {
+            let s2 = format!("https://www.google.com/s2/favicons?domain={host}&sz=128");
+            if !candidates.contains(&s2) {
+                candidates.push(s2);
+            }
+        }
+    }
+
+    let mut best: Option<(String, u32)> = None;
+    for candidate in candidates.into_iter().take(6) {
+        let Some(bytes) = fetch_icon_url_bytes(&candidate) else {
+            continue;
+        };
+        let Some((data_url, px)) = encode_fetched_icon_bytes(&bytes) else {
+            continue;
+        };
+        if px >= crate::quick_sites::HIGH_RES_ICON_MIN_PX {
+            return Some(data_url);
+        }
+        if best.as_ref().is_none_or(|(_, best_px)| px > *best_px) {
+            best = Some((data_url, px));
+        }
+    }
+    best.filter(|(_, px)| *px >= 32).map(|(url, _)| url)
+}
+
+fn quick_site_upgrade_attempted_origins() -> &'static Mutex<HashSet<String>> {
+    static ATTEMPTED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    ATTEMPTED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn schedule_quick_site_icon_upgrades(app: AppHandle, targets: Vec<(String, String, Vec<String>)>) {
+    let mut to_fetch = Vec::new();
+    {
+        let mut attempted = quick_site_upgrade_attempted_origins()
+            .lock()
+            .expect("quick site upgrade lock poisoned");
+        for target in targets {
+            if attempted.insert(target.0.clone()) {
+                to_fetch.push(target);
+            }
+        }
+    }
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        for (origin, page_url, dom_candidates) in to_fetch {
+            let Some(data_url) =
+                fetch_high_res_site_icon_data_url(&origin, &page_url, &dom_candidates)
+            else {
+                continue;
+            };
+            let state = app.state::<ShellState>();
+            let mut snapshots_to_emit = Vec::new();
+            let mut quick_sites_to_save = None;
+            {
+                let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                if browser
+                    .quick_sites_store
+                    .update_favicon_for_origin(&origin, &data_url)
+                {
+                    quick_sites_to_save = Some(browser.quick_sites_store.clone());
+                    let top = browser.quick_sites_store.top_sites();
+                    for (win_label, inner) in &mut browser.windows {
+                        if inner.private_session_id.is_none() {
+                            inner.snapshot.quick_sites = top.clone();
+                            snapshots_to_emit.push((win_label.clone(), inner.snapshot.clone()));
+                        }
+                    }
+                }
+            }
+            if let Some(store) = quick_sites_to_save {
+                let _ = store.save_to_path(&state.quick_sites_path);
+            }
+            for (win_label, snap) in snapshots_to_emit {
+                emit_shell_state(&app, &win_label, &snap);
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -3131,7 +3464,11 @@ fn apply_preferences_to_webview(wv: &webkit2gtk::WebView, prefs: &UserPreference
         let spellcheck_ready = system_integration::is_spellcheck_runtime_available();
         if prefs.spellcheck_enabled && spellcheck_ready {
             ctx.set_spell_checking_enabled(true);
-            let langs: Vec<&str> = prefs.spellcheck_languages.iter().map(String::as_str).collect();
+            let langs: Vec<&str> = prefs
+                .spellcheck_languages
+                .iter()
+                .map(String::as_str)
+                .collect();
             if !langs.is_empty() {
                 ctx.set_spell_checking_languages(&langs);
             }
@@ -3380,9 +3717,11 @@ fn create_tab_user_content_manager(
                         .map(|inner| inner.snapshot.navigation.url.clone())
                         .unwrap_or_default();
                     if let Some(origin) = site_origin(&page_url)
-                        && !browser
-                            .passwords
-                            .has_exact_credential(&origin, &cred.username, &cred.password)
+                        && !browser.passwords.has_exact_credential(
+                            &origin,
+                            &cred.username,
+                            &cred.password,
+                        )
                     {
                         let is_update = browser
                             .passwords
@@ -3567,15 +3906,12 @@ fn clear_pending_permission_prompts_for_tab(app: &AppHandle, win: &str, tab_id: 
     let state = app.state::<ShellState>();
     let had_any = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
-        browser
-            .windows
-            .get(win)
-            .is_some_and(|inner| {
-                inner
-                    .pending_permission_prompts
-                    .iter()
-                    .any(|p| p.tab_id == tab_id)
-            })
+        browser.windows.get(win).is_some_and(|inner| {
+            inner
+                .pending_permission_prompts
+                .iter()
+                .any(|p| p.tab_id == tab_id)
+        })
     };
     if had_any {
         let _ = sync_shell_after_mutation(app, &state, win, |inner| {
@@ -3734,12 +4070,63 @@ fn attach_webkit_policy_and_new_window(
             && let Some(action) = nav_decision.navigation_action()
             && let Some(uri) = action.request().and_then(|r| r.uri())
         {
-            if enforce_navigation_scheme && !is_allowed_popup_url(uri.as_str()) {
+            // Hand off external scheme links (`mailto:`, `tel:`) on explicit user clicks.
+            let lower_uri = uri.as_str().to_ascii_lowercase();
+            if action.navigation_type() == webkit2gtk::NavigationType::LinkClicked
+                && (lower_uri.starts_with("mailto:") || lower_uri.starts_with("tel:"))
+            {
+                let _ = open_uri_with_os_app(uri.as_str());
+                decision.ignore();
+                return true;
+            }
+
+            let allowed_nav = if let Ok(parsed) = Url::parse(uri.as_str())
+                && is_allowed_local_file_url(&parsed)
+            {
+                use glib::object::ObjectType;
+                let view_ptr = view.as_ptr() as usize;
+                let was_user_initiated = PENDING_USER_LOCAL_HTML_LOAD.with(|map| {
+                    let mut map = map.borrow_mut();
+                    if map
+                        .get(&view_ptr)
+                        .is_some_and(|pending| pending == uri.as_str())
+                    {
+                        map.remove(&view_ptr);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let cur = view.uri().map(|u| u.to_string()).unwrap_or_default();
+                let permitted = was_user_initiated
+                    || action.navigation_type() == webkit2gtk::NavigationType::BackForward
+                    || cur.is_empty()
+                    || cur == "about:blank"
+                    || cur.starts_with("file://");
+                if permitted
+                    && let Ok(local_path) = parsed.to_file_path()
+                    && is_pdf_path(&local_path)
+                {
+                    let app_pdf = app_for_policy.clone();
+                    let win_pdf = win_for_policy.clone();
+                    glib::idle_add_local_once(move || {
+                        let state = app_pdf.state::<ShellState>();
+                        let _ = open_pdf_in_tab(&app_pdf, &state, &win_pdf, &local_path);
+                    });
+                    decision.ignore();
+                    return true;
+                }
+                permitted
+            } else {
+                is_allowed_content_subresource_url(uri.as_str())
+            };
+            if enforce_navigation_scheme && !allowed_nav {
                 decision.ignore();
                 return true;
             }
             let current_url = view.uri().map(|u| u.to_string());
-            if let Some(ref cur) = current_url
+            if !uri.starts_with("file://")
+                && let Some(ref cur) = current_url
                 && !cur.is_empty()
                 && cur != "about:blank"
             {
@@ -3785,18 +4172,91 @@ fn attach_webkit_policy_and_new_window(
             && let Some(resp_decision) = decision.dynamic_cast_ref::<ResponsePolicyDecision>()
         {
             let response = resp_decision.response();
+            let resp_uri = response
+                .as_ref()
+                .and_then(|r| r.uri())
+                .map(|u| u.to_string())
+                .unwrap_or_default();
             let mime = response
                 .as_ref()
                 .and_then(|r| r.mime_type())
                 .map(|m| m.to_ascii_lowercase());
-            let is_html = matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml"));
             let is_pdf = mime.as_deref() == Some("application/pdf");
-            let has_attachment = response
+            // Inspect actual Content-Disposition header rather than `suggested_filename()`,
+            // because WebKitGTK populates `suggested_filename()` for `inline; filename="..."` too.
+            let is_attachment = response
                 .as_ref()
-                .and_then(|r| r.suggested_filename())
-                .is_some();
+                .and_then(|r| r.http_headers())
+                .and_then(|headers| headers.content_disposition())
+                .is_some_and(|(disp, _)| disp.eq_ignore_ascii_case("attachment"));
+            let is_file_uri = resp_uri.starts_with("file://");
 
-            if !resp_decision.is_mime_type_supported() || is_pdf || (has_attachment && !is_html) {
+            if is_file_uri {
+                if let Ok(parsed) = Url::parse(&resp_uri)
+                    && let Ok(local_path) = parsed.to_file_path()
+                {
+                    if is_pdf || is_pdf_path(&local_path) {
+                        let app_pdf = app_for_policy.clone();
+                        let win_pdf = win_for_policy.clone();
+                        glib::idle_add_local_once(move || {
+                            let state = app_pdf.state::<ShellState>();
+                            let _ = open_pdf_in_tab(&app_pdf, &state, &win_pdf, &local_path);
+                        });
+                        decision.ignore();
+                        return true;
+                    }
+                    if !resp_decision.is_mime_type_supported()
+                        && is_local_plain_text_or_code_path(&local_path)
+                        && let Ok(bytes) = fs::read(&local_path)
+                    {
+                        const MAX_INLINE_TEXT_BYTES: usize = 2 * 1024 * 1024;
+                        let truncated = bytes.len() > MAX_INLINE_TEXT_BYTES;
+                        let slice = if truncated {
+                            &bytes[..MAX_INLINE_TEXT_BYTES]
+                        } else {
+                            &bytes
+                        };
+                        let text = String::from_utf8_lossy(slice);
+                        let filename = local_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        let html = render_local_text_file_html(filename, &text, truncated);
+                        decision.ignore();
+                        view.load_html(&html, Some(&resp_uri));
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if is_attachment {
+                decision.download();
+                return true;
+            }
+
+            // Inline web PDFs open directly in Nimble's built-in PDF viewer (like Chrome/Firefox).
+            if is_pdf {
+                use glib::object::ObjectType;
+                let view_ptr = view.as_ptr() as usize;
+                let tab_id_opt = CONTENT_LAYERS.with(|cell| {
+                    cell.borrow().get(&win_for_policy).and_then(|layer| {
+                        layer.content_views.iter().find_map(|(&tid, candidate)| {
+                            (candidate.as_ptr() as usize == view_ptr).then_some(tid)
+                        })
+                    })
+                });
+                if let Some(tab_id) = tab_id_opt {
+                    PENDING_INLINE_PDF_PREVIEWS.with(|map| {
+                        map.borrow_mut()
+                            .insert(view_ptr, (win_for_policy.clone(), tab_id, resp_uri.clone()));
+                    });
+                }
+                decision.download();
+                return true;
+            }
+
+            if !resp_decision.is_mime_type_supported() {
                 decision.download();
                 return true;
             }
@@ -3816,7 +4276,16 @@ fn attach_webkit_policy_and_new_window(
         let is_link_click = action.navigation_type() == webkit2gtk::NavigationType::LinkClicked;
         let is_user_gesture = action.is_user_gesture();
 
-        if !is_allowed_popup_url(&initial_url) {
+        let allowed_popup = if let Ok(parsed) = Url::parse(&initial_url)
+            && is_allowed_local_file_url(&parsed)
+        {
+            opener_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("file://"))
+        } else {
+            is_allowed_content_subresource_url(&initial_url)
+        };
+        if !allowed_popup {
             return None;
         }
 
@@ -4221,6 +4690,7 @@ pub struct LinkMenuCallbacks {
 pub struct PageMenuCallbacks {
     pub save_page_as: Box<dyn Fn() + 'static>,
     pub create_page_qr: Box<dyn Fn() + 'static>,
+    pub copy_page_qr: Box<dyn Fn() + 'static>,
     pub translate_selection: Option<(String, Box<dyn Fn() + 'static>)>,
 }
 
@@ -4363,6 +4833,7 @@ pub fn populate_webkit_context_menu_with_page(
         let PageMenuCallbacks {
             save_page_as,
             create_page_qr,
+            copy_page_qr,
             translate_selection,
         } = page_cbs;
 
@@ -4414,6 +4885,16 @@ pub fn populate_webkit_context_menu_with_page(
         menu.append(&ContextMenuItem::from_gaction(
             &page_qr_action,
             "Create QR for this page",
+            None,
+        ));
+
+        let copy_page_qr_action = gio::SimpleAction::new("nimble-copy-page-qr", None);
+        copy_page_qr_action.connect_activate(move |_, _| {
+            copy_page_qr();
+        });
+        menu.append(&ContextMenuItem::from_gaction(
+            &copy_page_qr_action,
+            "Turn link into pastable QR",
             None,
         ));
     }
@@ -4839,6 +5320,8 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
                 let win_save = win_for_menu.clone();
                 let app_page_qr = app_for_menu.clone();
                 let win_page_qr = win_for_menu.clone();
+                let app_copy_page_qr = app_for_menu.clone();
+                let win_copy_page_qr = win_for_menu.clone();
                 Some(PageMenuCallbacks {
                     save_page_as: Box::new(move || {
                         let topbar_label = topbar_label_for_window(&win_save);
@@ -4857,6 +5340,16 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
                             let state = app_h.state::<ShellState>();
                             let _ = open_page_qr_dialog_internal(&app_h, &state, &win_h);
                         });
+                    }),
+                    copy_page_qr: Box::new(move || {
+                        let topbar_label = topbar_label_for_window(&win_copy_page_qr);
+                        let _ = app_copy_page_qr.emit_to(
+                            &topbar_label,
+                            SHELL_FOCUS_EVENT,
+                            FocusDirective {
+                                target: "copy-page-qr".to_string(),
+                            },
+                        );
                     }),
                     translate_selection,
                 })
@@ -5270,6 +5763,75 @@ fn attach_webkit_content_signals_on_view(
                     _ => {}
                 }
             });
+
+            if event == LoadEvent::Finished
+                && (uri.starts_with("http://") || uri.starts_with("https://"))
+            {
+                let needs_upgrade = {
+                    let state = app_h.state::<ShellState>();
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    let is_private = browser
+                        .windows
+                        .get(&w)
+                        .and_then(|inner| inner.private_session_id)
+                        .is_some();
+                    if is_private {
+                        None
+                    } else {
+                        browser.quick_sites_store.needs_high_res_icon(&uri)
+                    }
+                };
+                if let Some((origin, root_url)) = needs_upgrade {
+                    let already_tried = quick_site_upgrade_attempted_origins()
+                        .lock()
+                        .expect("quick site upgrade lock poisoned")
+                        .contains(&origin);
+                    if !already_tried {
+                        let js = r#"(function(){
+  try {
+    var links = Array.from(document.querySelectorAll('link[rel]'));
+    var scored = [];
+    for (var i = 0; i < links.length; i++) {
+      var rel = (links[i].getAttribute('rel') || '').toLowerCase();
+      if (!rel.includes('icon')) continue;
+      var href = links[i].href;
+      if (!href || (!href.startsWith('http://') && !href.startsWith('https://'))) continue;
+      var type = (links[i].getAttribute('type') || '').toLowerCase();
+      var sizes = (links[i].getAttribute('sizes') || '').toLowerCase();
+      var score = 0;
+      if (type.includes('svg') || href.toLowerCase().endsWith('.svg')) score = 500;
+      else if (rel.includes('apple-touch-icon')) score = 200;
+      else score = 10;
+      var m = sizes.match(/(\d+)\s*x\s*(\d+)/);
+      if (m) score += Math.max(parseInt(m[1], 10) || 0, parseInt(m[2], 10) || 0);
+      scored.push({ href: href, score: score });
+    }
+    scored.sort(function(a, b){ return b.score - a.score; });
+    return JSON.stringify(scored.slice(0, 4).map(function(x){ return x.href; }));
+  } catch (e) { return '[]'; }
+})();"#;
+                        let app_icon = app_h.clone();
+                        view.evaluate_javascript(
+                            js,
+                            None,
+                            None,
+                            None::<&gio::Cancellable>,
+                            move |res| {
+                                let candidates: Vec<String> = res
+                                    .ok()
+                                    .and_then(|val| {
+                                        serde_json::from_str::<Vec<String>>(&val.to_string()).ok()
+                                    })
+                                    .unwrap_or_default();
+                                schedule_quick_site_icon_upgrades(
+                                    app_icon,
+                                    vec![(origin, root_url, candidates)],
+                                );
+                            },
+                        );
+                    }
+                }
+            }
         });
     }
 
@@ -5477,7 +6039,7 @@ fn attach_webkit_content_signals_on_view(
                 let view_for_reload = view.clone();
                 let uri = url.to_string();
                 glib::idle_add_local_once(move || {
-                    view_for_reload.load_uri(&uri);
+                    load_uri_allowing_local_html(&view_for_reload, &uri);
                 });
             }
         });
@@ -5603,7 +6165,7 @@ fn create_content_with_session(
                     return Ok(());
                 }
             }
-            view.load_uri(url.as_str());
+            load_uri_allowing_local_html(&view, url.as_str());
             Ok(())
         });
     }
@@ -6926,8 +7488,7 @@ fn activate_tab_with_emit(
                         .map(|s| s.tab_bounds(id))
                         .unwrap_or(bounds);
                     let still_visible = latest_snap.as_ref().is_some_and(|s| {
-                        s.active_tab == id
-                            || s.visible_split().is_some_and(|sp| sp.contains(id))
+                        s.active_tab == id || s.visible_split().is_some_and(|sp| sp.contains(id))
                     });
                     if create_content_view(
                         &app_wake,
@@ -6941,7 +7502,12 @@ fn activate_tab_with_emit(
                     .is_ok()
                         && let Some(fresh) = state.snapshot_for(&win_wake)
                     {
-                        sync_linux_content_views(&app_wake, &win_wake, &fresh, fresh.active_tab == id);
+                        sync_linux_content_views(
+                            &app_wake,
+                            &win_wake,
+                            &fresh,
+                            fresh.active_tab == id,
+                        );
                     }
                 });
             });
@@ -8053,8 +8619,7 @@ fn open_url_in_window_tab(
             sync_content_host(app, win, true, viewport);
             with_linux_content_tab(app, win, tab_id, move |wv| {
                 use gtk::prelude::WidgetExt;
-                use webkit2gtk::WebViewExt;
-                wv.load_uri(&url_str);
+                load_uri_allowing_local_html(&wv, &url_str);
                 wv.show();
                 wv.grab_focus();
             });
@@ -8665,7 +9230,9 @@ fn copy_url_as_qr_to_clipboard(
     };
     let parsed = Url::parse(&candidate)
         .or_else(|_| Url::parse(&format!("https://{candidate}")))
-        .map_err(|_| "Enter or select a valid HTTP/HTTPS link to turn into a QR code.".to_string())?;
+        .map_err(|_| {
+            "Enter or select a valid HTTP/HTTPS link to turn into a QR code.".to_string()
+        })?;
     let generated = generate_qr_for_url(&parsed)?;
     let png = generated.png_bytes;
     run_on_gtk_main_sync(&app, move || copy_qr_png_to_clipboard(&png))?;
@@ -8727,30 +9294,84 @@ async fn save_page_as(
     state: State<'_, ShellState>,
 ) -> Result<Option<String>, String> {
     let win = trusted_caller_window(&webview, &state)?;
-    let (tab_id, title, url, initial_dir) = {
+    let (pdf_source, tab_id, title, url_opt, initial_dir) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let inner = browser
             .windows
             .get(&win)
             .ok_or_else(|| "window is unavailable".to_string())?;
-        if !matches!(inner.snapshot.active_page, ShellPage::Web) {
-            return Err("Only web pages can be saved.".to_string());
-        }
-        let parsed = Url::parse(inner.snapshot.navigation.url.trim())
-            .map_err(|_| "Current page URL is unavailable.".to_string())?;
         #[cfg(target_os = "linux")]
         let dir = browser
             .preferences
             .resolved_download_dir(default_downloads_dir());
         #[cfg(not(target_os = "linux"))]
         let dir = browser.preferences.resolved_download_dir(None);
-        (
-            inner.snapshot.active_tab,
-            inner.snapshot.navigation.title.clone(),
-            parsed,
-            dir,
-        )
+        match &inner.snapshot.active_page {
+            ShellPage::PdfViewer { path, filename, .. } => (
+                Some((PathBuf::from(path), filename.clone())),
+                inner.snapshot.active_tab,
+                filename.clone(),
+                None,
+                dir,
+            ),
+            ShellPage::Web => {
+                let parsed = Url::parse(inner.snapshot.navigation.url.trim())
+                    .map_err(|_| "Current page URL is unavailable.".to_string())?;
+                (
+                    None,
+                    inner.snapshot.active_tab,
+                    inner.snapshot.navigation.title.clone(),
+                    Some(parsed),
+                    dir,
+                )
+            }
+            _ => return Err("Only web pages and PDF documents can be saved.".to_string()),
+        }
     };
+
+    if let Some((source_pdf, suggested_name)) = pdf_source {
+        if !source_pdf.is_file() {
+            return Err("PDF file is no longer available.".to_string());
+        }
+        #[cfg(target_os = "linux")]
+        let chosen = pick_local_file(
+            &app,
+            &win,
+            "Save PDF — Nimble",
+            gtk::FileChooserAction::Save,
+            "Save",
+            move |chooser| {
+                use gtk::prelude::FileChooserExt;
+
+                chooser.set_do_overwrite_confirmation(true);
+                chooser.set_current_name(&suggested_name);
+                if let Some(dir) = initial_dir {
+                    let _ = chooser.set_current_folder(dir);
+                }
+                let pdf_filter = gtk::FileFilter::new();
+                pdf_filter.set_name(Some("PDF Document (*.pdf)"));
+                pdf_filter.add_mime_type("application/pdf");
+                pdf_filter.add_pattern("*.pdf");
+                chooser.add_filter(pdf_filter);
+            },
+        )
+        .await?;
+        #[cfg(not(target_os = "linux"))]
+        let chosen: Option<PathBuf> = None;
+
+        focus_trusted_shell(&app, &win);
+        let Some(mut dest_path) = chosen else {
+            return Ok(None);
+        };
+        if dest_path.extension().is_none() {
+            dest_path.set_extension("pdf");
+        }
+        fs::copy(&source_pdf, &dest_path)
+            .map_err(|err| format!("failed to save PDF copy: {err}"))?;
+        return Ok(Some(dest_path.to_string_lossy().to_string()));
+    }
+
+    let url = url_opt.ok_or_else(|| "Current page URL is unavailable.".to_string())?;
 
     let slug = webapp::sanitize_webapp_slug(&title, &url);
     let suggested = format!("{slug}.mhtml");
@@ -8837,7 +9458,8 @@ fn create_webapp_shortcut(
         (parsed, fav)
     };
 
-    let exe = env::current_exe().map_err(|err| format!("failed to resolve Nimble binary: {err}"))?;
+    let exe =
+        env::current_exe().map_err(|err| format!("failed to resolve Nimble binary: {err}"))?;
     let slug = webapp::sanitize_webapp_slug(&request.name, &url);
 
     let mut icon_ref = "nimble".to_string();
@@ -8863,8 +9485,8 @@ fn create_webapp_shortcut(
         request.standalone_window,
     )?;
 
-    let apps_dir =
-        webapp::applications_dir().ok_or_else(|| "Could not locate applications directory.".to_string())?;
+    let apps_dir = webapp::applications_dir()
+        .ok_or_else(|| "Could not locate applications directory.".to_string())?;
     let filename = format!("nimble-webapp-{slug}.desktop");
     let app_desktop_path = apps_dir.join(&filename);
     webapp::write_desktop_file(&app_desktop_path, &desktop_contents, false)?;
@@ -8960,7 +9582,11 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
         snapshot.preferences.vertical_tabs,
         snapshot.fullscreen,
     );
-    let y_shift = if snapshot.fullscreen { layout::PAGE_TOP } else { 0.0 };
+    let y_shift = if snapshot.fullscreen {
+        layout::PAGE_TOP
+    } else {
+        0.0
+    };
     if rects.is_empty() && snapshot.tools_visible {
         let toolbar = compute_toolbar_input_rect(base_content.width);
         rects.push(LogicalRect {
@@ -9087,7 +9713,11 @@ fn set_native_chrome_input(
     Ok(())
 }
 
-fn toggle_fullscreen_for_window(app: &AppHandle, state: &ShellState, win: &str) -> Result<(), String> {
+fn toggle_fullscreen_for_window(
+    app: &AppHandle,
+    state: &ShellState,
+    win: &str,
+) -> Result<(), String> {
     let window = app.get_window(win).ok_or("window is unavailable")?;
     let current_fs = state
         .snapshot_for(win)
@@ -9310,9 +9940,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             let alt = mods == gdk::ModifierType::MOD1_MASK;
             let ctrl_shift =
                 mods == (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK);
-            if (alt && matches!(key, keys::f | keys::F))
-                || (mods.is_empty() && key == keys::F11)
-            {
+            if (alt && matches!(key, keys::f | keys::F)) || (mods.is_empty() && key == keys::F11) {
                 let app_fs = app_handle.clone();
                 let w_fs = w.clone();
                 glib::idle_add_local_once(move || {
@@ -9367,6 +9995,64 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 return false;
             }
 
+            // Built-in BetterMarks shortcuts (supports user-remapped combos; defaults:
+            // Ctrl+Shift+B = toggle, Ctrl+Shift+S = save current tab, Ctrl+Shift+A = bookmark all tabs).
+            if let Some(key_name) = key.name() {
+                let key_str = key_name.as_str();
+                let ctrl_held = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift_held = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                let alt_held = mods.contains(gdk::ModifierType::MOD1_MASK);
+                let bm_shortcuts = shell_state
+                    .browser
+                    .lock()
+                    .expect("shell state lock poisoned")
+                    .bettermarks
+                    .shortcuts();
+
+                let bm_target = if matches_shortcut_combo(
+                    &bm_shortcuts._execute_action,
+                    ctrl_held,
+                    shift_held,
+                    alt_held,
+                    key_str,
+                ) {
+                    Some("ext:bettermarks:toggle")
+                } else if matches_shortcut_combo(
+                    &bm_shortcuts.trigger_bookmark,
+                    ctrl_held,
+                    shift_held,
+                    alt_held,
+                    key_str,
+                ) {
+                    Some("ext:bettermarks:categorize")
+                } else if matches_shortcut_combo(
+                    &bm_shortcuts.bookmark_all_tabs,
+                    ctrl_held,
+                    shift_held,
+                    alt_held,
+                    key_str,
+                ) {
+                    Some("ext:bettermarks:bookmark-all")
+                } else {
+                    None
+                };
+
+                if let Some(target) = bm_target {
+                    let topbar_label = topbar_label_for_window(&w);
+                    if let Some(topbar) = app_handle.get_webview(&topbar_label) {
+                        let _ = topbar.set_focus();
+                    }
+                    let _ = app_handle.emit_to(
+                        &topbar_label,
+                        SHELL_FOCUS_EVENT,
+                        FocusDirective {
+                            target: target.to_string(),
+                        },
+                    );
+                    return true;
+                }
+            }
+
             let inspector_focused = is_inspector_focused(&gtk_window, &w);
             if mods.is_empty() && key == keys::slash && !inspector_focused {
                 let tools_visible = app_handle
@@ -9405,20 +10091,6 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             if ctrl && matches!(key, keys::r | keys::R) {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = reload_window_tab(&app_handle, &shell_state, &w, None, false);
-                return true;
-            }
-            if ctrl_shift && matches!(key, keys::a | keys::A) {
-                let topbar_label = topbar_label_for_window(&w);
-                if let Some(topbar) = app_handle.get_webview(&topbar_label) {
-                    let _ = topbar.set_focus();
-                }
-                let _ = app_handle.emit_to(
-                    &topbar_label,
-                    SHELL_FOCUS_EVENT,
-                    FocusDirective {
-                        target: "tab-search".to_string(),
-                    },
-                );
                 return true;
             }
             if ctrl_shift && matches!(key, keys::Delete | keys::KP_Delete) {
@@ -9836,6 +10508,13 @@ fn navigate_address(
     let resolved = parse_address_bar_input(&input, provider).map_err(|err| err.to_string())?;
     let target_url = resolved.url().clone();
 
+    if target_url.scheme() == "file"
+        && let Ok(local_path) = target_url.to_file_path()
+        && is_pdf_path(&local_path)
+    {
+        return open_pdf_in_tab(&app, &state, &win, &local_path);
+    }
+
     let has_tauri_webview = app.get_webview(&content_label(active_id)).is_some();
     #[cfg(target_os = "linux")]
     let has_native_webview = is_existing_navigated && has_linux_content_tab(&app, &win, active_id);
@@ -9859,8 +10538,7 @@ fn navigate_address(
             sync_content_host(&app, &win, true, viewport);
             with_linux_content_tab(&app, &win, active_id, move |wv| {
                 use gtk::prelude::WidgetExt;
-                use webkit2gtk::WebViewExt;
-                wv.load_uri(&url_str);
+                load_uri_allowing_local_html(&wv, &url_str);
                 wv.show();
                 wv.grab_focus();
             });
@@ -10221,7 +10899,7 @@ fn trigger_webkit_reload(
             });
         }
         trigger_reload_visual_flash(wv);
-        wv.load_uri(url.as_str());
+        load_uri_allowing_local_html(wv, url.as_str());
         return Ok(());
     }
 
@@ -10527,6 +11205,170 @@ fn probe_pdf_page_count(path: &Path) -> u32 {
     parse_pdfinfo_pages(&stdout).unwrap_or(1)
 }
 
+fn open_uri_with_os_app(uri: &str) -> Result<(), String> {
+    let gio_attempt = Command::new("gio")
+        .arg("open")
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if gio_attempt.is_ok() {
+        return Ok(());
+    }
+    Command::new("xdg-open")
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("failed to launch system handler: {err}"))
+}
+
+fn sanitize_pdf_cache_filename(suggested: &str, url: &str) -> String {
+    let raw = if !suggested.trim().is_empty() {
+        suggested.trim().to_string()
+    } else {
+        Url::parse(url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(str::to_string))
+            })
+            .unwrap_or_else(|| "Document.pdf".to_string())
+    };
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "Document.pdf".to_string()
+    } else if trimmed.to_ascii_lowercase().ends_with(".pdf") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.pdf")
+    }
+}
+
+fn render_local_text_file_html(filename: &str, text: &str, truncated: bool) -> String {
+    let safe_name = crate::navigation::escape_html(filename);
+    let safe_body = crate::navigation::escape_html(text);
+    let notice = if truncated {
+        "<div class=\"notice\">Showing first 2 MiB of this file.</div>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{safe_name}</title>
+<style>
+  :root {{ color-scheme: dark light; }}
+  body {{
+    margin: 0;
+    padding: 20px 24px 36px;
+    background: #141519;
+    color: #e6e7ec;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13.5px;
+    line-height: 1.55;
+  }}
+  @media (prefers-color-scheme: light) {{
+    body {{ background: #f7f8fb; color: #1d1f26; }}
+  }}
+  .notice {{
+    margin-bottom: 14px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: rgba(125, 244, 172, 0.12);
+    border: 1px solid rgba(125, 244, 172, 0.28);
+    font-family: system-ui, sans-serif;
+    font-size: 12.5px;
+  }}
+  pre {{
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    tab-size: 4;
+  }}
+</style>
+</head>
+<body>{notice}<pre>{safe_body}</pre></body>
+</html>"#
+    )
+}
+
+fn open_inline_pdf_in_existing_tab(
+    app: &AppHandle,
+    state: &ShellState,
+    win: &str,
+    tab_id: u64,
+    path: &Path,
+    display_filename: &str,
+) -> Result<ShellSnapshot, String> {
+    if !path.is_file() {
+        return Err("PDF file is unavailable".to_string());
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canonical.to_string_lossy().to_string();
+    let filename = if display_filename.trim().is_empty() {
+        canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Document.pdf")
+            .to_string()
+    } else {
+        display_filename.to_string()
+    };
+    let page_count = probe_pdf_page_count(&canonical);
+
+    let tab_exists = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        if let Some(inner) = browser.windows.get_mut(win)
+            && inner.snapshot.tabs.iter().any(|t| t.id == tab_id)
+        {
+            inner.tab_pages.insert(
+                tab_id,
+                ShellPage::PdfViewer {
+                    path: path_str,
+                    filename,
+                    page_count,
+                },
+            );
+            inner.tools_requested = false;
+            inner.snapshot.active_overlay = None;
+            true
+        } else {
+            false
+        }
+    };
+    if !tab_exists {
+        let _ = fs::remove_file(&canonical);
+        return Err("tab was closed".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        backdrop::detach(app, win, tab_id);
+        remove_linux_content_tab(app, win, tab_id, false);
+    }
+
+    sync_shell_after_mutation(app, state, win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
 fn open_path_with_os_app(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("File no longer exists on disk".to_string());
@@ -10778,7 +11620,8 @@ fn apply_tab_zoom(
 #[cfg(target_os = "linux")]
 fn context_menu_css_for_appearance(appearance: AppearanceMode) -> &'static [u8] {
     match appearance {
-        AppearanceMode::Dark => br#"
+        AppearanceMode::Dark => {
+            br#"
 window.popup,
 window.popup decoration,
 window.popup.csd decoration {
@@ -10860,8 +11703,10 @@ menu arrow,
   min-width: 12px;
   min-height: 12px;
 }
-"#,
-        AppearanceMode::Light => br#"
+"#
+        }
+        AppearanceMode::Light => {
+            br#"
 window.popup,
 window.popup decoration,
 window.popup.csd decoration {
@@ -10943,7 +11788,8 @@ menu arrow,
   min-width: 12px;
   min-height: 12px;
 }
-"#,
+"#
+        }
     }
 }
 
@@ -11192,9 +12038,12 @@ fn get_task_manager_snapshot(
                     title: tab.title.clone(),
                     url: tab.url.clone(),
                     page_kind: tab.page_kind.clone(),
+                    favicon_data_url: tab.favicon_data_url.clone(),
                     is_active: inner.snapshot.active_tab == tab.id,
                     is_sleeping: tab.is_unloaded,
                     is_playing_audio: false,
+                    is_muted: tab.muted || tab.site_muted,
+                    is_pinned: tab.pinned,
                     can_end_process: is_web && !tab.is_unloaded,
                 });
             }
@@ -11224,7 +12073,9 @@ fn get_task_manager_snapshot(
 
     Ok(TaskManagerSnapshot {
         total_memory_bytes,
+        system_memory_bytes: task_manager::read_system_total_memory_bytes(),
         total_cpu_percent,
+        cpu_cores: task_manager::available_cpu_cores(),
         processes,
         tabs,
     })
@@ -11254,7 +12105,9 @@ fn end_tab_process(
                 .map(|n| n.url.clone())
                 .unwrap_or_default()
         };
-        Url::parse(&raw_url).ok().filter(is_allowed_content_navigation)
+        Url::parse(&raw_url)
+            .ok()
+            .filter(is_allowed_content_navigation)
     };
 
     #[cfg(target_os = "linux")]
@@ -11313,7 +12166,9 @@ fn save_login_credential(
     let now_ms = now_epoch_ms();
     let created = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        browser.passwords.upsert(origin, username, password, now_ms)?
+        browser
+            .passwords
+            .upsert(origin, username, password, now_ms)?
     };
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {});
     Ok(created)
@@ -11482,9 +12337,7 @@ fn autofill_active_tab(
                 return;
             };
             wv.evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, move |res| {
-                let ok = res
-                    .ok()
-                    .is_some_and(|val| val.to_string().trim() == "1");
+                let ok = res.ok().is_some_and(|val| val.to_string().trim() == "1");
                 let _ = tx.send(ok);
             });
         });
@@ -11948,7 +12801,9 @@ fn build_site_info_for_window(
 
     let host = is_web.then(|| host_from_url(&url)).flatten();
     let origin = if is_web {
-        Url::parse(&url).ok().map(|u| u.origin().ascii_serialization())
+        Url::parse(&url)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
     } else {
         None
     };
@@ -11973,10 +12828,13 @@ fn build_site_info_for_window(
                 .and_then(|view| view.tls_info())
                 .map(|(cert, flags)| extract_tls_certificate_info(&cert, flags));
 
-            let context_opt = live_view.as_ref().and_then(|view| view.context()).or_else(|| {
-                let st = app_h.state::<ShellState>();
-                resolve_profile_web_context(&app_h, &st, profile).ok()
-            });
+            let context_opt = live_view
+                .as_ref()
+                .and_then(|view| view.context())
+                .or_else(|| {
+                    let st = app_h.state::<ShellState>();
+                    resolve_profile_web_context(&app_h, &st, profile).ok()
+                });
 
             let (cookies, bytes, types) = if let Some(ctx) = context_opt {
                 storage::linux::inspect_site_storage_and_cookies(&ctx, &url_owned, &host_owned)
@@ -12036,7 +12894,9 @@ fn update_site_permission(
     let profile = state.profile_for(&win)?;
     let now_ms = now_epoch_ms();
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
-        let persist = profile.is_none().then_some(state.site_permissions_path.as_path());
+        let persist = profile
+            .is_none()
+            .then_some(state.site_permissions_path.as_path());
         browser.edit_site_permissions(profile, persist, |store| {
             store.set_permission(&normalized, permission, permission_state, now_ms);
         });
@@ -12058,7 +12918,9 @@ fn reset_site_permissions(
     }
     let profile = state.profile_for(&win)?;
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
-        let persist = profile.is_none().then_some(state.site_permissions_path.as_path());
+        let persist = profile
+            .is_none()
+            .then_some(state.site_permissions_path.as_path());
         browser.edit_site_permissions(profile, persist, |store| {
             store.reset_site(&normalized);
         });
@@ -12092,7 +12954,9 @@ fn respond_permission_prompt(
         match decision {
             PermissionPromptDecision::Allow => {
                 let mut browser = state.browser.lock().expect("shell state lock poisoned");
-                let persist = profile.is_none().then_some(state.site_permissions_path.as_path());
+                let persist = profile
+                    .is_none()
+                    .then_some(state.site_permissions_path.as_path());
                 browser.edit_site_permissions(profile, persist, |store| {
                     for kind in &prompt.permissions {
                         store.set_permission(&prompt.host, *kind, PermissionState::Allow, now_ms);
@@ -12101,7 +12965,9 @@ fn respond_permission_prompt(
             }
             PermissionPromptDecision::Block => {
                 let mut browser = state.browser.lock().expect("shell state lock poisoned");
-                let persist = profile.is_none().then_some(state.site_permissions_path.as_path());
+                let persist = profile
+                    .is_none()
+                    .then_some(state.site_permissions_path.as_path());
                 browser.edit_site_permissions(profile, persist, |store| {
                     for kind in &prompt.permissions {
                         store.set_permission(&prompt.host, *kind, PermissionState::Block, now_ms);
@@ -12284,7 +13150,9 @@ fn delete_browsing_data(
                 let _ = browser.history.save_to_path(&state.history_path);
             }
             if browser.quick_sites_store.clear_since(cutoff_ms) {
-                let _ = browser.quick_sites_store.save_to_path(&state.quick_sites_path);
+                let _ = browser
+                    .quick_sites_store
+                    .save_to_path(&state.quick_sites_path);
             }
         }
         if request.download_history {
@@ -12974,6 +13842,12 @@ fn open_download(
     if is_pdf_path(&path) {
         return open_pdf_in_tab(&app, &state, &win, &path);
     }
+    if is_browser_viewable_local_file_path(&path) {
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Ok(file_url) = Url::from_file_path(&canonical) {
+            return open_url_in_window_tab(&app, &state, &win, file_url);
+        }
+    }
 
     open_path_with_os_app(&path)?;
     sync_shell_after_mutation(&app, &state, &win, |inner| {
@@ -13118,9 +13992,61 @@ async fn render_pdf_page(
 struct StartupArgs {
     window_side: Option<DetachSide>,
     open_downloads: bool,
-    open_pdf: Option<PathBuf>,
+    open_pdfs: Vec<PathBuf>,
     app_mode: bool,
-    url: Option<Url>,
+    urls: Vec<Url>,
+}
+
+impl StartupArgs {
+    #[cfg(target_os = "linux")]
+    fn should_forward_to_running_instance(&self) -> bool {
+        self.window_side.is_none()
+            && !self.app_mode
+            && !self.open_downloads
+            && (!self.open_pdfs.is_empty() || !self.urls.is_empty())
+    }
+}
+
+fn parse_pdf_path_arg(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(url) = Url::parse(trimmed) {
+        if url.scheme() == "file" {
+            return url.to_file_path().ok().filter(|path| is_pdf_path(path));
+        }
+        return None;
+    }
+    if trimmed.starts_with('-') {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    is_pdf_path(&path).then_some(path)
+}
+
+fn parse_local_file_url_arg(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(url) = Url::parse(trimmed) {
+        return is_allowed_local_file_url(&url).then_some(url);
+    }
+    if trimmed.starts_with('-') {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !is_browser_viewable_local_file_path(&path) {
+        return None;
+    }
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        env::current_dir().ok()?.join(path)
+    };
+    let resolved = fs::canonicalize(&abs).unwrap_or(abs);
+    Url::from_file_path(&resolved).ok()
 }
 
 fn parse_startup_args<I, S>(args: I) -> StartupArgs
@@ -13139,25 +14065,235 @@ where
             };
         } else if arg == "--open-downloads" {
             parsed.open_downloads = true;
-        } else if let Some(pdf_path) = arg.strip_prefix("--open-pdf=") {
-            if !pdf_path.is_empty() {
-                parsed.open_pdf = Some(PathBuf::from(pdf_path));
+        } else if let Some(pdf_arg) = arg.strip_prefix("--open-pdf=") {
+            if let Some(pdf_path) = parse_pdf_path_arg(pdf_arg) {
+                parsed.open_pdfs.push(pdf_path);
+            } else if !pdf_arg.is_empty() {
+                parsed.open_pdfs.push(PathBuf::from(pdf_arg));
             }
         } else if let Some(app_url) = arg.strip_prefix("--app=") {
             if let Ok(url) = Url::parse(app_url)
-                && is_allowed_content_navigation(&url)
+                && is_http_or_https_url(&url)
             {
                 parsed.app_mode = true;
-                parsed.url = Some(url);
+                parsed.urls.clear();
+                parsed.urls.push(url);
             }
-        } else if parsed.url.is_none()
-            && let Ok(url) = Url::parse(arg)
+        } else if let Some(pdf_path) = parse_pdf_path_arg(arg) {
+            parsed.open_pdfs.push(pdf_path);
+        } else if let Some(local_url) = parse_local_file_url_arg(arg) {
+            parsed.urls.push(local_url);
+        } else if let Ok(url) = Url::parse(arg)
             && is_allowed_content_navigation(&url)
         {
-            parsed.url = Some(url);
+            parsed.urls.push(url);
         }
     }
     parsed
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize, Deserialize)]
+struct ExternalOpenPayload {
+    #[serde(default)]
+    pdfs: Vec<PathBuf>,
+    #[serde(default)]
+    urls: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn external_open_socket_path() -> PathBuf {
+    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        return PathBuf::from(runtime_dir).join("nimble-open.sock");
+    }
+    let user = env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let safe_user: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    env::temp_dir().join(format!(
+        "nimble-open-{}.sock",
+        if safe_user.is_empty() {
+            "user"
+        } else {
+            &safe_user
+        }
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_external_pdf_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    fs::canonicalize(&abs).unwrap_or(abs)
+}
+
+#[cfg(target_os = "linux")]
+fn try_forward_external_open(startup: &StartupArgs) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    if !startup.should_forward_to_running_instance() {
+        return false;
+    }
+
+    let sock_path = external_open_socket_path();
+    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let payload = ExternalOpenPayload {
+        pdfs: startup
+            .open_pdfs
+            .iter()
+            .map(|p| resolve_external_pdf_path(p))
+            .collect(),
+        urls: startup.urls.iter().map(|u| u.to_string()).collect(),
+        url: None,
+    };
+    let Ok(mut line) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+
+    let mut reply = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut reply).is_ok() && reply.trim() == "OK"
+}
+
+#[cfg(target_os = "linux")]
+fn pick_target_regular_window(app: &AppHandle, state: &ShellState) -> Option<String> {
+    let candidates: Vec<String> = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser
+            .windows
+            .iter()
+            .filter(|(_, inner)| inner.private_session_id.is_none() && !inner.snapshot.app_mode)
+            .map(|(label, _)| label.clone())
+            .collect()
+    };
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(focused) = candidates.iter().find(|label| {
+        app.get_window(label)
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false)
+    }) {
+        return Some(focused.clone());
+    }
+    if candidates.iter().any(|label| label == MAIN_WINDOW_LABEL) {
+        return Some(MAIN_WINDOW_LABEL.to_string());
+    }
+    candidates.into_iter().next()
+}
+
+#[cfg(target_os = "linux")]
+fn handle_external_open_on_main(
+    app: &AppHandle,
+    payload: ExternalOpenPayload,
+) -> Result<(), String> {
+    let state = app.state::<ShellState>();
+    let target_win = pick_target_regular_window(app, &state)
+        .ok_or_else(|| "no regular Nimble window available".to_string())?;
+
+    let mut opened_any = false;
+    for pdf_path in payload.pdfs {
+        if pdf_path.is_file() && is_pdf_path(&pdf_path) {
+            if open_pdf_in_tab(app, &state, &target_win, &pdf_path).is_ok() {
+                opened_any = true;
+            }
+        }
+    }
+
+    let mut incoming_urls = payload.urls;
+    if let Some(legacy_url) = payload.url {
+        incoming_urls.push(legacy_url);
+    }
+    for raw_url in incoming_urls {
+        if let Ok(parsed) = Url::parse(raw_url.trim())
+            && is_allowed_content_navigation(&parsed)
+        {
+            if open_url_in_window_tab(app, &state, &target_win, parsed).is_ok() {
+                opened_any = true;
+            }
+        }
+    }
+
+    if opened_any && let Some(window) = app.get_window(&target_win) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn start_external_open_listener(app: AppHandle) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let sock_path = external_open_socket_path();
+    if sock_path.exists() {
+        if UnixStream::connect(&sock_path).is_ok() {
+            return;
+        }
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    let Ok(listener) = UnixListener::bind(&sock_path) else {
+        return;
+    };
+    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+
+    let _ = std::thread::Builder::new()
+        .name("nimble-open-ipc".to_string())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+                let mut line = String::new();
+                let read_ok = {
+                    let mut limited = BufReader::new(&stream).take(65_536);
+                    limited.read_line(&mut line).is_ok()
+                };
+                if !read_ok || line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(payload) = serde_json::from_str::<ExternalOpenPayload>(line.trim()) else {
+                    continue;
+                };
+                let app_for_main = app.clone();
+                if run_on_gtk_main_sync(&app, move || {
+                    handle_external_open_on_main(&app_for_main, payload)
+                })
+                .is_ok()
+                {
+                    let _ = stream.write_all(b"OK\n");
+                    let _ = stream.flush();
+                }
+            }
+        });
 }
 
 fn apply_window_side_placement(window: &tauri::Window, side: DetachSide) {
@@ -13331,8 +14467,353 @@ fn hydrate_restored_session(session: &PersistedSession) -> Option<HydratedSessio
     })
 }
 
+#[cfg(target_os = "linux")]
+async fn pick_bettermarks_export_path(
+    app: &AppHandle,
+    win: &str,
+    suggested_filename: String,
+) -> Result<Option<PathBuf>, String> {
+    pick_local_file(
+        app,
+        win,
+        "Export BetterMarks Bookmarks — Nimble",
+        gtk::FileChooserAction::Save,
+        "Export",
+        move |chooser| {
+            use gtk::prelude::FileChooserExt;
+
+            chooser.set_do_overwrite_confirmation(true);
+            chooser.set_current_name(&suggested_filename);
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("BetterMarks JSON (*.json)"));
+            filter.add_mime_type("application/json");
+            filter.add_pattern("*.json");
+            chooser.add_filter(filter);
+        },
+    )
+    .await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn pick_bettermarks_export_path(
+    _app: &AppHandle,
+    _win: &str,
+    _suggested_filename: String,
+) -> Result<Option<PathBuf>, String> {
+    Err("Native export dialog is only supported on Linux.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+async fn pick_bettermarks_import_path(
+    app: &AppHandle,
+    win: &str,
+) -> Result<Option<PathBuf>, String> {
+    pick_local_file(
+        app,
+        win,
+        "Import BetterMarks Bookmarks — Nimble",
+        gtk::FileChooserAction::Open,
+        "Import",
+        |chooser| {
+            use gtk::prelude::FileChooserExt;
+
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("BetterMarks JSON (*.json)"));
+            filter.add_mime_type("application/json");
+            filter.add_pattern("*.json");
+            chooser.add_filter(filter);
+        },
+    )
+    .await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn pick_bettermarks_import_path(
+    _app: &AppHandle,
+    _win: &str,
+) -> Result<Option<PathBuf>, String> {
+    Err("Native import dialog is only supported on Linux.".to_string())
+}
+
+#[tauri::command]
+fn ext_bettermarks_load_state(
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<BetterMarksState, String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    Ok(browser.bettermarks.load_hydrated())
+}
+
+#[tauri::command]
+fn ext_bettermarks_save_state(
+    next_state: BetterMarksState,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+    browser.bettermarks.save_state(next_state)
+}
+
+#[tauri::command]
+fn ext_bettermarks_save_bg(
+    data_url: String,
+    old_asset_id: Option<String>,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<SavedBgAsset, String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    browser
+        .bettermarks
+        .save_background_data_url(&data_url, old_asset_id.as_deref())
+}
+
+#[tauri::command]
+fn ext_bettermarks_delete_bg(
+    asset_id: String,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    browser.bettermarks.delete_background(&asset_id)
+}
+
+#[tauri::command]
+fn ext_bettermarks_get_bg(
+    asset_id: String,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<Option<String>, String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    Ok(browser.bettermarks.get_background_data_url(&asset_id))
+}
+
+#[tauri::command]
+async fn ext_bettermarks_import_remote_bg(
+    url: String,
+    webview: Webview,
+    app: AppHandle,
+) -> Result<Option<SavedBgAsset>, String> {
+    let state = app.state::<ShellState>();
+    let _win = trusted_caller_window(&webview, &state)?;
+    let trimmed = url.trim().to_string();
+    if trimmed.starts_with("data:image/") {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        return browser
+            .bettermarks
+            .save_background_data_url(&trimmed, None)
+            .map(Some);
+    }
+    let Ok(parsed) = Url::parse(&trimmed) else {
+        return Ok(None);
+    };
+    if !is_http_or_https_url(&parsed) {
+        return Ok(None);
+    }
+    let downloaded = tauri::async_runtime::spawn_blocking(move || {
+        let output = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "10",
+                "--max-filesize",
+                "10485760",
+                "-A",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ])
+            .arg(parsed.as_str())
+            .output()
+            .ok()?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return None;
+        }
+        Some(output.stdout)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(bytes) = downloaded else {
+        return Ok(None);
+    };
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    Ok(browser.bettermarks.save_background_bytes(&bytes, None).ok())
+}
+
+#[tauri::command]
+async fn ext_bettermarks_get_favicon(
+    domain: String,
+    webview: Webview,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    let state = app.state::<ShellState>();
+    let win = trusted_caller_window(&webview, &state)?;
+    let normalized = domain.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 253 {
+        return Ok(None);
+    }
+
+    // 1. Check disk cache & active browser tabs/history first (instant, zero network)
+    {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        if let Some(cached) = browser.bettermarks.get_cached_favicon(&normalized) {
+            return Ok(Some(cached));
+        }
+        if let Some(inner) = browser.windows.get(&win) {
+            for tab in &inner.snapshot.tabs {
+                if let Some(ref icon) = tab.favicon_data_url
+                    && let Ok(parsed) = Url::parse(&tab.url)
+                    && parsed
+                        .host_str()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&normalized))
+                {
+                    browser.bettermarks.store_cached_favicon(&normalized, icon);
+                    return Ok(Some(icon.clone()));
+                }
+            }
+        }
+        for entry in browser.history.entries() {
+            if let Some(icon) = entry.favicon_data_url
+                && let Ok(parsed) = Url::parse(&entry.url)
+                && parsed
+                    .host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&normalized))
+            {
+                browser.bettermarks.store_cached_favicon(&normalized, &icon);
+                return Ok(Some(icon));
+            }
+        }
+    }
+
+    // 2. Skip network fetch for loopback hosts
+    if matches!(
+        normalized.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0"
+    ) || normalized.ends_with(".localhost")
+    {
+        return Ok(None);
+    }
+
+    // 3. Fetch via Google S2 favicon service (matching BetterMarks on Chrome/Brave) & cache locally
+    let domain_for_fetch = normalized.clone();
+    let fetched = tauri::async_runtime::spawn_blocking(move || {
+        let s2_url = format!("https://www.google.com/s2/favicons?domain={domain_for_fetch}&sz=32");
+        let bytes = fetch_icon_url_bytes(&s2_url)?;
+        let (data_url, _) = encode_fetched_icon_bytes(&bytes)?;
+        Some(data_url)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(ref icon) = fetched {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.bettermarks.store_cached_favicon(&normalized, icon);
+    }
+    Ok(fetched)
+}
+
+#[tauri::command]
+async fn ext_bettermarks_export_json(
+    suggested_filename: String,
+    json_content: String,
+    webview: Webview,
+    app: AppHandle,
+) -> Result<bool, String> {
+    let state = app.state::<ShellState>();
+    let win = trusted_caller_window(&webview, &state)?;
+    let safe_name = if suggested_filename.trim().is_empty() {
+        "bettermarks-export.json".to_string()
+    } else {
+        suggested_filename
+    };
+    let Some(mut dest) = pick_bettermarks_export_path(&app, &win, safe_name).await? else {
+        return Ok(false);
+    };
+    if dest.extension().is_none() {
+        dest.set_extension("json");
+    }
+    write_file_atomic(&dest, json_content.as_bytes())
+        .map_err(|err| format!("failed to write export file: {err}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn ext_bettermarks_import_json(
+    webview: Webview,
+    app: AppHandle,
+) -> Result<Option<ImportedJsonFile>, String> {
+    let state = app.state::<ShellState>();
+    let win = trusted_caller_window(&webview, &state)?;
+    let Some(path) = pick_bettermarks_import_path(&app, &win).await? else {
+        return Ok(None);
+    };
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bettermarks.json")
+        .to_string();
+    let content =
+        fs::read_to_string(&path).map_err(|err| format!("failed to read import file: {err}"))?;
+    Ok(Some(ImportedJsonFile { filename, content }))
+}
+
+#[tauri::command]
+fn ext_bettermarks_open_urls(
+    urls: Vec<String>,
+    active: bool,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    let mut last_snapshot: Option<ShellSnapshot> = None;
+    for raw in urls.into_iter().take(64) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        let Ok(parsed) = Url::parse(&candidate) else {
+            continue;
+        };
+        if !is_allowed_content_navigation(&parsed) {
+            continue;
+        }
+        if active {
+            if let Ok(snap) = open_url_in_window_tab(&app, &state, &win, parsed) {
+                last_snapshot = Some(snap);
+            }
+        } else {
+            let _ = open_url_in_background_tab(&app, &state, &win, parsed);
+        }
+    }
+    if let Some(snap) = last_snapshot {
+        return Ok(snap);
+    }
+    state
+        .snapshot_for(&win)
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        let early_startup = parse_startup_args(env::args().skip(1));
+        if try_forward_external_open(&early_startup) {
+            return;
+        }
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let app_data_dir = app
@@ -13401,11 +14882,32 @@ pub fn run() {
                 ActiveOverlay::Menu,
             );
 
+            let startup_pdf_pages: Vec<(ShellPage, String)> = startup
+                .open_pdfs
+                .iter()
+                .filter(|pdf_path| pdf_path.is_file() && is_pdf_path(pdf_path))
+                .map(|pdf_path| {
+                    let canonical = fs::canonicalize(pdf_path).unwrap_or_else(|_| pdf_path.clone());
+                    let filename = canonical
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Document.pdf")
+                        .to_string();
+                    let page_count = probe_pdf_page_count(&canonical);
+                    (
+                        ShellPage::PdfViewer {
+                            path: canonical.to_string_lossy().to_string(),
+                            filename: filename.clone(),
+                            page_count,
+                        },
+                        filename,
+                    )
+                })
+                .collect();
+
             let restored_session = if persist_session
                 && loaded_preferences.startup == StartupPreference::RestoreSession
-                && startup.url.is_none()
                 && !startup.open_downloads
-                && startup.open_pdf.is_none()
             {
                 hydrate_restored_session(&loaded_workspace_store.active_session())
             } else {
@@ -13424,7 +14926,93 @@ pub fn run() {
                 initial_pending_restore_urls,
                 initial_background_navigation,
                 active_startup_web,
-            ) = if let Some(hydrated) = restored_session {
+            ) = if let Some(mut hydrated) = restored_session {
+                let has_external_targets = !startup_pdf_pages.is_empty() || !startup.urls.is_empty();
+                if has_external_targets {
+                    if let Some((prev_web_id, prev_web_url)) = hydrated.active_startup_web.take() {
+                        hydrated
+                            .pending_restore_urls
+                            .insert(prev_web_id, prev_web_url);
+                    }
+                    hydrated
+                        .background_navigation
+                        .insert(hydrated.active_tab, hydrated.active_navigation.clone());
+
+                    for (pdf_page, filename) in startup_pdf_pages {
+                        let pdf_path_str = match &pdf_page {
+                            ShellPage::PdfViewer { path, .. } => path.as_str(),
+                            _ => "",
+                        };
+                        let existing_id = hydrated.tab_pages.iter().find_map(|(&tab_id, page)| {
+                            matches!(page, ShellPage::PdfViewer { path, .. } if path == pdf_path_str)
+                                .then_some(tab_id)
+                        });
+                        let target_id = if let Some(id) = existing_id {
+                            hydrated.background_navigation.remove(&id);
+                            id
+                        } else {
+                            let id = hydrated.next_tab_id;
+                            hydrated.next_tab_id = hydrated.next_tab_id.saturating_add(1);
+                            hydrated.tab_pages.insert(id, pdf_page.clone());
+                            hydrated.tabs.push(TabSummary {
+                                pinned: false,
+                                muted: false,
+                                site_muted: false,
+                                committed_url: None,
+                                id,
+                                title: filename.clone(),
+                                url: String::new(),
+                                page_kind: pdf_page.kind_str().to_string(),
+                                favicon_data_url: None,
+                                is_loading: false,
+                                is_unloaded: false,
+                            });
+                            id
+                        };
+                        let mut pdf_nav = new_tab_navigation();
+                        pdf_nav.title = filename;
+                        hydrated.active_tab = target_id;
+                        hydrated.active_page = pdf_page;
+                        hydrated.active_navigation = pdf_nav;
+                    }
+
+                    let url_count = startup.urls.len();
+                    for (idx, url) in startup.urls.into_iter().enumerate() {
+                        let id = hydrated.next_tab_id;
+                        hydrated.next_tab_id = hydrated.next_tab_id.saturating_add(1);
+                        let title = fallback_title_for_url(url.as_str());
+                        let mut nav = new_tab_navigation();
+                        nav.url = url.to_string();
+                        nav.title = title.clone();
+                        nav.security = classify_url_security(url.as_str());
+                        hydrated.tab_pages.insert(id, ShellPage::Web);
+                        hydrated.tabs.push(TabSummary {
+                            pinned: false,
+                            muted: false,
+                            site_muted: false,
+                            committed_url: None,
+                            id,
+                            title,
+                            url: url.to_string(),
+                            page_kind: ShellPage::Web.kind_str().to_string(),
+                            favicon_data_url: None,
+                            is_loading: false,
+                            is_unloaded: false,
+                        });
+                        if idx + 1 == url_count {
+                            hydrated
+                                .background_navigation
+                                .insert(hydrated.active_tab, hydrated.active_navigation.clone());
+                            hydrated.active_tab = id;
+                            hydrated.active_page = ShellPage::Web;
+                            hydrated.active_navigation = nav;
+                            hydrated.active_startup_web = Some((id, url));
+                        } else {
+                            hydrated.pending_restore_urls.insert(id, url);
+                            hydrated.background_navigation.insert(id, nav);
+                        }
+                    }
+                }
                 (
                     hydrated.tabs,
                     hydrated.active_tab,
@@ -13438,28 +15026,99 @@ pub fn run() {
                     hydrated.background_navigation,
                     hydrated.active_startup_web,
                 )
+            } else if !startup.open_downloads
+                && (!startup_pdf_pages.is_empty() || !startup.urls.is_empty())
+            {
+                let mut tabs = Vec::with_capacity(startup_pdf_pages.len() + startup.urls.len());
+                let mut pages = HashMap::with_capacity(startup_pdf_pages.len() + startup.urls.len());
+                let mut bg_nav = HashMap::new();
+                let mut pending_urls = HashMap::new();
+                let mut next_id = 0u64;
+                let mut active_tab_id = 0u64;
+                let mut active_page = ShellPage::NewTab;
+                let mut active_nav = new_tab_navigation();
+                let mut startup_web = None;
+
+                let has_urls = !startup.urls.is_empty();
+                let pdf_count = startup_pdf_pages.len();
+                for (idx, (pdf_page, filename)) in startup_pdf_pages.into_iter().enumerate() {
+                    let id = next_id;
+                    next_id = next_id.saturating_add(1);
+                    pages.insert(id, pdf_page.clone());
+                    tabs.push(TabSummary {
+                        pinned: false,
+                        muted: false,
+                        site_muted: false,
+                        committed_url: None,
+                        id,
+                        title: filename.clone(),
+                        url: String::new(),
+                        page_kind: pdf_page.kind_str().to_string(),
+                        favicon_data_url: None,
+                        is_loading: false,
+                        is_unloaded: false,
+                    });
+                    let mut nav = new_tab_navigation();
+                    nav.title = filename;
+                    if !has_urls && idx + 1 == pdf_count {
+                        active_tab_id = id;
+                        active_page = pdf_page;
+                        active_nav = nav;
+                    } else {
+                        bg_nav.insert(id, nav);
+                    }
+                }
+
+                let url_count = startup.urls.len();
+                for (idx, url) in startup.urls.into_iter().enumerate() {
+                    let id = next_id;
+                    next_id = next_id.saturating_add(1);
+                    let title = fallback_title_for_url(url.as_str());
+                    let mut nav = new_tab_navigation();
+                    nav.url = url.to_string();
+                    nav.title = title.clone();
+                    nav.security = classify_url_security(url.as_str());
+                    pages.insert(id, ShellPage::Web);
+                    tabs.push(TabSummary {
+                        pinned: false,
+                        muted: false,
+                        site_muted: false,
+                        committed_url: None,
+                        id,
+                        title,
+                        url: url.to_string(),
+                        page_kind: ShellPage::Web.kind_str().to_string(),
+                        favicon_data_url: None,
+                        is_loading: false,
+                        is_unloaded: false,
+                    });
+                    if idx + 1 == url_count {
+                        active_tab_id = id;
+                        active_page = ShellPage::Web;
+                        active_nav = nav;
+                        startup_web = Some((id, url));
+                    } else {
+                        pending_urls.insert(id, url);
+                        bg_nav.insert(id, nav);
+                    }
+                }
+
+                (
+                    tabs,
+                    active_tab_id,
+                    active_page,
+                    active_nav,
+                    next_id,
+                    HashSet::new(),
+                    pages,
+                    HashMap::new(),
+                    pending_urls,
+                    bg_nav,
+                    startup_web,
+                )
             } else {
                 let (page, title) = if startup.open_downloads {
                     (ShellPage::Downloads, "Downloads".to_string())
-                } else if let Some(ref pdf_path) = startup.open_pdf
-                    && pdf_path.is_file()
-                    && is_pdf_path(pdf_path)
-                {
-                    let canonical = fs::canonicalize(pdf_path).unwrap_or_else(|_| pdf_path.clone());
-                    let filename = canonical
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Document.pdf")
-                        .to_string();
-                    let page_count = probe_pdf_page_count(&canonical);
-                    (
-                        ShellPage::PdfViewer {
-                            path: canonical.to_string_lossy().to_string(),
-                            filename: filename.clone(),
-                            page_count,
-                        },
-                        filename,
-                    )
                 } else {
                     (ShellPage::NewTab, "New tab".to_string())
                 };
@@ -13471,18 +15130,20 @@ pub fn run() {
                     site_muted: false,
                     committed_url: None,
                     id: 0,
-                    title,
+                    title: title.clone(),
                     url: String::new(),
                     page_kind: page.kind_str().to_string(),
                     favicon_data_url: None,
                     is_loading: false,
                     is_unloaded: false,
                 }];
+                let mut nav = new_tab_navigation();
+                nav.title = title;
                 (
                     tabs,
                     0,
                     page,
-                    new_tab_navigation(),
+                    nav,
                     1,
                     HashSet::new(),
                     pages,
@@ -13611,6 +15272,9 @@ pub fn run() {
             );
 
             let loaded_passwords = PasswordVault::load_from_dir(&app_data_dir);
+            let loaded_bettermarks = BetterMarksStore::load_from_dir(
+                crate::extensions::extension_data_dir(&app_data_dir, BETTERMARKS_EXT_ID),
+            );
 
             app.manage(ShellState {
                 fixture_server,
@@ -13641,6 +15305,7 @@ pub fn run() {
                     shields: loaded_shields,
                     site_permissions: loaded_site_permissions,
                     passwords: loaded_passwords,
+                    bettermarks: loaded_bettermarks,
                     cpu_sampler: CpuSampler::default(),
                     windows: windows_map,
                 }),
@@ -13683,12 +15348,30 @@ pub fn run() {
                     sleep_inactive_tabs(&app_for_sleep, &state);
                     glib::ControlFlow::Continue
                 });
+                if persist_session {
+                    start_external_open_listener(app.handle().clone());
+                }
             }
 
-            // Support optional startup URL argument (e.g. `nimble https://example.com`)
-            // or eagerly load ONLY the active restored web tab while background tabs stay lazy.
-            let initial_web_to_load = startup.url.map(|url| (0_u64, url)).or(active_startup_web);
-            if let Some((tab_id, url)) = initial_web_to_load {
+            // Automatically upgrade any existing low-res Quick Sites icons in the background.
+            if persist_session {
+                let upgrade_targets: Vec<(String, String, Vec<String>)> = {
+                    let state = app.state::<ShellState>();
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    browser
+                        .quick_sites_store
+                        .origins_needing_high_res_icons()
+                        .into_iter()
+                        .map(|(origin, url)| (origin, url, Vec::new()))
+                        .collect()
+                };
+                if !upgrade_targets.is_empty() {
+                    schedule_quick_site_icon_upgrades(app.handle().clone(), upgrade_targets);
+                }
+            }
+
+            // Eagerly load ONLY the active startup/restored web tab while background tabs stay lazy.
+            if let Some((tab_id, url)) = active_startup_web {
                 let state = app.state::<ShellState>();
                 let bounds = state
                     .snapshot_for(MAIN_WINDOW_LABEL)
@@ -13808,7 +15491,17 @@ pub fn run() {
             respond_save_password_prompt,
             autofill_active_tab,
             translate_text,
-            copy_plain_text
+            copy_plain_text,
+            ext_bettermarks_load_state,
+            ext_bettermarks_save_state,
+            ext_bettermarks_save_bg,
+            ext_bettermarks_delete_bg,
+            ext_bettermarks_get_bg,
+            ext_bettermarks_import_remote_bg,
+            ext_bettermarks_get_favicon,
+            ext_bettermarks_export_json,
+            ext_bettermarks_import_json,
+            ext_bettermarks_open_urls
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nimble");
@@ -14018,7 +15711,7 @@ mod tests {
         let parsed = parse_startup_args(["--window-side=left", "https://example.com/docs"]);
         assert_eq!(parsed.window_side, Some(DetachSide::Left));
         assert_eq!(
-            parsed.url.as_ref().map(Url::as_str),
+            parsed.urls.first().map(Url::as_str),
             Some("https://example.com/docs")
         );
         assert!(!parsed.open_downloads);
@@ -14028,7 +15721,51 @@ mod tests {
         assert!(dl.open_downloads);
 
         let pdf = parse_startup_args(["--open-pdf=/tmp/report.pdf"]);
-        assert_eq!(pdf.open_pdf, Some(PathBuf::from("/tmp/report.pdf")));
+        assert_eq!(pdf.open_pdfs, vec![PathBuf::from("/tmp/report.pdf")]);
+
+        let positional_pdfs = parse_startup_args([
+            "/home/user/Downloads/MobProg_Reviewer.pdf",
+            "file:///home/user/Downloads/Course%20Slide%201.PDF",
+            "/home/user/Downloads/archive.zip",
+        ]);
+        assert_eq!(
+            positional_pdfs.open_pdfs,
+            vec![
+                PathBuf::from("/home/user/Downloads/MobProg_Reviewer.pdf"),
+                PathBuf::from("/home/user/Downloads/Course Slide 1.PDF"),
+            ]
+        );
+        assert!(positional_pdfs.urls.is_empty());
+
+        let local_files = parse_startup_args([
+            "/home/user/project/index.html",
+            "file:///home/user/My%20Site/about.htm",
+            "/home/user/Downloads/notes.txt",
+            "/home/user/Pictures/photo.png",
+            "file:///etc/passwd",
+        ]);
+        assert!(local_files.open_pdfs.is_empty());
+        assert_eq!(
+            local_files.urls.iter().map(Url::as_str).collect::<Vec<_>>(),
+            vec![
+                "file:///home/user/project/index.html",
+                "file:///home/user/My%20Site/about.htm",
+                "file:///home/user/Downloads/notes.txt",
+                "file:///home/user/Pictures/photo.png",
+            ]
+        );
+
+        let remote_pdf = parse_startup_args(["https://example.com/docs/report.pdf"]);
+        assert!(remote_pdf.open_pdfs.is_empty());
+        assert_eq!(
+            remote_pdf.urls.first().map(Url::as_str),
+            Some("https://example.com/docs/report.pdf")
+        );
+
+        assert_eq!(
+            fallback_title_for_url("file:///home/user/project/index.html"),
+            "index.html"
+        );
 
         assert_eq!(
             parse_pdfinfo_pages("Title: Sample\nPages:          14\n"),
@@ -14355,7 +16092,12 @@ mod tests {
             wallpapers: test_wallpaper_store(),
             shields: ShieldsStore::default(),
             site_permissions: SitePermissionsStore::default(),
-            passwords: PasswordVault::load_from_dir(&std::env::temp_dir().join("nimble-test-vault-1")),
+            passwords: PasswordVault::load_from_dir(
+                &std::env::temp_dir().join("nimble-test-vault-1"),
+            ),
+            bettermarks: BetterMarksStore::load_from_dir(
+                std::env::temp_dir().join("nimble-test-bm-1"),
+            ),
             cpu_sampler: CpuSampler::default(),
             windows: HashMap::new(),
         };
@@ -14413,7 +16155,12 @@ mod tests {
             wallpapers: test_wallpaper_store(),
             shields: ShieldsStore::default(),
             site_permissions: SitePermissionsStore::default(),
-            passwords: PasswordVault::load_from_dir(&std::env::temp_dir().join("nimble-test-vault-2")),
+            passwords: PasswordVault::load_from_dir(
+                &std::env::temp_dir().join("nimble-test-vault-2"),
+            ),
+            bettermarks: BetterMarksStore::load_from_dir(
+                std::env::temp_dir().join("nimble-test-bm-2"),
+            ),
             cpu_sampler: CpuSampler::default(),
             windows: [
                 (MAIN_WINDOW_LABEL.to_string(), regular),
@@ -14931,8 +16678,7 @@ mod tests {
     #[test]
     fn parses_multi_segment_google_translate_payload() {
         let raw = br#"[[["Hello world. ","Kumusta mundo. ",null,null,1],["How are you?","Kumusta ka?",null,null,1]],null,"tl"]"#;
-        let (translated, detected) =
-            parse_google_translate_payload(raw).expect("valid payload");
+        let (translated, detected) = parse_google_translate_payload(raw).expect("valid payload");
         assert_eq!(translated, "Hello world. How are you?");
         assert_eq!(detected.as_deref(), Some("tl"));
     }

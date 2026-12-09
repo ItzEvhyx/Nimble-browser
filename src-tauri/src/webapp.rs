@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use url::Url;
 
-use crate::security::is_allowed_content_navigation;
+use crate::security::is_http_or_https_url;
 
 pub fn sanitize_webapp_slug(title: &str, url: &Url) -> String {
     let source = if !title.trim().is_empty() {
@@ -40,7 +40,7 @@ pub fn build_webapp_desktop_entry(
     icon_name_or_path: &str,
     standalone_window: bool,
 ) -> Result<String, String> {
-    if !is_allowed_content_navigation(url) {
+    if !is_http_or_https_url(url) {
         return Err("Web app shortcuts only support HTTP and HTTPS URLs.".to_string());
     }
     let clean_name: String = name
@@ -151,7 +151,9 @@ mod tests {
         )
         .expect("desktop entry");
         assert!(entry.contains("Name=Claude\n"));
-        assert!(entry.contains("Exec=\"/usr/local/bin/nimble\" \"--app=https://claude.ai/chats\"\n"));
+        assert!(
+            entry.contains("Exec=\"/usr/local/bin/nimble\" \"--app=https://claude.ai/chats\"\n")
+        );
         assert!(entry.contains("Icon=nimble\n"));
 
         let bad = Url::parse("file:///etc/passwd").unwrap();
@@ -164,7 +166,10 @@ mod tests {
     #[test]
     fn sanitizes_webapp_slugs() {
         let url = Url::parse("https://github.com/ItzEvhyx").unwrap();
-        assert_eq!(sanitize_webapp_slug("ItzEvhyx (Yhvhan)", &url), "itzevhyx-yhvhan");
+        assert_eq!(
+            sanitize_webapp_slug("ItzEvhyx (Yhvhan)", &url),
+            "itzevhyx-yhvhan"
+        );
         assert_eq!(sanitize_webapp_slug("   ", &url), "github-com");
     }
 }

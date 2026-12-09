@@ -11,6 +11,8 @@ import { createQrDialog } from "./qrDialog";
 import { createTabLayout } from "./tabLayout";
 import { createTabSearch } from "./tabSearch";
 import { createWallpaperControls } from "./wallpaper";
+import { createExtensionHost } from "./extensions/host";
+import { BETTERMARKS_EXTENSION_ID } from "./extensions/bettermarks/manifest";
 
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -183,6 +185,7 @@ const pdfPageIndicator = document.getElementById("pdf-page-indicator") as HTMLEl
 const pdfZoomOutBtn = document.getElementById("pdf-zoom-out") as HTMLButtonElement;
 const pdfZoomInBtn = document.getElementById("pdf-zoom-in") as HTMLButtonElement;
 const pdfZoomLabel = document.getElementById("pdf-zoom-label") as HTMLElement;
+const pdfSaveCopyBtn = document.getElementById("pdf-save-copy") as HTMLButtonElement;
 const pdfOpenExternalBtn = document.getElementById("pdf-open-external") as HTMLButtonElement;
 const pdfViewport = document.getElementById("pdf-viewport") as HTMLElement;
 const pdfPagesContainer = document.getElementById("pdf-pages-container") as HTMLElement;
@@ -309,12 +312,32 @@ function showShellToast(message: string): void {
   }, 2400);
 }
 
+const extensionHost = createExtensionHost({
+  getSnapshot: () => latestSnapshot,
+  onSnapshot: render,
+  syncInput: syncChromeInput,
+  restoreContentFocus: () => {
+    void invoke("focus_content").catch(() => {});
+  },
+  dismissToolbarOverlays: async () => {
+    if (tabSearch.isOpen()) tabSearch.close(false);
+    if (latestSnapshot?.activeOverlay || latestSnapshot?.toolsVisible) {
+      try {
+        render(await invoke<ShellSnapshot>("dismiss_tools_outside"));
+      } catch {
+        // ignore if already dismissed
+      }
+    }
+  },
+});
+
 const powerControls = createPowerControls({
   state: () => latestSnapshot,
   render,
   patchPreferences,
   flashSettingsSaved,
   showToast: showShellToast,
+  switchTab: (id) => runTabAction({ kind: "select", id }),
   syncInput: syncChromeInput,
   alignBackdrop,
   restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
@@ -325,11 +348,21 @@ const powerControls = createPowerControls({
     }
   },
 });
+async function copyUrlAsQr(url: string): Promise<void> {
+  try {
+    await invoke<string>("copy_url_as_qr_to_clipboard", { url });
+    showShellToast("QR image copied to clipboard — ready to paste");
+  } catch (err) {
+    showShellToast(String(err));
+  }
+}
+
 const tabLayout = createTabLayout({
   state: () => latestSnapshot,
   tabButton: (id) => tabItems.get(id)?.querySelector<HTMLButtonElement>(".tab-select") ?? null,
   run: runTabAction,
   reload: async (tabId, bypassCache) => render(await invoke<ShellSnapshot>("reload_tab", { tabId, bypassCache })),
+  copyTabQr: copyUrlAsQr,
   syncInput: syncChromeInput,
   focusAddress: focusAndSelectAddress,
   restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
@@ -345,6 +378,8 @@ const tabLayout = createTabLayout({
 const tabSearch = createTabSearch({
   state: () => latestSnapshot,
   run: runTabAction,
+  copyTabQr: copyUrlAsQr,
+  openTabMenu: (id, x, y) => tabLayout.openMenu(id, x, y),
   syncInput: syncChromeInput,
   restoreContentFocus: () => { void invoke("focus_content").catch(() => {}); },
   beforeOpen: () => {
@@ -452,6 +487,7 @@ function syncChromeInput(force = false): void {
       findBarEl,
       privacyControls.permissionPromptEl,
       powerControls.savePwPromptEl,
+      extensionHost.noticeEl,
     ]) {
       if (popover.hidden) continue;
       const { left: x, top: y, width, height } = popover.getBoundingClientRect();
@@ -474,15 +510,17 @@ function syncChromeInput(force = false): void {
   const region = {
     rects,
     suggestionsOpen,
-    tabUi: powerControls.isTaskManagerOpen()
-      ? "task-manager"
-      : powerControls.isTranslateOpen()
-        ? "translate"
-        : privacyControls.isDeleteDataOpen() || webappDialog.open
-          ? "delete-data"
-          : tabSearch.isOpen()
-            ? "search"
-            : tabLayout.surface(),
+    tabUi: extensionHost.isOpen()
+      ? "extension"
+      : powerControls.isTaskManagerOpen()
+        ? "task-manager"
+        : powerControls.isTranslateOpen()
+          ? "translate"
+          : privacyControls.isDeleteDataOpen() || webappDialog.open
+            ? "delete-data"
+            : tabSearch.isOpen()
+              ? "search"
+              : tabLayout.surface(),
     tabDropSlots,
   };
   const key = JSON.stringify(region);
@@ -1182,8 +1220,18 @@ function renderQuickSites(sites: QuickSiteRecord[]): void {
       const img = document.createElement("img");
       img.className = "quick-site-favicon";
       img.src = site.faviconDataUrl;
+      img.width = 38;
+      img.height = 38;
+      img.decoding = "async";
       img.alt = "";
       img.setAttribute("aria-hidden", "true");
+      img.addEventListener("error", () => {
+        const mono = document.createElement("span");
+        mono.className = "quick-site-monogram";
+        mono.setAttribute("aria-hidden", "true");
+        mono.textContent = shortQuickSiteName(site).charAt(0).toUpperCase();
+        img.replaceWith(mono);
+      });
       btn.append(img);
     } else {
       const mono = document.createElement("span");
@@ -2450,7 +2498,12 @@ function renderConnectionBadge(
 }
 
 function setAddressIcon(icon: HTMLImageElement, faviconDataUrl?: string | null): void {
-  const favicon = faviconDataUrl?.startsWith("data:image/png;base64,") ? faviconDataUrl : null;
+  const favicon = faviconDataUrl &&
+    (faviconDataUrl.startsWith("data:image/png;base64,") ||
+      faviconDataUrl.startsWith("data:image/webp;base64,") ||
+      faviconDataUrl.startsWith("data:image/svg+xml;base64,"))
+    ? faviconDataUrl
+    : null;
   const src = favicon ?? searchIconUrl;
   icon.classList.toggle("icon-img", !favicon);
   if (icon.getAttribute("src") !== src) icon.src = src;
@@ -3020,6 +3073,11 @@ async function init(): Promise<void> {
     }
   });
 
+  pdfSaveCopyBtn.addEventListener("click", () => {
+    if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
+    void runSavePageAs();
+  });
+
   pdfOpenExternalBtn.addEventListener("click", () => {
     if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
     void invoke("open_download_externally", { path: latestSnapshot.activePage.path });
@@ -3176,6 +3234,10 @@ async function init(): Promise<void> {
       void copyAddressAsQr();
       return;
     }
+    if (event.payload.target === "copy-page-qr") {
+      void copyUrlAsQr("");
+      return;
+    }
     if (event.payload.target === "save-page-as") {
       void runSavePageAs();
       return;
@@ -3184,12 +3246,31 @@ async function init(): Promise<void> {
       privacyControls.openDeleteDataDialog();
       return;
     }
+    if (event.payload.target === "ext:bettermarks:toggle") {
+      extensionHost.toggleExtension(BETTERMARKS_EXTENSION_ID);
+      return;
+    }
+    if (event.payload.target === "ext:bettermarks:categorize") {
+      void extensionHost.triggerCategorizeCurrentTab();
+      return;
+    }
+    if (event.payload.target === "ext:bettermarks:bookmark-all") {
+      void extensionHost.triggerBookmarkAllTabs();
+      return;
+    }
     if (event.payload.target === "tab-search") {
       if (privacyControls.isDeleteDataOpen()) privacyControls.closeDeleteDataDialog();
       tabSearch.toggle();
       return;
     }
-    if (tabLayout.surface() || tabSearch.isOpen() || privacyControls.isDeleteDataOpen()) return;
+    if (
+      extensionHost.isOpen() ||
+      tabLayout.surface() ||
+      tabSearch.isOpen() ||
+      privacyControls.isDeleteDataOpen()
+    ) {
+      return;
+    }
     switch (event.payload.target) {
       case "sidebar-toggle":
         sidebarToggleBtn.focus();
@@ -3326,7 +3407,9 @@ async function init(): Promise<void> {
     try {
       const savedPath = await invoke<string | null>("save_page_as");
       if (savedPath) {
-        showShellToast("Page saved");
+        showShellToast(
+          latestSnapshot?.activePage.kind === "pdf-viewer" ? "PDF saved" : "Page saved",
+        );
       }
     } catch (err) {
       showShellToast(String(err));
@@ -3716,12 +3799,6 @@ async function init(): Promise<void> {
       return;
     }
     lastShellSlashTapMs = 0;
-
-    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "a") {
-      event.preventDefault();
-      tabSearch.toggle();
-      return;
-    }
 
     if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
       event.preventDefault();

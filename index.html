@@ -653,6 +653,9 @@
           <button id="pdf-zoom-in" class="pdf-tool-btn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
         </div>
         <div class="pdf-toolbar-right">
+          <button id="pdf-save-copy" class="pdf-external-btn" type="button" title="Save PDF (Ctrl+S)">
+            Save PDF
+          </button>
           <button id="pdf-open-external" class="pdf-external-btn" type="button" title="Open in external app">
             Open externally
           </button>
@@ -1295,8 +1298,14 @@
         </footer>
       </div>
 
-      <!-- Extensions popup: intentionally blank for M1C -->
-      <div id="view-extensions" class="popup-view popup-view-blank" aria-label="Extensions" hidden></div>
+      <!-- Built-in Extensions popup -->
+      <div id="view-extensions" class="popup-view" aria-label="Extensions" hidden>
+        <header class="popup-header">
+          <h2 class="popup-title">Extensions</h2>
+        </header>
+        <div id="extensions-list" class="extensions-list" role="menu" aria-label="Built-in extensions"></div>
+        <p class="extensions-coming-soon">More extensions coming soon</p>
+      </div>
 
       <div id="view-menu" class="popup-view" hidden>
         <header class="popup-header">
@@ -1637,7 +1646,6 @@
             <path fill-rule="evenodd" d="M10.6 3.1a7.5 7.5 0 1 0 4.42 13.56l4.02 4.02a1.2 1.2 0 0 0 1.7-1.7l-4.03-4.01A7.5 7.5 0 0 0 10.6 3.1Zm0 2.4a5.1 5.1 0 1 1 0 10.2 5.1 5.1 0 0 1 0-10.2Z" clip-rule="evenodd" />
           </svg>
           <input id="tab-search-input" class="tab-search-input" type="text" placeholder="Search Tabs" autocomplete="off" spellcheck="false" aria-label="Search tabs" />
-          <kbd class="tab-search-shortcut">Ctrl+Shift+A</kbd>
         </div>
         <div class="tab-search-body">
           <div id="tab-search-open-section" class="tab-search-section">
@@ -1713,18 +1721,192 @@
     <p id="shell-toast" class="shell-toast" role="status" aria-live="polite" hidden></p>
 
     <dialog id="task-manager-dialog" class="nimble-dialog task-manager-dialog" aria-labelledby="task-manager-title">
-      <header class="nimble-dialog-heading">
-        <div>
-          <h2 id="task-manager-title">Browser Task Manager</h2>
+      <header class="nimble-dialog-heading tm-header">
+        <div class="tm-header-title">
+          <div class="tm-title-row">
+            <h2 id="task-manager-title">Browser Task Manager</h2>
+            <span id="tm-live-pill" class="tm-live-pill" aria-live="polite">
+              <span class="tm-live-dot" aria-hidden="true"></span>
+              <span id="tm-live-label">Live · 1.5s</span>
+            </span>
+          </div>
           <p id="task-manager-summary" class="delete-data-subtitle">Measuring CPU &amp; memory…</p>
         </div>
-        <button id="btn-close-task-manager" class="nimble-dialog-close" type="button" aria-label="Close task manager" autofocus>×</button>
+        <div class="tm-header-actions">
+          <button id="tm-pause-btn" class="tm-toolbar-btn" type="button" aria-pressed="false" title="Pause live updates">
+            Pause
+          </button>
+          <button id="tm-refresh-btn" class="tm-toolbar-btn" type="button" title="Refresh now">
+            Refresh
+          </button>
+          <button id="btn-close-task-manager" class="nimble-dialog-close" type="button" aria-label="Close task manager" autofocus>×</button>
+        </div>
       </header>
-      <div class="task-manager-scroll">
-        <h3 class="task-manager-section-title">Open tabs</h3>
-        <div id="task-manager-tabs" class="task-manager-list" role="list"></div>
-        <h3 class="task-manager-section-title">Browser &amp; WebKit processes</h3>
-        <div id="task-manager-procs" class="task-manager-list" role="list"></div>
+
+      <section class="tm-kpi-grid" aria-label="Resource summary">
+        <article class="tm-kpi-card">
+          <div class="tm-kpi-top">
+            <span class="tm-kpi-label">Memory Usage</span>
+            <span id="tm-kpi-ram-pct" class="tm-kpi-badge">—</span>
+          </div>
+          <strong id="tm-kpi-ram-value" class="tm-kpi-value">—</strong>
+          <span id="tm-kpi-ram-sub" class="tm-kpi-sub">Sampling RAM…</span>
+          <div class="tm-kpi-bar" aria-hidden="true">
+            <div id="tm-kpi-ram-fill" class="tm-kpi-bar-fill is-ram"></div>
+          </div>
+        </article>
+
+        <article class="tm-kpi-card">
+          <div class="tm-kpi-top">
+            <span class="tm-kpi-label">CPU Activity</span>
+            <span id="tm-kpi-cpu-peak" class="tm-kpi-badge">Peak 0.0%</span>
+          </div>
+          <strong id="tm-kpi-cpu-value" class="tm-kpi-value">—</strong>
+          <span id="tm-kpi-cpu-sub" class="tm-kpi-sub">Sampling CPU…</span>
+          <div class="tm-kpi-bar" aria-hidden="true">
+            <div id="tm-kpi-cpu-fill" class="tm-kpi-bar-fill is-cpu"></div>
+          </div>
+        </article>
+
+        <article class="tm-kpi-card">
+          <div class="tm-kpi-top">
+            <span class="tm-kpi-label">Open Tabs</span>
+            <span id="tm-kpi-tabs-badge" class="tm-kpi-badge">0 awake</span>
+          </div>
+          <strong id="tm-kpi-tabs-value" class="tm-kpi-value">—</strong>
+          <span id="tm-kpi-tabs-sub" class="tm-kpi-sub">Loading tabs…</span>
+          <div class="tm-kpi-bar" aria-hidden="true">
+            <div id="tm-kpi-tabs-fill" class="tm-kpi-bar-fill is-tabs"></div>
+          </div>
+        </article>
+
+        <article class="tm-kpi-card">
+          <div class="tm-kpi-top">
+            <span class="tm-kpi-label">Processes</span>
+            <span id="tm-kpi-procs-threads" class="tm-kpi-badge">0 threads</span>
+          </div>
+          <strong id="tm-kpi-procs-value" class="tm-kpi-value">—</strong>
+          <span id="tm-kpi-procs-sub" class="tm-kpi-sub">Browser &amp; WebKit</span>
+          <div class="tm-kpi-bar" aria-hidden="true">
+            <div id="tm-kpi-procs-fill" class="tm-kpi-bar-fill is-procs"></div>
+          </div>
+        </article>
+      </section>
+
+      <nav class="tm-nav-bar" aria-label="Task manager views">
+        <div class="tm-view-tabs" role="tablist">
+          <button id="tm-tab-overview" class="tm-view-tab is-active" type="button" role="tab" aria-selected="true" data-tm-view="overview">
+            Overview &amp; Charts
+          </button>
+          <button id="tm-tab-tabs" class="tm-view-tab" type="button" role="tab" aria-selected="false" data-tm-view="tabs">
+            Open Tabs <span id="tm-count-tabs" class="tm-count-pill">0</span>
+          </button>
+          <button id="tm-tab-procs" class="tm-view-tab" type="button" role="tab" aria-selected="false" data-tm-view="processes">
+            Processes <span id="tm-count-procs" class="tm-count-pill">0</span>
+          </button>
+        </div>
+
+        <div id="tm-list-controls" class="tm-list-controls" hidden>
+          <label class="tm-search-wrap">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M10.6 3.1a7.5 7.5 0 1 0 4.42 13.56l4.02 4.02a1.2 1.2 0 0 0 1.7-1.7l-4.03-4.01A7.5 7.5 0 0 0 10.6 3.1Zm0 2.4a5.1 5.1 0 1 1 0 10.2 5.1 5.1 0 0 1 0-10.2Z" clip-rule="evenodd" />
+            </svg>
+            <input id="tm-search-input" class="tm-search-input" type="search" placeholder="Filter by title, URL, PID, or role…" autocomplete="off" />
+          </label>
+          <select id="tm-sort-select" class="tm-sort-select" aria-label="Sort entries"></select>
+        </div>
+      </nav>
+
+      <div class="task-manager-scroll tm-body">
+        <!-- View 1: Overview & Live Charts -->
+        <div id="tm-view-overview" class="tm-view-panel">
+          <div class="tm-charts-grid">
+            <section class="tm-chart-card" aria-label="Memory history chart">
+              <div class="tm-chart-head">
+                <div>
+                  <h3 class="tm-card-title">Memory History</h3>
+                  <span class="tm-card-sub">Total resident memory (last 60s)</span>
+                </div>
+                <strong id="tm-chart-ram-readout" class="tm-chart-readout is-ram">—</strong>
+              </div>
+              <div id="tm-chart-ram-wrap" class="tm-chart-svg-wrap"></div>
+            </section>
+
+            <section class="tm-chart-card" aria-label="CPU history chart">
+              <div class="tm-chart-head">
+                <div>
+                  <h3 class="tm-card-title">CPU History</h3>
+                  <span class="tm-card-sub">Combined browser CPU % (last 60s)</span>
+                </div>
+                <strong id="tm-chart-cpu-readout" class="tm-chart-readout is-cpu">—</strong>
+              </div>
+              <div id="tm-chart-cpu-wrap" class="tm-chart-svg-wrap"></div>
+            </section>
+          </div>
+
+          <section class="tm-breakdown-card" aria-label="Memory distribution by process type">
+            <div class="tm-chart-head">
+              <div>
+                <h3 class="tm-card-title">Memory Breakdown by Role</h3>
+                <span class="tm-card-sub">Click a category to inspect those processes</span>
+              </div>
+              <span id="tm-breakdown-total" class="tm-card-sub">—</span>
+            </div>
+            <div id="tm-breakdown-bar" class="tm-breakdown-bar" role="img" aria-label="Memory distribution bar"></div>
+            <div id="tm-breakdown-legend" class="tm-breakdown-legend"></div>
+          </section>
+
+          <div class="tm-overview-bottom">
+            <section class="tm-mini-panel">
+              <div class="tm-mini-head">
+                <h3 class="tm-card-title">Top Memory Processes</h3>
+                <button id="tm-jump-procs" class="tm-link-btn" type="button">View all →</button>
+              </div>
+              <div id="tm-overview-procs" class="task-manager-list" role="list"></div>
+            </section>
+
+            <section class="tm-mini-panel">
+              <div class="tm-mini-head">
+                <h3 class="tm-card-title">Open Tabs Snapshot</h3>
+                <button id="tm-jump-tabs" class="tm-link-btn" type="button">Manage all →</button>
+              </div>
+              <div id="tm-overview-tabs" class="task-manager-list" role="list"></div>
+            </section>
+          </div>
+        </div>
+
+        <!-- View 2: Open Tabs -->
+        <div id="tm-view-tabs" class="tm-view-panel" hidden>
+          <div id="tm-tab-filters" class="tm-filter-chips" role="group" aria-label="Filter tabs by status">
+            <button class="tm-chip is-active" type="button" data-tm-tab-filter="all">All</button>
+            <button class="tm-chip" type="button" data-tm-tab-filter="awake">Awake</button>
+            <button class="tm-chip" type="button" data-tm-tab-filter="sleeping">Sleeping</button>
+            <button class="tm-chip" type="button" data-tm-tab-filter="audio">Audio</button>
+            <button class="tm-chip" type="button" data-tm-tab-filter="pinned">Pinned</button>
+          </div>
+          <div id="task-manager-tabs" class="task-manager-list" role="list"></div>
+          <p id="tm-tabs-empty" class="tm-empty-state" hidden>No open tabs match your filter.</p>
+        </div>
+
+        <!-- View 3: Processes -->
+        <div id="tm-view-processes" class="tm-view-panel" hidden>
+          <div id="tm-proc-filters" class="tm-filter-chips" role="group" aria-label="Filter processes by role">
+            <button class="tm-chip is-active" type="button" data-tm-proc-filter="all">All</button>
+            <button class="tm-chip" type="button" data-tm-proc-filter="web">Web Content</button>
+            <button class="tm-chip" type="button" data-tm-proc-filter="browser">Browser Main</button>
+            <button class="tm-chip" type="button" data-tm-proc-filter="gpu">GPU</button>
+            <button class="tm-chip" type="button" data-tm-proc-filter="network">Network</button>
+            <button class="tm-chip" type="button" data-tm-proc-filter="other">Sandbox &amp; Helpers</button>
+          </div>
+          <div class="tm-proc-table-head" aria-hidden="true">
+            <span>Process</span>
+            <span>PID / Threads</span>
+            <span>Memory</span>
+            <span>CPU</span>
+          </div>
+          <div id="task-manager-procs" class="task-manager-list" role="list"></div>
+          <p id="tm-procs-empty" class="tm-empty-state" hidden>No processes match your filter.</p>
+        </div>
       </div>
     </dialog>
 
@@ -1844,6 +2026,11 @@
         <button id="btn-confirm-delete-data" class="nimble-dialog-action delete-data-confirm" type="button">Delete data</button>
       </div>
     </dialog>
+
+    <!-- Built-in Extension Floating Overlay & Notices -->
+    <div id="extension-overlay-backdrop" class="extension-overlay-backdrop" hidden></div>
+    <div id="extension-overlay-host" class="extension-overlay-host" hidden></div>
+    <div id="extension-notice-host" class="extension-notice-host" hidden></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

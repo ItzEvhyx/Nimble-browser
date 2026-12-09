@@ -5,7 +5,7 @@ use qrcode::{Color, EcLevel, QrCode};
 use serde::Serialize;
 use url::Url;
 
-use crate::security::is_allowed_content_navigation;
+use crate::security::is_http_or_https_url;
 
 const QUIET_ZONE_MODULES: usize = 4;
 const TARGET_IMAGE_PX: usize = 384;
@@ -27,7 +27,7 @@ pub struct GeneratedQr {
 }
 
 pub fn generate_qr_for_url(url: &Url) -> Result<GeneratedQr, String> {
-    if !is_allowed_content_navigation(url) {
+    if !is_http_or_https_url(url) {
         return Err("QR code generation is only supported for HTTP and HTTPS links.".to_string());
     }
     let url_str = url.as_str();

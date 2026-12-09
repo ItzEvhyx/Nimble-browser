@@ -426,7 +426,10 @@ pub fn format_dn_summary(raw_dn: &str) -> String {
     let mut org: Option<&str> = None;
     for part in trimmed.split(',') {
         let part = part.trim();
-        if let Some(val) = part.strip_prefix("CN=").or_else(|| part.strip_prefix("cn=")) {
+        if let Some(val) = part
+            .strip_prefix("CN=")
+            .or_else(|| part.strip_prefix("cn="))
+        {
             if !val.trim().is_empty() && cn.is_none() {
                 cn = Some(val.trim());
             }

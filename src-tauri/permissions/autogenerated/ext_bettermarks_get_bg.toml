@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ext-bettermarks-get-bg"
+description = "Enables the ext_bettermarks_get_bg command without any pre-configured scope."
+commands.allow = ["ext_bettermarks_get_bg"]
+
+[[permission]]
+identifier = "deny-ext-bettermarks-get-bg"
+description = "Denies the ext_bettermarks_get_bg command without any pre-configured scope."
+commands.deny = ["ext_bettermarks_get_bg"]

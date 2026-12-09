@@ -15,6 +15,7 @@ pub enum TabUi {
     DeleteData,
     TaskManager,
     Translate,
+    Extension,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

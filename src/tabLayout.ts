@@ -12,6 +12,7 @@ type TabLayoutOptions = {
   tabButton: (id: number) => HTMLButtonElement | null;
   run: (action: TabAction) => Promise<void>;
   reload: (id: number, bypass: boolean) => Promise<void>;
+  copyTabQr: (url: string) => Promise<void>;
   syncInput: () => void;
   restoreContentFocus: () => void;
   focusAddress: () => void;
@@ -35,6 +36,16 @@ export function promptForVerticalTabs(count: number, vertical: boolean, offered:
 function siteOrigin(tab: BrowserTab): string | null {
   if (!tab.committedUrl) return null;
   return /^https?:\/\//.test(tab.committedUrl) ? new URL(tab.committedUrl).origin : null;
+}
+
+function tabShareableUrl(tab: BrowserTab): string | null {
+  const candidate = (tab.committedUrl || tab.url || "").trim();
+  if (!/^https?:\/\//i.test(candidate)) return null;
+  try {
+    return new URL(candidate).toString();
+  } catch {
+    return null;
+  }
 }
 
 export function createTabLayout(options: TabLayoutOptions) {
@@ -109,6 +120,7 @@ export function createTabLayout(options: TabLayoutOptions) {
     if (!tab || !active) { dismissMenu(false); return; }
     const web = tab.pageKind === "web";
     const origin = siteOrigin(tab);
+    const shareUrl = tabShareableUrl(tab);
     const inSplit = state.splitView?.left === id || state.splitView?.right === id;
     const eligible = state.tabs.filter((item) => item.id !== id && item.pageKind === "web");
     const duplicates = state.tabs.some((item) => item.id !== id && !item.pinned && item.committedUrl === tab.committedUrl);
@@ -158,6 +170,18 @@ export function createTabLayout(options: TabLayoutOptions) {
             },
           ],
           [reload(false), reload(true)],
+          [
+            {
+              label: "Turn link into pastable QR",
+              disabled: !shareUrl,
+              run: () => {
+                dismissMenu(false);
+                if (shareUrl) {
+                  void options.copyTabQr(shareUrl).catch(report);
+                }
+              },
+            },
+          ],
           [
             entry("Duplicate tab", "duplicate"),
             entry(tab.pinned ? "Unpin tab" : "Pin tab", "toggle-pin"),

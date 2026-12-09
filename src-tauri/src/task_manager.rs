@@ -12,6 +12,7 @@ pub struct TaskManagerProcessEntry {
     pub label: String,
     pub memory_bytes: u64,
     pub cpu_percent: f64,
+    pub threads: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,9 +23,12 @@ pub struct TaskManagerTabEntry {
     pub title: String,
     pub url: String,
     pub page_kind: String,
+    pub favicon_data_url: Option<String>,
     pub is_active: bool,
     pub is_sleeping: bool,
     pub is_playing_audio: bool,
+    pub is_muted: bool,
+    pub is_pinned: bool,
     pub can_end_process: bool,
 }
 
@@ -32,7 +36,9 @@ pub struct TaskManagerTabEntry {
 #[serde(rename_all = "camelCase")]
 pub struct TaskManagerSnapshot {
     pub total_memory_bytes: u64,
+    pub system_memory_bytes: u64,
     pub total_cpu_percent: f64,
+    pub cpu_cores: u32,
     pub processes: Vec<TaskManagerProcessEntry>,
     pub tabs: Vec<TaskManagerTabEntry>,
 }
@@ -57,16 +63,49 @@ fn read_total_system_cpu_ticks() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_stat(pid: u32) -> Option<(u32, u64)> {
+pub fn read_system_total_memory_bytes() -> u64 {
+    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            return kb.saturating_mul(1024);
+        }
+    }
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_system_total_memory_bytes() -> u64 {
+    0
+}
+
+pub fn available_cpu_cores() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: u32) -> Option<(u32, u64, u32)> {
     let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rparen = raw.rfind(')')?;
     let after = raw.get(rparen + 2..)?;
     let fields: Vec<&str> = after.split_whitespace().collect();
-    // fields[0] = state, fields[1] = ppid, fields[11] = utime, fields[12] = stime
+    // fields[0] = state, fields[1] = ppid, fields[11] = utime, fields[12] = stime, fields[17] = num_threads
     let ppid = fields.get(1)?.parse::<u32>().ok()?;
     let utime = fields.get(11)?.parse::<u64>().ok()?;
     let stime = fields.get(12)?.parse::<u64>().ok()?;
-    Some((ppid, utime.saturating_add(stime)))
+    let threads = fields
+        .get(17)
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1);
+    Some((ppid, utime.saturating_add(stime), threads))
 }
 
 #[cfg(target_os = "linux")]
@@ -109,7 +148,9 @@ fn read_proc_role(pid: u32, main_pid: u32) -> (String, String) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn collect_process_entries(sampler: &mut CpuSampler) -> (Vec<TaskManagerProcessEntry>, u64, f64) {
+pub fn collect_process_entries(
+    sampler: &mut CpuSampler,
+) -> (Vec<TaskManagerProcessEntry>, u64, f64) {
     let main_pid = std::process::id();
     let total_ticks_now = read_total_system_cpu_ticks();
     let total_delta = match (sampler.prev_total_ticks, total_ticks_now) {
@@ -120,10 +161,10 @@ pub fn collect_process_entries(sampler: &mut CpuSampler) -> (Vec<TaskManagerProc
         .map(|n| n.get() as f64)
         .unwrap_or(1.0);
 
-    // Single pass over /proc: capture (ppid, cpu_ticks) for every numeric PID once,
+    // Single pass over /proc: capture (ppid, cpu_ticks, threads) for every numeric PID once,
     // then BFS from main_pid to include direct children and nested WebKit/sandbox descendants.
     let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut ticks_by_pid: HashMap<u32, u64> = HashMap::new();
+    let mut stat_by_pid: HashMap<u32, (u64, u32)> = HashMap::new();
     if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -136,8 +177,8 @@ pub fn collect_process_entries(sampler: &mut CpuSampler) -> (Vec<TaskManagerProc
             let Ok(pid) = name_str.parse::<u32>() else {
                 continue;
             };
-            if let Some((ppid, ticks)) = read_proc_stat(pid) {
-                ticks_by_pid.insert(pid, ticks);
+            if let Some((ppid, ticks, threads)) = read_proc_stat(pid) {
+                stat_by_pid.insert(pid, (ticks, threads));
                 children_by_ppid.entry(ppid).or_default().push(pid);
             }
         }
@@ -165,13 +206,14 @@ pub fn collect_process_entries(sampler: &mut CpuSampler) -> (Vec<TaskManagerProc
     let mut total_cpu = 0.0f64;
 
     for pid in pids {
-        let Some(&proc_ticks) = ticks_by_pid.get(&pid) else {
+        let Some(&(proc_ticks, threads)) = stat_by_pid.get(&pid) else {
             continue;
         };
         next_proc_ticks.insert(pid, proc_ticks);
         let cpu_percent = match (sampler.prev_proc_ticks.get(&pid), total_delta) {
             (Some(&prev_p), Some(dt)) if proc_ticks >= prev_p => {
-                (((proc_ticks - prev_p) as f64 / dt as f64) * 100.0 * num_cpus * 10.0).round() / 10.0
+                (((proc_ticks - prev_p) as f64 / dt as f64) * 100.0 * num_cpus * 10.0).round()
+                    / 10.0
             }
             _ => 0.0,
         };
@@ -185,6 +227,7 @@ pub fn collect_process_entries(sampler: &mut CpuSampler) -> (Vec<TaskManagerProc
             label,
             memory_bytes,
             cpu_percent,
+            threads,
         });
     }
 
@@ -198,15 +241,13 @@ pub fn collect_process_entries(sampler: &mut CpuSampler) -> (Vec<TaskManagerProc
             .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
     });
 
-    (
-        processes,
-        total_memory,
-        (total_cpu * 10.0).round() / 10.0,
-    )
+    (processes, total_memory, (total_cpu * 10.0).round() / 10.0)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn collect_process_entries(_sampler: &mut CpuSampler) -> (Vec<TaskManagerProcessEntry>, u64, f64) {
+pub fn collect_process_entries(
+    _sampler: &mut CpuSampler,
+) -> (Vec<TaskManagerProcessEntry>, u64, f64) {
     (Vec::new(), 0, 0.0)
 }
 
@@ -221,6 +262,9 @@ mod tests {
         assert!(!procs.is_empty());
         assert_eq!(procs[0].pid, std::process::id());
         assert_eq!(procs[0].role, "browser");
+        assert!(procs[0].threads >= 1);
         assert!(total_mem > 0);
+        assert!(read_system_total_memory_bytes() > 0);
+        assert!(available_cpu_cores() >= 1);
     }
 }
