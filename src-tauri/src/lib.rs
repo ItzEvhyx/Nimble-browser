@@ -1037,7 +1037,19 @@ fn chrome_surface_bounds(snapshot: &ShellSnapshot) -> LogicalRect {
     // `input_shape_combine_region` pass-through so `.canvas-rim` renders the same 22px
     // rounded corners around every webpage container as on New Tab (and avoids resizing
     // the topbar WebView on Web <-> New Tab or toolbar transitions).
-    if cfg!(target_os = "linux") {
+    // On other platforms, expand to full viewport whenever an internal shell page
+    // (New Tab, Downloads, Settings, History, etc.) or an interactive shell surface
+    // is visible; otherwise shrink to the topbar strip (`content_rect.y`) so the
+    // content WebView remains unobstructed.
+    let needs_full_viewport = cfg!(target_os = "linux")
+        || snapshot.is_new_tab
+        || snapshot.active_page != ShellPage::Web
+        || snapshot.tools_surface_visible
+        || snapshot.sidebar_surface_visible
+        || snapshot.popup_surface_visible
+        || snapshot.active_overlay.is_some()
+        || snapshot.qr_dialog.is_some();
+    if needs_full_viewport {
         LogicalRect {
             x: 0.0,
             y: 0.0,
@@ -14006,12 +14018,22 @@ impl StartupArgs {
     }
 }
 
+fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 fn parse_pdf_path_arg(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(url) = Url::parse(trimmed) {
+    if !is_windows_drive_path(trimmed)
+        && let Ok(url) = Url::parse(trimmed)
+    {
         if url.scheme() == "file" {
             return url.to_file_path().ok().filter(|path| is_pdf_path(path));
         }
@@ -14029,7 +14051,9 @@ fn parse_local_file_url_arg(raw: &str) -> Option<Url> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(url) = Url::parse(trimmed) {
+    if !is_windows_drive_path(trimmed)
+        && let Ok(url) = Url::parse(trimmed)
+    {
         return is_allowed_local_file_url(&url).then_some(url);
     }
     if trimmed.starts_with('-') {
@@ -15775,36 +15799,73 @@ mod tests {
         let pdf = parse_startup_args(["--open-pdf=/tmp/report.pdf"]);
         assert_eq!(pdf.open_pdfs, vec![PathBuf::from("/tmp/report.pdf")]);
 
-        let positional_pdfs = parse_startup_args([
-            "/home/user/Downloads/MobProg_Reviewer.pdf",
-            "file:///home/user/Downloads/Course%20Slide%201.PDF",
-            "/home/user/Downloads/archive.zip",
-        ]);
+        let (
+            pdf_path_arg,
+            pdf_file_url,
+            expected_pdf_2,
+            archive_arg,
+            html_path_arg,
+            htm_file_url,
+            txt_path_arg,
+            png_path_arg,
+            disallowed_file_url,
+            expected_file_urls,
+        ) = if cfg!(windows) {
+            (
+                r"C:\Users\user\Downloads\MobProg_Reviewer.pdf",
+                "file:///C:/Users/user/Downloads/Course%20Slide%201.PDF",
+                r"C:\Users\user\Downloads\Course Slide 1.PDF",
+                r"C:\Users\user\Downloads\archive.zip",
+                r"C:\Users\user\project\index.html",
+                "file:///C:/Users/user/My%20Site/about.htm",
+                r"C:\Users\user\Downloads\notes.txt",
+                r"C:\Users\user\Pictures\photo.png",
+                "file:///C:/Windows/System32/drivers/etc/hosts",
+                vec![
+                    "file:///C:/Users/user/project/index.html",
+                    "file:///C:/Users/user/My%20Site/about.htm",
+                    "file:///C:/Users/user/Downloads/notes.txt",
+                    "file:///C:/Users/user/Pictures/photo.png",
+                ],
+            )
+        } else {
+            (
+                "/home/user/Downloads/MobProg_Reviewer.pdf",
+                "file:///home/user/Downloads/Course%20Slide%201.PDF",
+                "/home/user/Downloads/Course Slide 1.PDF",
+                "/home/user/Downloads/archive.zip",
+                "/home/user/project/index.html",
+                "file:///home/user/My%20Site/about.htm",
+                "/home/user/Downloads/notes.txt",
+                "/home/user/Pictures/photo.png",
+                "file:///etc/passwd",
+                vec![
+                    "file:///home/user/project/index.html",
+                    "file:///home/user/My%20Site/about.htm",
+                    "file:///home/user/Downloads/notes.txt",
+                    "file:///home/user/Pictures/photo.png",
+                ],
+            )
+        };
+
+        let positional_pdfs = parse_startup_args([pdf_path_arg, pdf_file_url, archive_arg]);
         assert_eq!(
             positional_pdfs.open_pdfs,
-            vec![
-                PathBuf::from("/home/user/Downloads/MobProg_Reviewer.pdf"),
-                PathBuf::from("/home/user/Downloads/Course Slide 1.PDF"),
-            ]
+            vec![PathBuf::from(pdf_path_arg), PathBuf::from(expected_pdf_2)]
         );
         assert!(positional_pdfs.urls.is_empty());
 
         let local_files = parse_startup_args([
-            "/home/user/project/index.html",
-            "file:///home/user/My%20Site/about.htm",
-            "/home/user/Downloads/notes.txt",
-            "/home/user/Pictures/photo.png",
-            "file:///etc/passwd",
+            html_path_arg,
+            htm_file_url,
+            txt_path_arg,
+            png_path_arg,
+            disallowed_file_url,
         ]);
         assert!(local_files.open_pdfs.is_empty());
         assert_eq!(
             local_files.urls.iter().map(Url::as_str).collect::<Vec<_>>(),
-            vec![
-                "file:///home/user/project/index.html",
-                "file:///home/user/My%20Site/about.htm",
-                "file:///home/user/Downloads/notes.txt",
-                "file:///home/user/Pictures/photo.png",
-            ]
+            expected_file_urls
         );
 
         let remote_pdf = parse_startup_args(["https://example.com/docs/report.pdf"]);

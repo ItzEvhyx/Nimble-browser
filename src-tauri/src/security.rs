@@ -456,26 +456,34 @@ mod tests {
         assert!(is_allowed_content_navigation(
             &Url::parse("http://127.0.0.1:41234/").unwrap()
         ));
+        let (file_root, disallowed_file) = if cfg!(windows) {
+            (
+                "file:///C:/Users/user",
+                "file:///C:/Windows/System32/drivers/etc/hosts",
+            )
+        } else {
+            ("file:///home/user", "file:///etc/hosts")
+        };
         assert!(is_allowed_content_navigation(
-            &Url::parse("file:///home/user/project/index.html").unwrap()
+            &Url::parse(&format!("{file_root}/project/index.html")).unwrap()
         ));
         assert!(is_allowed_content_navigation(
-            &Url::parse("file:///home/user/page.HTM").unwrap()
+            &Url::parse(&format!("{file_root}/page.HTM")).unwrap()
         ));
         assert!(!is_allowed_content_navigation(
             &Url::parse("tauri://localhost/index.html").unwrap()
         ));
         assert!(!is_allowed_content_navigation(
-            &Url::parse("file:///etc/hosts").unwrap()
+            &Url::parse(disallowed_file).unwrap()
         ));
         assert!(is_allowed_content_navigation(
-            &Url::parse("file:///home/user/photo.png").unwrap()
+            &Url::parse(&format!("{file_root}/photo.png")).unwrap()
         ));
         assert!(is_allowed_content_navigation(
-            &Url::parse("file:///home/user/video.mp4").unwrap()
+            &Url::parse(&format!("{file_root}/video.mp4")).unwrap()
         ));
         assert!(is_allowed_content_navigation(
-            &Url::parse("file:///home/user/report.pdf").unwrap()
+            &Url::parse(&format!("{file_root}/report.pdf")).unwrap()
         ));
         assert!(is_allowed_content_subresource_url(
             "blob:https://www.canva.com/1234-5678"

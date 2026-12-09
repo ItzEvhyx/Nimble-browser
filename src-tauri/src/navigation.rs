@@ -111,7 +111,16 @@ pub fn parse_address_bar_input(
         return Err(AddressParseError::UnsupportedScheme(lower));
     }
 
-    if trimmed.starts_with('/') {
+    let is_local_abs_path = if cfg!(windows) {
+        let bytes = trimmed.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+    } else {
+        trimmed.starts_with('/')
+    };
+    if is_local_abs_path {
         let local_path = Path::new(trimmed);
         if is_browser_viewable_local_file_path(local_path) || is_local_pdf_path(local_path) {
             let parsed = Url::from_file_path(trimmed).map_err(|()| {
@@ -776,28 +785,30 @@ mod tests {
             classify_url_security("http://example.com/"),
             ConnectionSecurity::Insecure
         );
+        let (sample_file_url, bare_path_input, expected_bare_url) = if cfg!(windows) {
+            (
+                "file:///C:/Users/user/project/index.html",
+                r"C:\Users\user\My Project\demo.htm",
+                "file:///C:/Users/user/My%20Project/demo.htm",
+            )
+        } else {
+            (
+                "file:///home/user/project/index.html",
+                "/home/user/My Project/demo.htm",
+                "file:///home/user/My%20Project/demo.htm",
+            )
+        };
         assert_eq!(
-            classify_url_security("file:///home/user/project/index.html"),
+            classify_url_security(sample_file_url),
             ConnectionSecurity::Local
         );
 
-        let local_html = parse_address_bar_input(
-            "file:///home/user/project/index.html",
-            SearchProvider::Google,
-        )
-        .unwrap();
-        assert_eq!(
-            local_html.url().as_str(),
-            "file:///home/user/project/index.html"
-        );
+        let local_html = parse_address_bar_input(sample_file_url, SearchProvider::Google).unwrap();
+        assert_eq!(local_html.url().as_str(), sample_file_url);
 
         let bare_html_path =
-            parse_address_bar_input("/home/user/My Project/demo.htm", SearchProvider::Google)
-                .unwrap();
-        assert_eq!(
-            bare_html_path.url().as_str(),
-            "file:///home/user/My%20Project/demo.htm"
-        );
+            parse_address_bar_input(bare_path_input, SearchProvider::Google).unwrap();
+        assert_eq!(bare_html_path.url().as_str(), expected_bare_url);
     }
 
     #[test]
