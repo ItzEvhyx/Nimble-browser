@@ -132,6 +132,8 @@ pub fn write_desktop_file(path: &Path, contents: &str, executable: bool) -> Resu
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
     }
+    #[cfg(not(unix))]
+    let _ = executable;
     Ok(())
 }
 

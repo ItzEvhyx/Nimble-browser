@@ -1,3 +1,11 @@
+// Until Milestones P1–P3 extract the WebKitGTK/WebView2/WKWebView engine backends,
+// Linux-only imports, helpers, and variables inside `lib.rs` are unused on non-Linux
+// targets. Keep Linux strictly checked under `-D warnings`.
+#![cfg_attr(
+    not(target_os = "linux"),
+    allow(unused_imports, unused_variables, unused_mut, dead_code)
+)]
+
 #[cfg(target_os = "linux")]
 mod backdrop;
 mod downloads;
@@ -14082,7 +14090,6 @@ where
     parsed
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Serialize, Deserialize)]
 struct ExternalOpenPayload {
     #[serde(default)]
@@ -14115,7 +14122,6 @@ fn external_open_socket_path() -> PathBuf {
     ))
 }
 
-#[cfg(target_os = "linux")]
 fn resolve_external_pdf_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -14165,7 +14171,6 @@ fn try_forward_external_open(startup: &StartupArgs) -> bool {
     reader.read_line(&mut reply).is_ok() && reply.trim() == "OK"
 }
 
-#[cfg(target_os = "linux")]
 fn pick_target_regular_window(app: &AppHandle, state: &ShellState) -> Option<String> {
     let candidates: Vec<String> = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
@@ -14192,7 +14197,6 @@ fn pick_target_regular_window(app: &AppHandle, state: &ShellState) -> Option<Str
     candidates.into_iter().next()
 }
 
-#[cfg(target_os = "linux")]
 fn handle_external_open_on_main(
     app: &AppHandle,
     payload: ExternalOpenPayload,
@@ -14844,9 +14848,16 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let forwarded = parse_startup_args(argv.into_iter().skip(1));
             if !forwarded.open_pdfs.is_empty() || !forwarded.urls.is_empty() {
-                let state = app.state::<ShellState>();
-                let _ =
-                    apply_external_open_targets(app, &state, forwarded.open_pdfs, forwarded.urls);
+                let payload = ExternalOpenPayload {
+                    pdfs: forwarded
+                        .open_pdfs
+                        .iter()
+                        .map(|p| resolve_external_pdf_path(p))
+                        .collect(),
+                    urls: forwarded.urls.into_iter().map(|u| u.to_string()).collect(),
+                    url: None,
+                };
+                let _ = handle_external_open_on_main(app, payload);
             } else if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
                 let _ = window.unminimize();
                 let _ = window.show();
