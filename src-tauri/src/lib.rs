@@ -7356,7 +7356,7 @@ fn activate_tab_with_emit(
 
     #[cfg(not(target_os = "linux"))]
     if let Some(restore_url) = lazy_restore_url {
-        let _ = create_content_view(
+        create_content_view(
             app,
             win,
             id,
@@ -11017,6 +11017,7 @@ fn reload_window_tab(
                 })?;
             }
 
+            #[cfg_attr(not(target_os = "linux"), allow(clippy::question_mark))]
             if let Err(err) = create_content_view(
                 app,
                 win,
