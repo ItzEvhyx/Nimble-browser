@@ -18458,19 +18458,23 @@ mod tests {
         assert!(dismiss_plan.input_region_changed);
         assert!(dismiss_plan.backdrop_relevant_changed);
 
-        // Once close animations settle on a website tab, Linux keeps the full-viewport transparent
-        // overlay (for `.canvas-rim` rounded corners with pass-through Cairo input), while other
-        // platforms shrink to PAGE_TOP.
+        // Once close animations settle on a website tab, `shell-topbar` spans the full viewport
+        // across all platforms (Cairo pass-through on Linux; `BelowContent` behind active content
+        // views on Windows/macOS so top strip, vertical rail, and split divider stay unobstructed).
         inner.snapshot.tools_surface_visible = false;
         inner.snapshot.sidebar_surface_visible = false;
         inner.snapshot.popup_surface_visible = false;
         let compact = chrome_surface_bounds(&inner.snapshot);
-        let expected_height = if cfg!(target_os = "linux") {
-            inner.snapshot.viewport.height
-        } else {
-            inner.snapshot.content_rect.y
-        };
-        assert_eq!(compact.height, expected_height);
+        assert_eq!(compact.height, inner.snapshot.viewport.height);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            platform::webview::compute_non_linux_chrome_mode(
+                &inner.snapshot,
+                false,
+                cfg!(target_os = "windows")
+            ),
+            platform::webview::NonLinuxChromeMode::BelowContent
+        );
 
         // Switching to internal Downloads tab keeps full-viewport shell surface without wallpaper.
         inner.tab_pages.insert(0, ShellPage::Downloads);
@@ -19138,15 +19142,20 @@ mod tests {
         inner.snapshot.navigation.url = "https://example.com/page".to_string();
         test_recompute(&mut inner, home);
 
-        // On Linux, transparent chrome overlay spans the viewport so `.canvas-rim` frames web pages.
-        let expected_idle_height = if cfg!(target_os = "linux") {
-            inner.snapshot.viewport.height
-        } else {
-            inner.snapshot.content_rect.y
-        };
+        // Idle website tabs keep full-viewport `shell-topbar` (Cairo pass-through on Linux;
+        // `BelowContent` behind active content views on Windows/macOS).
         assert_eq!(
             chrome_surface_bounds(&inner.snapshot).height,
-            expected_idle_height
+            inner.snapshot.viewport.height
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            platform::webview::compute_non_linux_chrome_mode(
+                &inner.snapshot,
+                false,
+                cfg!(target_os = "windows")
+            ),
+            platform::webview::NonLinuxChromeMode::BelowContent
         );
 
         let qr = generate_qr_for_url(&Url::parse("https://example.com/target").unwrap()).unwrap();
@@ -19158,12 +19167,19 @@ mod tests {
         inner.pending_qr_png = Some(qr.png_bytes);
         let plan = test_recompute(&mut inner, home);
         assert!(plan.input_region_changed);
-        if cfg!(target_os = "linux") {
-            assert_eq!(
-                chrome_surface_bounds(&inner.snapshot).height,
-                inner.snapshot.viewport.height
-            );
-        }
+        assert_eq!(
+            chrome_surface_bounds(&inner.snapshot).height,
+            inner.snapshot.viewport.height
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            platform::webview::compute_non_linux_chrome_mode(
+                &inner.snapshot,
+                false,
+                cfg!(target_os = "windows")
+            ),
+            platform::webview::NonLinuxChromeMode::AboveFullViewport
+        );
 
         // Verify exact camelCase JSON contract for both `wallpaper` and `qrDialog`.
         let serialized = serde_json::to_value(&inner.snapshot).expect("snapshot serializes");
