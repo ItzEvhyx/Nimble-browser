@@ -52,6 +52,8 @@ function displayHost(url: string, pageKind: string): string {
   if (pageKind === "downloads") return "nimble://downloads";
   if (pageKind === "history") return "nimble://history";
   if (pageKind === "settings") return "nimble://settings";
+  if (pageKind === "privacy-policy") return "nimble://privacy-policy";
+  if (pageKind === "legal-terms") return "nimble://legal-terms";
   if (pageKind === "pdf-viewer") return "local PDF";
   if (!url) return "nimble://newtab";
   try {

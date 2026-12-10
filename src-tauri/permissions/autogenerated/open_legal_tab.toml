@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-legal-tab"
+description = "Enables the open_legal_tab command without any pre-configured scope."
+commands.allow = ["open_legal_tab"]
+
+[[permission]]
+identifier = "deny-open-legal-tab"
+description = "Denies the open_legal_tab command without any pre-configured scope."
+commands.deny = ["open_legal_tab"]

@@ -1,4 +1,4 @@
-export type SearchProvider = "google" | "brave";
+export type SearchProvider = "google" | "brave" | "duckduckgo" | "bing";
 
 export interface PlatformInfo {
   os: "linux" | "windows" | "macos";
@@ -77,6 +77,7 @@ export interface UserPreferences {
   spellcheckLanguages?: string[];
   translateLanguage?: string;
   translateEndpoint?: string;
+  customShortcuts?: Record<string, string>;
 }
 
 export interface TranslateTextResult {
@@ -320,7 +321,15 @@ export type DownloadStatus = "in-progress" | "completed" | "cancelled" | "failed
 
 export type DetachSide = "left" | "right";
 
-export type TabPageKind = "new-tab" | "web" | "downloads" | "history" | "settings" | "pdf-viewer";
+export type TabPageKind =
+  | "new-tab"
+  | "web"
+  | "downloads"
+  | "history"
+  | "settings"
+  | "privacy-policy"
+  | "legal-terms"
+  | "pdf-viewer";
 
 export type ShellPage =
   | { kind: "new-tab" }
@@ -328,6 +337,8 @@ export type ShellPage =
   | { kind: "downloads" }
   | { kind: "history" }
   | { kind: "settings" }
+  | { kind: "privacy-policy" }
+  | { kind: "legal-terms" }
   | { kind: "pdf-viewer"; path: string; filename: string; pageCount: number };
 
 export type ConnectionSecurity =

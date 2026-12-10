@@ -14,11 +14,11 @@ mod fixture;
 mod history;
 mod inspector;
 mod layout;
-mod navigation;
-mod passwords;
+pub mod navigation;
+pub mod passwords;
 mod pinned_projects;
 pub mod platform;
-mod preferences;
+pub mod preferences;
 mod private;
 mod qr;
 mod quick_sites;
@@ -26,9 +26,10 @@ mod security;
 mod session;
 pub mod shields;
 pub mod site_permissions;
+pub mod spellcheck;
 pub mod storage;
 mod suggestions;
-mod system_integration;
+pub mod system_integration;
 mod tab_actions;
 mod tab_drag;
 mod tab_layout;
@@ -301,6 +302,8 @@ pub enum ShellPage {
     Downloads,
     History,
     Settings,
+    PrivacyPolicy,
+    LegalTerms,
     PdfViewer {
         path: String,
         filename: String,
@@ -321,6 +324,8 @@ impl ShellPage {
             Self::Downloads => "downloads",
             Self::History => "history",
             Self::Settings => "settings",
+            Self::PrivacyPolicy => "privacy-policy",
+            Self::LegalTerms => "legal-terms",
             Self::PdfViewer { .. } => "pdf-viewer",
         }
     }
@@ -1203,14 +1208,106 @@ fn init_linux_shell_layers(
                 glib::Propagation::Proceed
             });
 
-            // Append "Turn link into pastable QR" to the address bar's native GTK context menu.
+            // Shell context menu: treat Quick Site / chrome links as real links (never images),
+            // suppress stray image menus on UI icons, and keep the address bar QR action.
             let app_for_ctx = app_for_realize.clone();
             let win_for_ctx = win_label.clone();
             topbar_wv.connect_context_menu(move |_view, menu, _event, hit_test| {
                 use webkit2gtk::{ContextMenuExt, HitTestResultExt};
 
-                if !hit_test.context_is_editable() {
+                if hit_test.context_is_link()
+                    && let Some(parsed_url) = hit_test
+                        .link_uri()
+                        .and_then(|raw_uri| Url::parse(raw_uri.as_str()).ok())
+                        .filter(is_allowed_content_navigation)
+                {
+                    menu.remove_all();
+
+                    let app_tab = app_for_ctx.clone();
+                    let win_tab = win_for_ctx.clone();
+                    let url_tab = parsed_url.clone();
+
+                    let app_win = app_for_ctx.clone();
+                    let win_source = win_for_ctx.clone();
+                    let url_win = parsed_url.clone();
+
+                    let app_private = app_for_ctx.clone();
+                    let win_private = win_for_ctx.clone();
+                    let url_private = parsed_url.clone();
+
+                    let url_copy = parsed_url.to_string();
+
+                    let app_qr = app_for_ctx.clone();
+                    let win_qr = win_for_ctx.clone();
+                    let url_qr = parsed_url.clone();
+
+                    let url_copy_qr = parsed_url;
+
+                    prepend_link_context_menu_items(
+                        menu,
+                        LinkMenuCallbacks {
+                            open_in_new_tab: Box::new(move || {
+                                let app_h = app_tab.clone();
+                                let win_h = win_tab.clone();
+                                let url_h = url_tab.clone();
+                                glib::idle_add_local_once(move || {
+                                    let state = app_h.state::<ShellState>();
+                                    let _ = open_url_in_background_tab(
+                                        &app_h, &state, &win_h, url_h, true,
+                                    );
+                                });
+                            }),
+                            open_in_new_window: Box::new(move || {
+                                let app_h = app_win.clone();
+                                let source = win_source.clone();
+                                let url_h = url_win.clone();
+                                glib::idle_add_local_once(move || {
+                                    let _ = open_link_in_window(&app_h, &source, url_h, false);
+                                });
+                            }),
+                            open_in_private_window: Box::new(move || {
+                                let app_h = app_private.clone();
+                                let source = win_private.clone();
+                                let url_h = url_private.clone();
+                                glib::idle_add_local_once(move || {
+                                    let _ = open_link_in_window(&app_h, &source, url_h, true);
+                                });
+                            }),
+                            copy_link_address: Box::new(move || {
+                                let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+                                clipboard.set_text(&url_copy);
+                                clipboard.store();
+                            }),
+                            create_qr: Box::new(move || {
+                                let app_h = app_qr.clone();
+                                let win_h = win_qr.clone();
+                                let url_h = url_qr.clone();
+                                glib::idle_add_local_once(move || {
+                                    let state = app_h.state::<ShellState>();
+                                    let active_tab = state
+                                        .snapshot_for(&win_h)
+                                        .map(|s| s.active_tab)
+                                        .unwrap_or(0);
+                                    let _ = open_qr_dialog_for_link(
+                                        &app_h, &state, &win_h, active_tab, &url_h,
+                                    );
+                                });
+                            }),
+                            copy_link_qr: Box::new(move || {
+                                let url_h = url_copy_qr.clone();
+                                glib::idle_add_local_once(move || {
+                                    if let Ok(generated) = generate_qr_for_url(&url_h) {
+                                        let _ = copy_qr_png_to_clipboard(&generated.png_bytes);
+                                    }
+                                });
+                            }),
+                        },
+                    );
                     return false;
+                }
+
+                if !hit_test.context_is_editable() {
+                    return hit_test.context_is_image();
                 }
                 if menu.n_items() > 0 {
                     menu.append(&webkit2gtk::ContextMenuItem::new_separator());
@@ -2409,6 +2506,16 @@ fn recompute_layout_and_visibility(
                 tab.url = "nimble://settings".to_string();
                 tab.is_loading = false;
             }
+            ShellPage::PrivacyPolicy => {
+                tab.title = "Privacy Policy".to_string();
+                tab.url = "nimble://privacy-policy".to_string();
+                tab.is_loading = false;
+            }
+            ShellPage::LegalTerms => {
+                tab.title = "Legal Terms".to_string();
+                tab.url = "nimble://legal-terms".to_string();
+                tab.is_loading = false;
+            }
             ShellPage::PdfViewer { filename, path, .. } => {
                 tab.title = filename;
                 tab.url = path;
@@ -3456,16 +3563,505 @@ fn schedule_quick_site_icon_upgrades(app: AppHandle, targets: Vec<(String, Strin
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Default)]
+struct SpellContextTarget {
+    word: String,
+    editable: bool,
+    selection: String,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static LAST_SPELL_CONTEXT: RefCell<HashMap<(String, u64), SpellContextTarget>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(target_os = "linux")]
+fn nimble_spell_and_a11y_user_script(
+    spellcheck_enabled: bool,
+    default_font_family: &str,
+) -> webkit2gtk::UserScript {
+    let font_json =
+        serde_json::to_string(default_font_family.trim()).unwrap_or_else(|_| "\"\"".to_string());
+    let enabled_js = if spellcheck_enabled { "true" } else { "false" };
+    let source = format!(
+        r#"(function() {{
+  var INITIAL_SPELL_ENABLED = {enabled_js};
+  var INITIAL_FONT_FAMILY = {font_json};
+
+  function applyFontFamily(family) {{
+    try {{
+      var existing = document.getElementById("__nimble-a11y-font");
+      var clean = (family || "").trim();
+      if (!clean) {{
+        if (existing) existing.remove();
+        return;
+      }}
+      if (!existing) {{
+        existing = document.createElement("style");
+        existing.id = "__nimble-a11y-font";
+        (document.head || document.documentElement).appendChild(existing);
+      }}
+      var isGeneric = /^(sans-serif|serif|monospace)$/i.test(clean);
+      var cssFont = isGeneric ? clean : ('"' + clean.replace(/"/g, '\\"') + '", sans-serif');
+      var extraMono = /^monospace$/i.test(clean) ? ", code, pre, kbd, samp" : "";
+      existing.textContent =
+        "html, body, p, li, article, main, section, blockquote, td, th, label, input, textarea, button, select" +
+        extraMono +
+        " {{ font-family: " + cssFont + " !important; }}";
+    }} catch (_) {{}}
+  }}
+  window.__nimbleApplyFontFamily = applyFontFamily;
+  applyFontFamily(INITIAL_FONT_FAMILY);
+
+  if (window.__nimbleSpellHooked) {{
+    if (typeof window.__nimbleSetSpellcheck === "function") {{
+      window.__nimbleSetSpellcheck(INITIAL_SPELL_ENABLED);
+    }}
+    return;
+  }}
+  window.__nimbleSpellHooked = true;
+  window.__nimbleSpellEnabled = INITIAL_SPELL_ENABLED;
+  window.__nimbleSpellTarget = null;
+
+  var checkSeq = 0;
+  var activeCheckEl = null;
+  var debounceTimer = null;
+  var mirrorEl = null;
+
+  function ensureSpellStyle() {{
+    if (document.getElementById("__nimble-spell-style")) return;
+    var st = document.createElement("style");
+    st.id = "__nimble-spell-style";
+    st.textContent =
+      "::highlight(nimble-spelling) {{ text-decoration: wavy underline #ef4444; text-decoration-thickness: 1.5px; text-underline-offset: 2px; }}\n" +
+      ".__nimble-spell-mirror {{ position: fixed; pointer-events: none; z-index: 2147483640; overflow: hidden; color: transparent !important; background: transparent !important; border-color: transparent !important; box-sizing: border-box; }}\n" +
+      ".__nimble-spell-mirror .__nimble-bad {{ color: transparent !important; text-decoration: wavy underline #ef4444; text-decoration-thickness: 1.5px; text-underline-offset: 2px; }}";
+    (document.head || document.documentElement).appendChild(st);
+  }}
+  ensureSpellStyle();
+
+  function clearVisualSpellHighlights() {{
+    try {{
+      if (window.CSS && CSS.highlights) CSS.highlights.delete("nimble-spelling");
+    }} catch (_) {{}}
+    if (mirrorEl && mirrorEl.parentNode) {{
+      mirrorEl.parentNode.removeChild(mirrorEl);
+    }}
+    mirrorEl = null;
+  }}
+
+  function isEditableField(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    if (el.getAttribute && el.getAttribute("spellcheck") === "false") return false;
+    if (el.tagName === "TEXTAREA") return !el.readOnly && !el.disabled;
+    if (el.tagName === "INPUT") {{
+      var t = (el.type || "text").toLowerCase();
+      return !el.readOnly && !el.disabled && (t === "text" || t === "search" || t === "email" || t === "");
+    }}
+    return Boolean(el.isContentEditable);
+  }}
+
+  function postSpell(payload) {{
+    try {{
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleSpell) {{
+        window.webkit.messageHandlers.nimbleSpell.postMessage(JSON.stringify(payload));
+      }}
+    }} catch (_) {{}}
+  }}
+
+  function escapeHtml(s) {{
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }}
+
+  function renderInputMirror(el, badSet) {{
+    if (!badSet.size || !document.body || document.activeElement !== el) {{
+      if (mirrorEl && mirrorEl.parentNode) mirrorEl.parentNode.removeChild(mirrorEl);
+      mirrorEl = null;
+      return;
+    }}
+    var rect = el.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    var cs = window.getComputedStyle(el);
+    if (!mirrorEl) {{
+      mirrorEl = document.createElement("div");
+      mirrorEl.className = "__nimble-spell-mirror";
+      document.body.appendChild(mirrorEl);
+    }}
+    var s = mirrorEl.style;
+    s.left = rect.left + "px";
+    s.top = rect.top + "px";
+    s.width = rect.width + "px";
+    s.height = rect.height + "px";
+    s.font = cs.font;
+    s.fontFamily = cs.fontFamily;
+    s.fontSize = cs.fontSize;
+    s.fontWeight = cs.fontWeight;
+    s.fontStyle = cs.fontStyle;
+    s.letterSpacing = cs.letterSpacing;
+    s.lineHeight = cs.lineHeight;
+    s.textAlign = cs.textAlign;
+    s.textIndent = cs.textIndent;
+    s.paddingTop = cs.paddingTop;
+    s.paddingRight = cs.paddingRight;
+    s.paddingBottom = cs.paddingBottom;
+    s.paddingLeft = cs.paddingLeft;
+    s.borderWidth = cs.borderWidth;
+    s.borderStyle = "solid";
+    s.whiteSpace = el.tagName === "TEXTAREA" ? "pre-wrap" : "pre";
+    s.wordWrap = el.tagName === "TEXTAREA" ? "break-word" : "normal";
+    s.overflowWrap = cs.overflowWrap;
+
+    var val = el.value || "";
+    var html = "";
+    var last = 0;
+    var re = /[A-Za-z][A-Za-z']{{1,31}}/g;
+    var m;
+    while ((m = re.exec(val)) !== null) {{
+      html += escapeHtml(val.slice(last, m.index));
+      var w = m[0];
+      if (badSet.has(w)) {{
+        html += '<span class="__nimble-bad">' + escapeHtml(w) + "</span>";
+      }} else {{
+        html += escapeHtml(w);
+      }}
+      last = m.index + w.length;
+    }}
+    html += escapeHtml(val.slice(last));
+    if (el.tagName === "TEXTAREA") html += "\n";
+    mirrorEl.innerHTML = html;
+    mirrorEl.scrollTop = el.scrollTop;
+    mirrorEl.scrollLeft = el.scrollLeft;
+  }}
+
+  function applyHighlightsToEditable(el, badWords) {{
+    clearVisualSpellHighlights();
+    if (!window.__nimbleSpellEnabled || !el || !badWords || !badWords.length) return;
+    var badSet = new Set(badWords);
+    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {{
+      renderInputMirror(el, badSet);
+      return;
+    }}
+    if (!el.isContentEditable || !window.CSS || !CSS.highlights || typeof Highlight === "undefined") return;
+    try {{
+      var ranges = [];
+      var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      var node;
+      while ((node = walker.nextNode())) {{
+        var txt = node.nodeValue || "";
+        var re = /[A-Za-z][A-Za-z']{{1,31}}/g;
+        var m;
+        while ((m = re.exec(txt)) !== null) {{
+          if (badSet.has(m[0])) {{
+            var r = document.createRange();
+            r.setStart(node, m.index);
+            r.setEnd(node, m.index + m[0].length);
+            ranges.push(r);
+          }}
+        }}
+      }}
+      if (ranges.length) {{
+        CSS.highlights.set("nimble-spelling", new Highlight(...ranges));
+      }}
+    }} catch (_) {{}}
+  }}
+
+  window.__nimbleSpellApply = function(seq, badWords) {{
+    if (seq !== checkSeq || !window.__nimbleSpellEnabled) return;
+    applyHighlightsToEditable(activeCheckEl, badWords);
+  }};
+
+  function scheduleSpellCheck(el) {{
+    if (!window.__nimbleSpellEnabled) {{
+      clearVisualSpellHighlights();
+      return;
+    }}
+    if (!isEditableField(el)) return;
+    activeCheckEl = el;
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(function() {{
+      if (!window.__nimbleSpellEnabled || !activeCheckEl) return;
+      var text = (activeCheckEl.tagName === "INPUT" || activeCheckEl.tagName === "TEXTAREA")
+        ? (activeCheckEl.value || "")
+        : (activeCheckEl.innerText || "");
+      var matches = text.match(/[A-Za-z][A-Za-z']{{1,31}}/g) || [];
+      if (!matches.length) {{
+        clearVisualSpellHighlights();
+        return;
+      }}
+      var unique = Array.from(new Set(matches)).slice(0, 180);
+      var seq = ++checkSeq;
+      postSpell({{ kind: "check", seq: seq, words: unique }});
+    }}, 220);
+  }}
+
+  window.__nimbleSetSpellcheck = function(enabled) {{
+    window.__nimbleSpellEnabled = Boolean(enabled);
+    if (!window.__nimbleSpellEnabled) {{
+      clearVisualSpellHighlights();
+    }} else if (document.activeElement && isEditableField(document.activeElement)) {{
+      scheduleSpellCheck(document.activeElement);
+    }}
+  }};
+
+  function expandWordBounds(text, offset) {{
+    var isWordChar = function(ch) {{ return /[A-Za-z']/.test(ch); }};
+    var start = Math.max(0, Math.min(offset, text.length));
+    if (start > 0 && (start === text.length || !isWordChar(text[start])) && isWordChar(text[start - 1])) {{
+      start -= 1;
+    }}
+    if (start >= text.length || !isWordChar(text[start])) return null;
+    var end = start;
+    while (start > 0 && isWordChar(text[start - 1])) start -= 1;
+    while (end < text.length && isWordChar(text[end])) end += 1;
+    var word = text.slice(start, end).replace(/^'+|'+$/g, "");
+    if (word.length < 2) return null;
+    return {{ start: start, end: end, word: word }};
+  }}
+
+  function extractSingleWord(str) {{
+    var cleaned = (str || "").trim().replace(/^[^A-Za-z']+|[^A-Za-z']+$/g, "");
+    return /^[A-Za-z][A-Za-z']{{1,31}}$/.test(cleaned) ? cleaned : "";
+  }}
+
+  function captureContextTarget(ev) {{
+    try {{
+      var el = (ev && ev.target && ev.target.nodeType === 1) ? ev.target : document.activeElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {{
+        var val = el.value || "";
+        var s = typeof el.selectionStart === "number" ? el.selectionStart : 0;
+        var e = typeof el.selectionEnd === "number" ? el.selectionEnd : s;
+        var editable = isEditableField(el);
+        var selected = e > s ? val.slice(s, e) : "";
+        var single = extractSingleWord(selected);
+        if (single) {{
+          var trimmedStart = s + selected.indexOf(single);
+          window.__nimbleSpellTarget = {{ el: el, isInput: true, start: trimmedStart, end: trimmedStart + single.length, word: single, editable: editable }};
+          postSpell({{ kind: "context", word: single, editable: editable, selection: selected.trim() }});
+          return;
+        }}
+        if (!selected && editable) {{
+          var bounds = expandWordBounds(val, s);
+          if (bounds) {{
+            window.__nimbleSpellTarget = {{ el: el, isInput: true, start: bounds.start, end: bounds.end, word: bounds.word, editable: true }};
+            postSpell({{ kind: "context", word: bounds.word, editable: true, selection: "" }});
+            return;
+          }}
+        }}
+        window.__nimbleSpellTarget = null;
+        postSpell({{ kind: "context", word: "", editable: editable, selection: selected.trim() }});
+        return;
+      }}
+
+      var sel = window.getSelection ? window.getSelection() : null;
+      var selText = sel ? String(sel).trim() : "";
+      if (sel && sel.rangeCount > 0 && selText) {{
+        var r = sel.getRangeAt(0).cloneRange();
+        var hostEl = r.commonAncestorContainer.nodeType === 1 ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
+        var editable = Boolean(hostEl && hostEl.isContentEditable);
+        var single = extractSingleWord(selText);
+        window.__nimbleSpellTarget = single ? {{ el: hostEl, isInput: false, range: r, word: single, editable: editable }} : null;
+        postSpell({{ kind: "context", word: single, editable: editable, selection: selText }});
+        return;
+      }}
+
+      if (ev && typeof ev.clientX === "number" && document.caretRangeFromPoint) {{
+        var cr = document.caretRangeFromPoint(ev.clientX, ev.clientY);
+        if (cr && cr.startContainer && cr.startContainer.nodeType === 3) {{
+          var txt = cr.startContainer.nodeValue || "";
+          var bounds = expandWordBounds(txt, cr.startOffset);
+          if (bounds) {{
+            var host = cr.startContainer.parentElement;
+            var editable = Boolean(host && host.isContentEditable);
+            var wr = document.createRange();
+            wr.setStart(cr.startContainer, bounds.start);
+            wr.setEnd(cr.startContainer, bounds.end);
+            window.__nimbleSpellTarget = {{ el: host, isInput: false, range: wr, word: bounds.word, editable: editable }};
+            postSpell({{ kind: "context", word: bounds.word, editable: editable, selection: "" }});
+            return;
+          }}
+        }}
+      }}
+
+      window.__nimbleSpellTarget = null;
+      postSpell({{ kind: "context", word: "", editable: false, selection: "" }});
+    }} catch (_) {{}}
+  }}
+
+  window.__nimbleSpellReplace = function(replacement) {{
+    var target = window.__nimbleSpellTarget;
+    if (!target || !target.editable || !replacement) return false;
+    try {{
+      if (target.isInput && target.el) {{
+        var el = target.el;
+        el.focus();
+        el.setRangeText(replacement, target.start, target.end, "end");
+        el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+        el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+        scheduleSpellCheck(el);
+        return true;
+      }}
+      if (target.range) {{
+        var sel = window.getSelection();
+        if (sel) {{
+          sel.removeAllRanges();
+          sel.addRange(target.range);
+        }}
+        if (!document.execCommand("insertText", false, replacement)) {{
+          target.range.deleteContents();
+          target.range.insertNode(document.createTextNode(replacement));
+        }}
+        if (target.el) {{
+          target.el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+          scheduleSpellCheck(target.el);
+        }}
+        return true;
+      }}
+    }} catch (_) {{}}
+    return false;
+  }};
+
+  document.addEventListener("input", function(ev) {{ scheduleSpellCheck(ev.target); }}, true);
+  document.addEventListener("focusin", function(ev) {{ scheduleSpellCheck(ev.target); }}, true);
+  document.addEventListener("focusout", function() {{
+    if (mirrorEl && mirrorEl.parentNode) mirrorEl.parentNode.removeChild(mirrorEl);
+    mirrorEl = null;
+  }}, true);
+  document.addEventListener("scroll", function(ev) {{
+    if (mirrorEl && activeCheckEl && ev.target === activeCheckEl) {{
+      mirrorEl.scrollTop = activeCheckEl.scrollTop;
+      mirrorEl.scrollLeft = activeCheckEl.scrollLeft;
+    }}
+  }}, true);
+  document.addEventListener("mousedown", function(ev) {{
+    if (ev.button === 2) captureContextTarget(ev);
+  }}, true);
+  document.addEventListener("contextmenu", function(ev) {{
+    captureContextTarget(ev);
+  }}, true);
+  document.addEventListener("selectionchange", function() {{
+    captureContextTarget(null);
+  }}, true);
+}})();"#,
+    );
+    webkit2gtk::UserScript::new(
+        &source,
+        webkit2gtk::UserContentInjectedFrames::TopFrame,
+        webkit2gtk::UserScriptInjectionTime::End,
+        &[],
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn attach_spellcheck_handler_to_manager(
+    app: &AppHandle,
+    win: &str,
+    tab_id: u64,
+    manager: &webkit2gtk::UserContentManager,
+    prefs: &UserPreferences,
+) {
+    use webkit2gtk::{UserContentManagerExt, WebViewExt};
+
+    manager.add_script(&nimble_spell_and_a11y_user_script(
+        prefs.spellcheck_enabled,
+        &prefs.default_font_family,
+    ));
+
+    if !manager.register_script_message_handler("nimbleSpell") {
+        return;
+    }
+
+    let app_spell = app.clone();
+    let win_spell = win.to_string();
+    manager.connect_script_message_received(Some("nimbleSpell"), move |_mgr, js_result| {
+        let Some(val) = js_result.js_value() else {
+            return;
+        };
+        let raw = val.to_string();
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "kebab-case")]
+        enum SpellMsg {
+            Context {
+                word: String,
+                editable: bool,
+                selection: String,
+            },
+            Check {
+                seq: u64,
+                words: Vec<String>,
+            },
+        }
+        let Ok(msg) = serde_json::from_str::<SpellMsg>(&raw) else {
+            return;
+        };
+        match msg {
+            SpellMsg::Context {
+                word,
+                editable,
+                selection,
+            } => {
+                LAST_SPELL_CONTEXT.with(|cell| {
+                    cell.borrow_mut().insert(
+                        (win_spell.clone(), tab_id),
+                        SpellContextTarget {
+                            word,
+                            editable,
+                            selection,
+                        },
+                    );
+                });
+            }
+            SpellMsg::Check { seq, words } => {
+                let bad = spellcheck::find_misspelled(&words);
+                let bad_json = serde_json::to_string(&bad).unwrap_or_else(|_| "[]".to_string());
+                let js = format!(
+                    "window.__nimbleSpellApply && window.__nimbleSpellApply({seq}, {bad_json});"
+                );
+                CONTENT_LAYERS.with(|cell| {
+                    if let Some(wv) = cell
+                        .borrow()
+                        .get(&win_spell)
+                        .and_then(|layer| layer.content_views.get(&tab_id))
+                    {
+                        wv.evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
+                    }
+                });
+                let _ = &app_spell;
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
 fn apply_preferences_to_webview(wv: &webkit2gtk::WebView, prefs: &UserPreferences) {
     use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt};
 
     if let Some(settings) = WebViewExt::settings(wv) {
-        let font_family = if prefs.default_font_family.trim().is_empty() {
+        let trimmed = prefs.default_font_family.trim();
+        let font_family = if trimmed.is_empty() {
             "sans-serif"
         } else {
-            prefs.default_font_family.trim()
+            trimmed
         };
         settings.set_default_font_family(font_family);
+        if trimmed.is_empty() {
+            settings.set_sans_serif_font_family("sans-serif");
+            settings.set_serif_font_family("serif");
+            settings.set_monospace_font_family("monospace");
+        } else if trimmed.eq_ignore_ascii_case("serif") {
+            settings.set_sans_serif_font_family("serif");
+            settings.set_serif_font_family("serif");
+            settings.set_monospace_font_family("monospace");
+        } else if trimmed.eq_ignore_ascii_case("monospace") {
+            settings.set_sans_serif_font_family("monospace");
+            settings.set_serif_font_family("monospace");
+            settings.set_monospace_font_family("monospace");
+        } else {
+            settings.set_sans_serif_font_family(trimmed);
+            settings.set_serif_font_family(trimmed);
+            settings.set_monospace_font_family("monospace");
+        }
         settings.set_default_font_size(prefs.default_font_size.clamp(10, 32));
         settings.set_minimum_font_size(prefs.minimum_font_size.min(24));
         settings.set_enable_caret_browsing(prefs.caret_browsing);
@@ -3486,6 +4082,17 @@ fn apply_preferences_to_webview(wv: &webkit2gtk::WebView, prefs: &UserPreference
             ctx.set_spell_checking_enabled(false);
         }
     }
+    let font_json = serde_json::to_string(prefs.default_font_family.trim())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let spell_js = if prefs.spellcheck_enabled {
+        "true"
+    } else {
+        "false"
+    };
+    let live_js = format!(
+        "if (window.__nimbleApplyFontFamily) window.__nimbleApplyFontFamily({font_json});\nif (window.__nimbleSetSpellcheck) window.__nimbleSetSpellcheck({spell_js});"
+    );
+    wv.evaluate_javascript(&live_js, None, None, None::<&gio::Cancellable>, |_| {});
 }
 
 #[cfg(target_os = "linux")]
@@ -3690,10 +4297,15 @@ fn create_tab_user_content_manager(
     let (store_dir, custom_rules, config) = shields_config_for_url(&state, initial_url);
     shields::linux::apply_site_config_to_manager(&store_dir, &custom_rules, &manager, &config);
 
-    let is_private_win = {
+    let (is_private_win, prefs) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
-        browser.profile_for(win).ok().flatten().is_some()
+        (
+            browser.profile_for(win).ok().flatten().is_some(),
+            browser.preferences_for(win).clone(),
+        )
     };
+
+    attach_spellcheck_handler_to_manager(app, win, id, &manager, &prefs);
 
     if !is_private_win && manager.register_script_message_handler("nimbleAuth") {
         let auth_script = nimble_auth_user_script();
@@ -3817,8 +4429,18 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
     let (store_dir, custom_rules, config) = shields_config_for_url(&state, url);
     let changed =
         shields::linux::apply_site_config_to_manager(&store_dir, &custom_rules, &manager, &config);
-    if changed && !view.context().is_some_and(|c| c.is_ephemeral()) {
-        manager.add_script(&nimble_auth_user_script());
+    if changed {
+        if !view.context().is_some_and(|c| c.is_ephemeral()) {
+            manager.add_script(&nimble_auth_user_script());
+        }
+        let prefs = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            browser.preferences.clone()
+        };
+        manager.add_script(&nimble_spell_and_a11y_user_script(
+            prefs.spellcheck_enabled,
+            &prefs.default_font_family,
+        ));
     }
 }
 
@@ -4631,23 +5253,28 @@ fn open_related_tab(app: &AppHandle, win: &str, child_wv: &webkit2gtk::WebView, 
             inner.navigated_tabs.insert(id);
             inner.tab_pages.insert(id, ShellPage::Web);
             inner.tab_last_active.insert(id, Instant::now());
-            inner.snapshot.tabs.push(TabSummary {
-                pinned: false,
-                muted: false,
-                site_muted: false,
-                committed_url: None,
-                id,
-                title: if initial_url.is_empty() {
-                    "New tab".to_string()
-                } else {
-                    initial_url.to_string()
+            let insert_idx =
+                next_tab_insert_index_after_active(&inner.snapshot.tabs, inner.snapshot.active_tab);
+            inner.snapshot.tabs.insert(
+                insert_idx,
+                TabSummary {
+                    pinned: false,
+                    muted: false,
+                    site_muted: false,
+                    committed_url: None,
+                    id,
+                    title: if initial_url.is_empty() {
+                        "New tab".to_string()
+                    } else {
+                        initial_url.to_string()
+                    },
+                    url: initial_url.to_string(),
+                    page_kind: "web".to_string(),
+                    favicon_data_url: None,
+                    is_loading: true,
+                    is_unloaded: false,
                 },
-                url: initial_url.to_string(),
-                page_kind: "web".to_string(),
-                favicon_data_url: None,
-                is_loading: true,
-                is_unloaded: false,
-            });
+            );
             (id, inner.snapshot.content_rect)
         })
     }) else {
@@ -4657,6 +5284,15 @@ fn open_related_tab(app: &AppHandle, win: &str, child_wv: &webkit2gtk::WebView, 
     if place_native_content_view(win, tab_id, child_wv, bounds).is_err() {
         return;
     }
+
+    let prefs = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.preferences_for(win).clone()
+    };
+    if let Some(child_ucm) = child_wv.user_content_manager() {
+        attach_spellcheck_handler_to_manager(app, win, tab_id, &child_ucm, &prefs);
+    }
+    apply_preferences_to_webview(child_wv, &prefs);
 
     attach_webkit_content_signals_on_view(app, win, child_wv, tab_id, false);
     backdrop::attach_webkit(app, win, child_wv, tab_id);
@@ -4741,6 +5377,67 @@ pub fn populate_webkit_context_menu(
 }
 
 #[cfg(target_os = "linux")]
+fn prepend_link_context_menu_items(menu: &webkit2gtk::ContextMenu, cbs: LinkMenuCallbacks) {
+    use webkit2gtk::{ContextMenuExt, ContextMenuItem};
+
+    let LinkMenuCallbacks {
+        open_in_new_tab,
+        open_in_new_window,
+        open_in_private_window,
+        copy_link_address,
+        create_qr,
+        copy_link_qr,
+    } = cbs;
+
+    let open_tab_action = gio::SimpleAction::new("nimble-open-link-new-tab", None);
+    open_tab_action.connect_activate(move |_, _| {
+        open_in_new_tab();
+    });
+    let open_tab_item =
+        ContextMenuItem::from_gaction(&open_tab_action, LINK_CONTEXT_MENU_LABELS[0], None);
+
+    let open_win_action = gio::SimpleAction::new("nimble-open-link-new-window", None);
+    open_win_action.connect_activate(move |_, _| {
+        open_in_new_window();
+    });
+    let open_win_item =
+        ContextMenuItem::from_gaction(&open_win_action, LINK_CONTEXT_MENU_LABELS[1], None);
+
+    let open_private_action = gio::SimpleAction::new("nimble-open-link-private-window", None);
+    open_private_action.connect_activate(move |_, _| open_in_private_window());
+    let open_private_item =
+        ContextMenuItem::from_gaction(&open_private_action, LINK_CONTEXT_MENU_LABELS[2], None);
+
+    let copy_link_action = gio::SimpleAction::new("nimble-copy-link-address", None);
+    copy_link_action.connect_activate(move |_, _| {
+        copy_link_address();
+    });
+    let copy_link_item =
+        ContextMenuItem::from_gaction(&copy_link_action, LINK_CONTEXT_MENU_LABELS[3], None);
+
+    let create_qr_action = gio::SimpleAction::new("nimble-create-link-qr", None);
+    create_qr_action.connect_activate(move |_, _| {
+        create_qr();
+    });
+    let create_qr_item =
+        ContextMenuItem::from_gaction(&create_qr_action, LINK_CONTEXT_MENU_LABELS[4], None);
+
+    let copy_qr_action = gio::SimpleAction::new("nimble-copy-link-qr", None);
+    copy_qr_action.connect_activate(move |_, _| {
+        copy_link_qr();
+    });
+    let copy_qr_item =
+        ContextMenuItem::from_gaction(&copy_qr_action, LINK_CONTEXT_MENU_LABELS[5], None);
+
+    menu.prepend(&copy_qr_item);
+    menu.prepend(&create_qr_item);
+    menu.prepend(&copy_link_item);
+    menu.prepend(&open_private_item);
+    menu.prepend(&open_win_item);
+    menu.prepend(&open_tab_item);
+}
+
+#[cfg(target_os = "linux")]
 pub fn populate_webkit_context_menu_with_page(
     menu: &webkit2gtk::ContextMenu,
     is_link: bool,
@@ -4784,61 +5481,7 @@ pub fn populate_webkit_context_menu_with_page(
             menu.prepend(&ContextMenuItem::new_separator());
         }
 
-        let LinkMenuCallbacks {
-            open_in_new_tab,
-            open_in_new_window,
-            open_in_private_window,
-            copy_link_address,
-            create_qr,
-            copy_link_qr,
-        } = cbs;
-
-        let open_tab_action = gio::SimpleAction::new("nimble-open-link-new-tab", None);
-        open_tab_action.connect_activate(move |_, _| {
-            open_in_new_tab();
-        });
-        let open_tab_item =
-            ContextMenuItem::from_gaction(&open_tab_action, LINK_CONTEXT_MENU_LABELS[0], None);
-
-        let open_win_action = gio::SimpleAction::new("nimble-open-link-new-window", None);
-        open_win_action.connect_activate(move |_, _| {
-            open_in_new_window();
-        });
-        let open_win_item =
-            ContextMenuItem::from_gaction(&open_win_action, LINK_CONTEXT_MENU_LABELS[1], None);
-
-        let open_private_action = gio::SimpleAction::new("nimble-open-link-private-window", None);
-        open_private_action.connect_activate(move |_, _| open_in_private_window());
-        let open_private_item =
-            ContextMenuItem::from_gaction(&open_private_action, LINK_CONTEXT_MENU_LABELS[2], None);
-
-        let copy_link_action = gio::SimpleAction::new("nimble-copy-link-address", None);
-        copy_link_action.connect_activate(move |_, _| {
-            copy_link_address();
-        });
-        let copy_link_item =
-            ContextMenuItem::from_gaction(&copy_link_action, LINK_CONTEXT_MENU_LABELS[3], None);
-
-        let create_qr_action = gio::SimpleAction::new("nimble-create-link-qr", None);
-        create_qr_action.connect_activate(move |_, _| {
-            create_qr();
-        });
-        let create_qr_item =
-            ContextMenuItem::from_gaction(&create_qr_action, LINK_CONTEXT_MENU_LABELS[4], None);
-
-        let copy_qr_action = gio::SimpleAction::new("nimble-copy-link-qr", None);
-        copy_qr_action.connect_activate(move |_, _| {
-            copy_link_qr();
-        });
-        let copy_qr_item =
-            ContextMenuItem::from_gaction(&copy_qr_action, LINK_CONTEXT_MENU_LABELS[5], None);
-
-        menu.prepend(&copy_qr_item);
-        menu.prepend(&create_qr_item);
-        menu.prepend(&copy_link_item);
-        menu.prepend(&open_private_item);
-        menu.prepend(&open_win_item);
-        menu.prepend(&open_tab_item);
+        prepend_link_context_menu_items(menu, cbs);
     } else if !is_link && let Some(page_cbs) = page_callbacks {
         let PageMenuCallbacks {
             save_page_as,
@@ -5179,9 +5822,16 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
         let app_for_menu = app.clone();
         let win_for_menu = win.to_string();
         wv.connect_context_menu(move |view, menu, _event, hit_test| {
-            use webkit2gtk::{ContextMenuAction, ContextMenuExt, ContextMenuItemExt};
+            use webkit2gtk::{ContextMenuAction, ContextMenuExt, ContextMenuItem, ContextMenuItemExt};
             let is_link = hit_test.context_is_link();
+            let spell_ctx = LAST_SPELL_CONTEXT.with(|cell| {
+                cell.borrow()
+                    .get(&(win_for_menu.clone(), tab_id))
+                    .cloned()
+                    .unwrap_or_default()
+            });
             let has_selection = hit_test.context_is_selection()
+                || !spell_ctx.selection.trim().is_empty()
                 || menu
                     .items()
                     .iter()
@@ -5223,7 +5873,8 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
                         let url_h = url_tab.clone();
                         glib::idle_add_local_once(move || {
                             let state = app_h.state::<ShellState>();
-                            let _ = open_url_in_background_tab(&app_h, &state, &win_h, url_h);
+                            let _ =
+                                open_url_in_background_tab(&app_h, &state, &win_h, url_h, true);
                         });
                     }),
                     open_in_new_window: Box::new(move || {
@@ -5385,6 +6036,55 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
                 callbacks,
                 page_callbacks,
             );
+
+            // Place auto-detected spellcheck corrections at the very top of the context menu.
+            let spellcheck_on = {
+                let state = app_for_menu.state::<ShellState>();
+                let browser = state.browser.lock().expect("shell state lock poisoned");
+                browser.preferences_for(&win_for_menu).spellcheck_enabled
+            };
+            if spellcheck_on && !spell_ctx.word.is_empty() {
+                let suggestions = spellcheck::suggest(&spell_ctx.word, 3);
+                if !suggestions.is_empty() {
+                    if menu.n_items() > 0 {
+                        menu.prepend(&ContextMenuItem::new_separator());
+                    }
+                    for (idx, suggestion) in suggestions.into_iter().enumerate().rev() {
+                        let action_name = format!("nimble-spell-fix-{idx}");
+                        let action = gio::SimpleAction::new(&action_name, None);
+                        let is_editable = spell_ctx.editable;
+                        let view_sp = view.clone();
+                        let fix_word = suggestion.clone();
+                        action.connect_activate(move |_, _| {
+                            if is_editable {
+                                let arg = serde_json::to_string(&fix_word)
+                                    .unwrap_or_else(|_| "\"\"".to_string());
+                                let js = format!(
+                                    "window.__nimbleSpellReplace && window.__nimbleSpellReplace({arg});"
+                                );
+                                view_sp.evaluate_javascript(
+                                    &js,
+                                    None,
+                                    None,
+                                    None::<&gio::Cancellable>,
+                                    |_| {},
+                                );
+                            } else {
+                                let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+                                clipboard.set_text(&fix_word);
+                                clipboard.store();
+                            }
+                        });
+                        let label = if is_editable {
+                            suggestion
+                        } else {
+                            format!("Spelling: {suggestion} (Copy)")
+                        };
+                        let item = ContextMenuItem::from_gaction(&action, &label, None);
+                        menu.prepend(&item);
+                    }
+                }
+            }
             false
         });
     }
@@ -6220,6 +6920,14 @@ fn create_tab_with_page(state: &ShellState, win: &str, page: ShellPage) -> Resul
         ShellPage::Downloads => ("Downloads".to_string(), "nimble://downloads".to_string()),
         ShellPage::History => ("History".to_string(), "nimble://history".to_string()),
         ShellPage::Settings => ("Settings".to_string(), "nimble://settings".to_string()),
+        ShellPage::PrivacyPolicy => (
+            "Privacy Policy".to_string(),
+            "nimble://privacy-policy".to_string(),
+        ),
+        ShellPage::LegalTerms => (
+            "Legal Terms".to_string(),
+            "nimble://legal-terms".to_string(),
+        ),
         ShellPage::PdfViewer { filename, path, .. } => (filename.clone(), path.clone()),
         ShellPage::Web => ("New tab".to_string(), String::new()),
     };
@@ -6292,6 +7000,24 @@ fn persisted_tab_from_inner(inner: &ShellInner, id: u64) -> PersistedTab {
             title: "Settings".to_string(),
             url: String::new(),
             page_kind: "settings".to_string(),
+            pdf_path: None,
+            favicon_data_url: None,
+        },
+        ShellPage::PrivacyPolicy => PersistedTab {
+            pinned: false,
+            muted: false,
+            title: "Privacy Policy".to_string(),
+            url: String::new(),
+            page_kind: "privacy-policy".to_string(),
+            pdf_path: None,
+            favicon_data_url: None,
+        },
+        ShellPage::LegalTerms => PersistedTab {
+            pinned: false,
+            muted: false,
+            title: "Legal Terms".to_string(),
+            url: String::new(),
+            page_kind: "legal-terms".to_string(),
             pdf_path: None,
             favicon_data_url: None,
         },
@@ -6870,6 +7596,8 @@ fn open_browser_window(
         "downloads" => (ShellPage::Downloads, None),
         "history" => (ShellPage::History, None),
         "settings" => (ShellPage::Settings, None),
+        "privacy-policy" => (ShellPage::PrivacyPolicy, None),
+        "legal-terms" => (ShellPage::LegalTerms, None),
         "pdf-viewer" => {
             if let Some(ref path_str) = payload.pdf_path
                 && Path::new(path_str).is_file()
@@ -6940,6 +7668,8 @@ fn open_browser_window(
             ShellPage::Downloads => "Downloads".to_string(),
             ShellPage::History => "History".to_string(),
             ShellPage::Settings => "Settings".to_string(),
+            ShellPage::PrivacyPolicy => "Privacy Policy".to_string(),
+            ShellPage::LegalTerms => "Legal Terms".to_string(),
             ShellPage::PdfViewer { filename, .. } => filename.clone(),
             ShellPage::Web => {
                 if payload.title.trim().is_empty() {
@@ -6990,6 +7720,8 @@ fn open_browser_window(
             ShellPage::Downloads => "Downloads — Nimble".to_string(),
             ShellPage::History => "History — Nimble".to_string(),
             ShellPage::Settings => "Settings — Nimble".to_string(),
+            ShellPage::PrivacyPolicy => "Privacy Policy — Nimble".to_string(),
+            ShellPage::LegalTerms => "Legal Terms — Nimble".to_string(),
             ShellPage::PdfViewer { filename, .. } => format!("{filename} — Nimble"),
             ShellPage::Web => {
                 let t = nav.title.trim();
@@ -7100,18 +7832,18 @@ fn open_browser_window(
             pending_permission_prompts: Vec::new(),
             pending_save_password_prompt: None,
         };
-        let appearance = preferences.appearance;
+        let global_appearance = preferences.appearance;
         browser.windows.insert(target_win.clone(), inner);
         recompute_window_in_browser(&mut browser, &target_win, &state.home_url);
         (
             target_win,
             id,
             private_window_title(win_title, private_mode),
-            appearance,
+            global_appearance,
         )
     };
 
-    let initial_bg_color = match initial_appearance {
+    let initial_bg_color = match effective_window_appearance(initial_appearance, private_mode) {
         AppearanceMode::Dark => tauri::window::Color(31, 31, 35, 255),
         AppearanceMode::Light => tauri::window::Color(232, 232, 236, 255),
     };
@@ -7218,11 +7950,21 @@ fn open_link_in_window(
     )
 }
 
+fn next_tab_insert_index_after_active(tabs: &[TabSummary], active_tab: u64) -> usize {
+    let pinned_count = tabs.iter().take_while(|tab| tab.pinned).count();
+    tabs.iter()
+        .position(|tab| tab.id == active_tab)
+        .map(|idx| (idx + 1).max(pinned_count))
+        .unwrap_or(tabs.len())
+        .min(tabs.len())
+}
+
 fn open_url_in_background_tab(
     app: &AppHandle,
     state: &ShellState,
     win: &str,
     parsed: Url,
+    insert_after_active: bool,
 ) -> Result<u64, String> {
     if !is_allowed_content_navigation(&parsed) {
         return Err("unsupported URL".to_string());
@@ -7254,7 +7996,7 @@ fn open_url_in_background_tab(
         inner.navigated_tabs.insert(id);
         inner.tab_pages.insert(id, ShellPage::Web);
         inner.tab_last_active.insert(id, Instant::now());
-        inner.snapshot.tabs.push(TabSummary {
+        let summary = TabSummary {
             pinned: false,
             muted: false,
             site_muted: false,
@@ -7266,7 +8008,14 @@ fn open_url_in_background_tab(
             favicon_data_url: None,
             is_loading: true,
             is_unloaded: false,
-        });
+        };
+        if insert_after_active {
+            let insert_idx =
+                next_tab_insert_index_after_active(&inner.snapshot.tabs, inner.snapshot.active_tab);
+            inner.snapshot.tabs.insert(insert_idx, summary);
+        } else {
+            inner.snapshot.tabs.push(summary);
+        }
         (id, inner.snapshot.content_rect)
     };
 
@@ -7561,6 +8310,8 @@ fn activate_tab_with_emit(
         ShellPage::Downloads => "Downloads",
         ShellPage::History => "History",
         ShellPage::Settings => "Settings",
+        ShellPage::PrivacyPolicy => "Privacy Policy",
+        ShellPage::LegalTerms => "Legal Terms",
         ShellPage::PdfViewer { filename, .. } => filename.as_str(),
         ShellPage::Web => snapshot.navigation.title.as_str(),
     };
@@ -7609,6 +8360,8 @@ fn reopen_closed_tab_at(
             "downloads" => (ShellPage::Downloads, None),
             "history" => (ShellPage::History, None),
             "settings" => (ShellPage::Settings, None),
+            "privacy-policy" => (ShellPage::PrivacyPolicy, None),
+            "legal-terms" => (ShellPage::LegalTerms, None),
             "pdf-viewer" => {
                 if let Some(path_str) = tab.pdf_path.as_deref()
                     && Path::new(path_str).is_file()
@@ -7873,6 +8626,8 @@ fn adopt_tab(
             "downloads" => (ShellPage::Downloads, None),
             "history" => (ShellPage::History, None),
             "settings" => (ShellPage::Settings, None),
+            "privacy-policy" => (ShellPage::PrivacyPolicy, None),
+            "legal-terms" => (ShellPage::LegalTerms, None),
             "pdf-viewer" => {
                 if let Some(ref path_str) = payload.pdf_path
                     && Path::new(path_str).is_file()
@@ -8453,6 +9208,8 @@ fn replace_all_tabs_with_session(
         ShellPage::Downloads => "Downloads",
         ShellPage::History => "History",
         ShellPage::Settings => "Settings",
+        ShellPage::PrivacyPolicy => "Privacy Policy",
+        ShellPage::LegalTerms => "Legal Terms",
         ShellPage::PdfViewer { filename, .. } => filename.as_str(),
         ShellPage::Web => primary_snapshot.navigation.title.as_str(),
     };
@@ -8667,6 +9424,7 @@ fn open_url_in_window_tab(
 #[tauri::command]
 fn open_quick_site(
     url: String,
+    background: Option<bool>,
     webview: Webview,
     app: AppHandle,
     state: State<'_, ShellState>,
@@ -8674,6 +9432,12 @@ fn open_quick_site(
     let win = trusted_caller_window(&webview, &state)?;
     state.require_regular(&win)?;
     let parsed = Url::parse(url.trim()).map_err(|err| format!("invalid quick site URL: {err}"))?;
+    if background.unwrap_or(false) {
+        open_url_in_background_tab(&app, &state, &win, parsed, true)?;
+        return state
+            .snapshot_for(&win)
+            .ok_or_else(|| "window is unavailable".to_string());
+    }
     open_url_in_window_tab(&app, &state, &win, parsed)
 }
 
@@ -9995,7 +10759,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             last_super_tap.set(None);
 
             let shell_state = app_handle.state::<ShellState>();
-            let (is_recording_shortcut, tab_ui_open, bm_shortcuts) = {
+            let (is_recording_shortcut, tab_ui_open, bm_shortcuts, prefs) = {
                 let browser = shell_state
                     .browser
                     .lock()
@@ -10008,29 +10772,40 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                     browser.shortcut_recording,
                     tab_ui,
                     browser.bettermarks.shortcuts(),
+                    browser.preferences_for(&w).clone(),
                 )
             };
 
-            // While the user is recording a custom extension shortcut inside the shell,
-            // let every keystroke (including Ctrl+S, Ctrl+L, Escape, current bindings, etc.)
-            // flow directly to the shortcut recorder without GTK intercepting it.
+            // While the user is recording a custom shortcut inside the shell (Settings or
+            // BetterMarks), let every keystroke flow directly to the shortcut recorder without
+            // GTK intercepting it.
             if is_recording_shortcut && is_shell_focused(&gtk_window, &w) {
                 return false;
             }
 
+            let ctrl_held = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift_held = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let alt_held = mods.contains(gdk::ModifierType::MOD1_MASK);
+            let super_held = mods.contains(gdk::ModifierType::SUPER_MASK)
+                || mods.contains(gdk::ModifierType::META_MASK);
+            let key_name = key.name();
+            let key_str = key_name.as_deref().unwrap_or("");
+            let matches_action = |action: &str| -> bool {
+                !key_str.is_empty()
+                    && matches_shortcut_combo(
+                        prefs.effective_shortcut(action),
+                        ctrl_held,
+                        shift_held,
+                        alt_held,
+                        super_held,
+                        key_str,
+                    )
+            };
+
             // Built-in BetterMarks shortcuts take precedence over default browser shortcuts so
             // any user-remapped combo (e.g. Ctrl+S, Ctrl+D, Alt+K, Ctrl+Shift+1, Ctrl+/) works
             // reliably across both web pages and the browser shell.
-            if !(tab_ui_open && is_shell_focused(&gtk_window, &w))
-                && let Some(key_name) = key.name()
-            {
-                let key_str = key_name.as_str();
-                let ctrl_held = mods.contains(gdk::ModifierType::CONTROL_MASK);
-                let shift_held = mods.contains(gdk::ModifierType::SHIFT_MASK);
-                let alt_held = mods.contains(gdk::ModifierType::MOD1_MASK);
-                let super_held = mods.contains(gdk::ModifierType::SUPER_MASK)
-                    || mods.contains(gdk::ModifierType::META_MASK);
-
+            if !(tab_ui_open && is_shell_focused(&gtk_window, &w)) && !key_str.is_empty() {
                 let bm_target = if matches_shortcut_combo(
                     &bm_shortcuts._execute_action,
                     ctrl_held,
@@ -10082,7 +10857,11 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             let alt = mods == gdk::ModifierType::MOD1_MASK;
             let ctrl_shift =
                 mods == (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK);
-            if (alt && matches!(key, keys::f | keys::F)) || (mods.is_empty() && key == keys::F11) {
+            if matches_action("toggle-fullscreen")
+                || (!prefs.is_shortcut_custom("toggle-fullscreen")
+                    && alt
+                    && matches!(key, keys::f | keys::F))
+            {
                 let app_fs = app_handle.clone();
                 let w_fs = w.clone();
                 glib::idle_add_local_once(move || {
@@ -10091,7 +10870,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 });
                 return true;
             }
-            if ctrl && matches!(key, keys::s | keys::S) {
+            if matches_action("save-page-as") {
                 let topbar_label = topbar_label_for_window(&w);
                 let _ = app_handle.emit_to(
                     &topbar_label,
@@ -10102,7 +10881,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 );
                 return true;
             }
-            if ctrl_shift && matches!(key, keys::n | keys::N) {
+            if matches_action("new-private-window") {
                 let app = app_handle.clone();
                 let source = w.clone();
                 glib::idle_add_local_once(move || {
@@ -10111,7 +10890,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 });
                 return true;
             }
-            if mods == gdk::ModifierType::SHIFT_MASK && key == keys::Escape {
+            if matches_action("task-manager") {
                 let topbar_label = topbar_label_for_window(&w);
                 if let Some(topbar) = app_handle.get_webview(&topbar_label) {
                     let _ = topbar.set_focus();
@@ -10155,21 +10934,21 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             }
             last_slash_tap.set(None);
 
-            if ctrl && matches!(key, keys::l | keys::L) {
+            if matches_action("focus-address-bar") {
                 focus_address_bar(&app_handle, &w);
                 return true;
             }
-            if ctrl_shift && matches!(key, keys::r | keys::R) {
+            if matches_action("hard-reload") {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = reload_window_tab(&app_handle, &shell_state, &w, None, true);
                 return true;
             }
-            if ctrl && matches!(key, keys::r | keys::R) {
+            if matches_action("reload") {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = reload_window_tab(&app_handle, &shell_state, &w, None, false);
                 return true;
             }
-            if ctrl_shift && matches!(key, keys::Delete | keys::KP_Delete) {
+            if matches_action("delete-browsing-data") {
                 let topbar_label = topbar_label_for_window(&w);
                 if let Some(topbar) = app_handle.get_webview(&topbar_label) {
                     let _ = topbar.set_focus();
@@ -10183,15 +10962,15 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 );
                 return true;
             }
-            if ctrl_shift && matches!(key, keys::t | keys::T) {
+            if matches_action("reopen-closed-tab") {
                 let _ = change_tab(&app_handle, &w, TabAction::ReopenClosed);
                 return true;
             }
-            if ctrl && matches!(key, keys::t | keys::T) {
+            if matches_action("new-tab") {
                 let _ = change_tab(&app_handle, &w, TabAction::New);
                 return true;
             }
-            if ctrl && matches!(key, keys::w | keys::W) {
+            if matches_action("close-tab") {
                 if let Some(id) = app_handle
                     .state::<ShellState>()
                     .snapshot_for(&w)
@@ -10201,13 +10980,13 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 }
                 return true;
             }
-            if ctrl && matches!(key, keys::h | keys::H) {
+            if matches_action("open-history") {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ =
                     open_internal_singleton_tab(&app_handle, &shell_state, &w, ShellPage::History);
                 return true;
             }
-            if ctrl && matches!(key, keys::j | keys::J) {
+            if matches_action("open-downloads") {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = open_internal_singleton_tab(
                     &app_handle,
@@ -10217,35 +10996,41 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 );
                 return true;
             }
-            if ctrl && key == keys::comma {
+            if matches_action("open-settings") {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ =
                     open_internal_singleton_tab(&app_handle, &shell_state, &w, ShellPage::Settings);
                 return true;
             }
-            if (ctrl || ctrl_shift) && matches!(key, keys::plus | keys::equal | keys::KP_Add) {
+            if matches_action("zoom-in")
+                || (!prefs.is_shortcut_custom("zoom-in")
+                    && (ctrl || ctrl_shift)
+                    && matches!(key, keys::plus | keys::equal | keys::KP_Add))
+            {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = apply_tab_zoom(&app_handle, &shell_state, &w, ZoomAction::In);
                 return true;
             }
-            if ctrl && matches!(key, keys::minus | keys::KP_Subtract) {
+            if matches_action("zoom-out") {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = apply_tab_zoom(&app_handle, &shell_state, &w, ZoomAction::Out);
                 return true;
             }
-            if ctrl && matches!(key, keys::_0 | keys::KP_0) {
+            if matches_action("zoom-reset") {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = apply_tab_zoom(&app_handle, &shell_state, &w, ZoomAction::Reset);
                 return true;
             }
-            if (mods.is_empty() && key == keys::F12)
-                || (ctrl_shift && matches!(key, keys::i | keys::I))
+            if matches_action("web-inspector")
+                || (!prefs.is_shortcut_custom("web-inspector")
+                    && ctrl_shift
+                    && matches!(key, keys::i | keys::I))
             {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = toggle_or_open_inspector(&app_handle, &shell_state, &w, true);
                 return true;
             }
-            if ctrl && matches!(key, keys::f | keys::F) && !inspector_focused {
+            if matches_action("find-in-page") && !inspector_focused {
                 let shell_state = app_handle.state::<ShellState>();
                 let _ = apply_find_in_page(&app_handle, &shell_state, &w, FindAction::Open);
                 return true;
@@ -11844,34 +12629,61 @@ menu arrow,
     }
 }
 
+fn effective_window_appearance(appearance: AppearanceMode, private_mode: bool) -> AppearanceMode {
+    if private_mode {
+        AppearanceMode::Dark
+    } else {
+        appearance
+    }
+}
+
 fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
-    let bg = match appearance {
-        AppearanceMode::Dark => tauri::window::Color(31, 31, 35, 255),
-        AppearanceMode::Light => tauri::window::Color(220, 220, 226, 255),
-    };
     let state = app.state::<ShellState>();
-    for win_label in state.open_window_labels() {
-        if let Some(window) = app.get_window(&win_label) {
+    let window_appearances: Vec<(String, AppearanceMode)> = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser
+            .windows
+            .iter()
+            .map(|(label, inner)| {
+                (
+                    label.clone(),
+                    effective_window_appearance(appearance, inner.snapshot.private_mode),
+                )
+            })
+            .collect()
+    };
+
+    for (win_label, win_appearance) in &window_appearances {
+        let bg = match win_appearance {
+            AppearanceMode::Dark => tauri::window::Color(31, 31, 35, 255),
+            AppearanceMode::Light => tauri::window::Color(220, 220, 226, 255),
+        };
+        if let Some(window) = app.get_window(win_label) {
             let _ = window.set_background_color(Some(bg));
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let css_bytes = match appearance {
-            AppearanceMode::Dark => b"eventbox { background-color: #1f1f23; }".to_vec(),
-            AppearanceMode::Light => b"eventbox { background-color: #dcdce2; }".to_vec(),
-        };
         let menu_css = context_menu_css_for_appearance(appearance);
         run_on_gtk_main_now(app, move || {
             use gtk::prelude::{CssProviderExt, StyleContextExt, WidgetExt};
-            let provider = gtk::CssProvider::new();
-            let _ = provider.load_from_data(&css_bytes);
+            let dark_provider = gtk::CssProvider::new();
+            let _ = dark_provider.load_from_data(b"eventbox { background-color: #1f1f23; }");
+            let light_provider = gtk::CssProvider::new();
+            let _ = light_provider.load_from_data(b"eventbox { background-color: #dcdce2; }");
             CONTENT_LAYERS.with(|cell| {
-                for layer in cell.borrow().values() {
-                    layer
-                        .content_host
-                        .style_context()
-                        .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+                let layers = cell.borrow();
+                for (win_label, win_appearance) in &window_appearances {
+                    if let Some(layer) = layers.get(win_label) {
+                        let provider = match win_appearance {
+                            AppearanceMode::Dark => &dark_provider,
+                            AppearanceMode::Light => &light_provider,
+                        };
+                        layer
+                            .content_host
+                            .style_context()
+                            .add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+                    }
                 }
             });
             if let Some(screen) = gdk::Screen::default() {
@@ -11922,6 +12734,22 @@ fn open_settings_tab(
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
     open_internal_singleton_tab(&app, &state, &win, ShellPage::Settings)
+}
+
+#[tauri::command]
+fn open_legal_tab(
+    doc: String,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    let page = match doc.trim().to_ascii_lowercase().as_str() {
+        "privacy" | "privacy-policy" => ShellPage::PrivacyPolicy,
+        "terms" | "legal-terms" | "legal" => ShellPage::LegalTerms,
+        _ => return Err("unknown legal document".to_string()),
+    };
+    open_internal_singleton_tab(&app, &state, &win, page)
 }
 
 #[tauri::command]
@@ -12439,7 +13267,7 @@ fn parse_google_translate_payload(raw: &[u8]) -> Result<(String, Option<String>)
 }
 
 #[tauri::command]
-fn translate_text(
+async fn translate_text(
     text: String,
     target_lang: Option<String>,
     webview: Webview,
@@ -12465,56 +13293,63 @@ fn translate_text(
         .map(crate::preferences::sanitize_translate_language)
         .unwrap_or(preferred_lang);
 
-    if !endpoint.is_empty() {
-        let body = serde_json::json!({
-            "q": capped,
-            "source": "auto",
-            "target": lang,
-            "format": "text"
-        })
-        .to_string();
-        let response_bytes = platform::http_post_json(&endpoint, &body, 1_048_576, 12)
-            .map_err(|err| format!("Translation endpoint error ({endpoint}): {err}"))?;
-        let parsed: serde_json::Value = serde_json::from_slice(&response_bytes)
-            .map_err(|_| "Translation endpoint returned invalid JSON".to_string())?;
-        let translated_text = parsed
-            .get("translatedText")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| "Translation endpoint response missing `translatedText`".to_string())?;
-        let detected_source_lang = parsed
-            .get("detectedLanguage")
-            .and_then(|v| v.get("language"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        return Ok(TranslateTextResult {
+    tauri::async_runtime::spawn_blocking(move || -> Result<TranslateTextResult, String> {
+        if !endpoint.is_empty() {
+            let body = serde_json::json!({
+                "q": capped,
+                "source": "auto",
+                "target": lang,
+                "format": "text"
+            })
+            .to_string();
+            let response_bytes = platform::http_post_json(&endpoint, &body, 1_048_576, 12)
+                .map_err(|err| format!("Translation endpoint error ({endpoint}): {err}"))?;
+            let parsed: serde_json::Value = serde_json::from_slice(&response_bytes)
+                .map_err(|_| "Translation endpoint returned invalid JSON".to_string())?;
+            let translated_text = parsed
+                .get("translatedText")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    "Translation endpoint response missing `translatedText`".to_string()
+                })?;
+            let detected_source_lang = parsed
+                .get("detectedLanguage")
+                .and_then(|v| v.get("language"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            return Ok(TranslateTextResult {
+                original_text: capped,
+                translated_text,
+                detected_source_lang,
+                target_lang: lang,
+            });
+        }
+
+        let request_url = Url::parse_with_params(
+            "https://translate.googleapis.com/translate_a/single",
+            &[
+                ("client", "gtx"),
+                ("sl", "auto"),
+                ("tl", lang.as_str()),
+                ("dt", "t"),
+                ("q", capped.as_str()),
+            ],
+        )
+        .map_err(|err| format!("failed to build translation URL: {err}"))?;
+        let response_bytes = platform::http_get_bytes(request_url.as_str(), 1_048_576, 10)
+            .map_err(|err| format!("Could not reach translation service: {err}"))?;
+        let (translated_text, detected_source_lang) =
+            parse_google_translate_payload(&response_bytes)?;
+        Ok(TranslateTextResult {
             original_text: capped,
             translated_text,
             detected_source_lang,
             target_lang: lang,
-        });
-    }
-
-    let request_url = Url::parse_with_params(
-        "https://translate.googleapis.com/translate_a/single",
-        &[
-            ("client", "gtx"),
-            ("sl", "auto"),
-            ("tl", lang.as_str()),
-            ("dt", "t"),
-            ("q", capped.as_str()),
-        ],
-    )
-    .map_err(|err| format!("failed to build translation URL: {err}"))?;
-    let response_bytes = platform::http_get_bytes(request_url.as_str(), 1_048_576, 10)
-        .map_err(|err| format!("Could not reach translation service: {err}"))?;
-    let (translated_text, detected_source_lang) = parse_google_translate_payload(&response_bytes)?;
-    Ok(TranslateTextResult {
-        original_text: capped,
-        translated_text,
-        detected_source_lang,
-        target_lang: lang,
+        })
     })
+    .await
+    .map_err(|err| format!("Translation worker failed: {err}"))?
 }
 
 #[tauri::command]
@@ -12665,10 +13500,9 @@ fn update_shields_custom_rules(
     {
         let store_dir = state.content_filters_dir.clone();
         let rules_copy = rules;
-        let _ = run_on_gtk_main_sync(&app, move || {
-            let _ = shields::linux::update_custom_rules_in_engine(&store_dir, &rules_copy);
-            Ok(())
-        });
+        run_on_gtk_main_sync(&app, move || {
+            shields::linux::update_custom_rules_in_engine(&store_dir, &rules_copy).map(|_| ())
+        })?;
         reapply_shields_to_open_tabs(&app, None, None);
     }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
@@ -14372,6 +15206,8 @@ fn hydrate_restored_session(session: &PersistedSession) -> Option<HydratedSessio
             "downloads" => (ShellPage::Downloads, None),
             "history" => (ShellPage::History, None),
             "settings" => (ShellPage::Settings, None),
+            "privacy-policy" => (ShellPage::PrivacyPolicy, None),
+            "legal-terms" => (ShellPage::LegalTerms, None),
             "pdf-viewer" => {
                 if let Some(ref path_str) = item.pdf_path
                     && Path::new(path_str).is_file()
@@ -14412,6 +15248,8 @@ fn hydrate_restored_session(session: &PersistedSession) -> Option<HydratedSessio
             ShellPage::Downloads => "Downloads".to_string(),
             ShellPage::History => "History".to_string(),
             ShellPage::Settings => "Settings".to_string(),
+            ShellPage::PrivacyPolicy => "Privacy Policy".to_string(),
+            ShellPage::LegalTerms => "Legal Terms".to_string(),
             ShellPage::PdfViewer { filename, .. } => filename.clone(),
             ShellPage::Web => {
                 if item.title.trim().is_empty() {
@@ -14844,7 +15682,7 @@ fn ext_bettermarks_open_urls(
                 last_snapshot = Some(snap);
             }
         } else {
-            let _ = open_url_in_background_tab(&app, &state, &win, parsed);
+            let _ = open_url_in_background_tab(&app, &state, &win, parsed, false);
         }
     }
     if let Some(snap) = last_snapshot {
@@ -15234,6 +16072,8 @@ pub fn run() {
                 ShellPage::Downloads => "Downloads — Nimble".to_string(),
                 ShellPage::History => "History — Nimble".to_string(),
                 ShellPage::Settings => "Settings — Nimble".to_string(),
+            ShellPage::PrivacyPolicy => "Privacy Policy — Nimble".to_string(),
+            ShellPage::LegalTerms => "Legal Terms — Nimble".to_string(),
                 ShellPage::PdfViewer { filename, .. } => format!("{filename} — Nimble"),
                 ShellPage::Web => {
                     let t = initial_navigation.title.trim();
@@ -15524,6 +16364,7 @@ pub fn run() {
             open_downloads_tab,
             open_history_tab,
             open_settings_tab,
+            open_legal_tab,
             open_history_entry,
             remove_history_entry,
             clear_history,
@@ -16795,5 +17636,60 @@ mod tests {
         let (translated, detected) = parse_google_translate_payload(raw).expect("valid payload");
         assert_eq!(translated, "Hello world. How are you?");
         assert_eq!(detected.as_deref(), Some("tl"));
+    }
+
+    #[test]
+    fn inserts_new_link_tabs_directly_after_active_tab_and_pinned_group() {
+        let make = |id: u64, pinned: bool| TabSummary {
+            id,
+            title: format!("Tab {id}"),
+            url: String::new(),
+            page_kind: "web".to_string(),
+            favicon_data_url: None,
+            is_loading: false,
+            is_unloaded: false,
+            pinned,
+            muted: false,
+            site_muted: false,
+            committed_url: None,
+        };
+        let tabs = vec![
+            make(10, true),
+            make(11, true),
+            make(12, false),
+            make(13, false),
+            make(14, false),
+        ];
+
+        // Active unpinned tab in the middle -> directly to its right.
+        assert_eq!(next_tab_insert_index_after_active(&tabs, 12), 3);
+        assert_eq!(next_tab_insert_index_after_active(&tabs, 13), 4);
+        // Active tab at end -> appends at the end.
+        assert_eq!(next_tab_insert_index_after_active(&tabs, 14), 5);
+        // Active pinned tab -> directly after the pinned group so unpinned tabs stay grouped.
+        assert_eq!(next_tab_insert_index_after_active(&tabs, 10), 2);
+        assert_eq!(next_tab_insert_index_after_active(&tabs, 11), 2);
+        // Unknown active tab -> falls back to end.
+        assert_eq!(next_tab_insert_index_after_active(&tabs, 999), 5);
+    }
+
+    #[test]
+    fn private_windows_always_use_dark_appearance() {
+        assert_eq!(
+            effective_window_appearance(AppearanceMode::Light, true),
+            AppearanceMode::Dark
+        );
+        assert_eq!(
+            effective_window_appearance(AppearanceMode::Dark, true),
+            AppearanceMode::Dark
+        );
+        assert_eq!(
+            effective_window_appearance(AppearanceMode::Light, false),
+            AppearanceMode::Light
+        );
+        assert_eq!(
+            effective_window_appearance(AppearanceMode::Dark, false),
+            AppearanceMode::Dark
+        );
     }
 }

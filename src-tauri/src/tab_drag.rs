@@ -93,6 +93,16 @@ impl TabDragPayload {
                 payload.pdf_path = None;
                 payload.title = "Settings".to_string();
             }
+            "privacy-policy" => {
+                payload.url.clear();
+                payload.pdf_path = None;
+                payload.title = "Privacy Policy".to_string();
+            }
+            "legal-terms" => {
+                payload.url.clear();
+                payload.pdf_path = None;
+                payload.title = "Legal Terms".to_string();
+            }
             "pdf-viewer" => {
                 payload.url.clear();
                 let path = payload.pdf_path.as_deref()?.trim();

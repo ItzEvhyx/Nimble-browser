@@ -45,7 +45,7 @@ impl PersistedTab {
             "web" => Url::parse(&self.url)
                 .map(|u| is_allowed_content_navigation(&u))
                 .unwrap_or(false),
-            "downloads" | "history" | "settings" => true,
+            "downloads" | "history" | "settings" | "privacy-policy" | "legal-terms" => true,
             "pdf-viewer" => self
                 .pdf_path
                 .as_deref()

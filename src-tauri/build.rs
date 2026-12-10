@@ -84,6 +84,7 @@ fn main() {
             "open_downloads_tab",
             "open_history_tab",
             "open_settings_tab",
+            "open_legal_tab",
             "open_history_entry",
             "remove_history_entry",
             "clear_history",

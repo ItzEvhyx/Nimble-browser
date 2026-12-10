@@ -11,16 +11,6 @@
     <!-- Instant New Tab Stage (rendered directly in trusted shell; zero extra WebView/process) -->
     <section id="new-tab-stage" class="new-tab-stage" aria-label="New tab" hidden>
       <div id="new-tab-wallpaper" class="new-tab-wallpaper" aria-hidden="true"></div>
-      <main class="new-tab-center">
-        <div>
-          <picture class="new-tab-mark">
-            <source srcset="/src/assets/brand/nimble-mark-black.svg" media="(prefers-color-scheme: light)" />
-            <img src="/src/assets/brand/nimble-mark-white.svg" width="32" height="32" alt="Nimble" />
-          </picture>
-          <h1 class="new-tab-heading">New tab</h1>
-          <p class="new-tab-hint">Double-press / or Super to toggle browser tools</p>
-        </div>
-      </main>
       <main id="private-start" class="private-start" aria-labelledby="private-title" hidden>
         <div class="private-welcome">
           <header class="private-intro">
@@ -75,7 +65,7 @@
       <header class="downloads-page-header">
         <div class="downloads-page-brand">
           <span class="downloads-page-brand-icon" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 2.8c.7 0 1.25.55 1.25 1.25v6.6l1.9-1.9a1.25 1.25 0 0 1 1.76 1.77l-4.03 4.03a1.25 1.25 0 0 1-1.76 0L7.1 10.52a1.25 1.25 0 1 1 1.76-1.77l1.9 1.9v-6.6c0-.7.55-1.25 1.24-1.25Z" />
               <path d="M4.5 13H7l2.7 2.8a3.2 3.2 0 0 0 4.6 0L17 13h2.5a2.5 2.5 0 0 1 2.5 2.5v2.8a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18.3v-2.8A2.5 2.5 0 0 1 4.5 13Z" />
             </svg>
@@ -119,7 +109,7 @@
       <header class="downloads-page-header">
         <div class="downloads-page-brand">
           <span class="downloads-page-brand-icon" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
               <path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5A9.51 9.51 0 0 0 12 2.5Zm.05 4.2a1.3 1.3 0 0 1 1.3 1.3v3.52l2.46 1.48a1.3 1.3 0 1 1-1.34 2.23l-3.1-1.86a1.3 1.3 0 0 1-.62-1.11V8a1.3 1.3 0 0 1 1.3-1.3Z" clip-rule="evenodd" />
             </svg>
           </span>
@@ -141,7 +131,7 @@
           />
         </label>
 
-        <button id="btn-clear-history" class="downloads-clear-all-btn" type="button" title="Delete browsing data (Ctrl+Shift+Del)">
+        <button id="btn-clear-history" class="downloads-clear-all-btn is-danger-pill" type="button" title="Delete browsing data (Ctrl+Shift+Del)">
           Delete browsing data…
         </button>
       </header>
@@ -159,481 +149,1110 @@
 
     <!-- Local Browser Settings Stage (clean full-page stage, NO wallpaper) -->
     <section id="settings-page-stage" class="internal-page-stage settings-page-stage" aria-label="Settings" hidden>
-      <header class="downloads-page-header">
-        <div class="downloads-page-brand">
+      <aside class="settings-sidebar" aria-label="Settings navigation">
+        <div class="settings-sidebar-brand">
           <span class="settings-brand-mark" aria-hidden="true"></span>
-          <h1 class="downloads-page-title">Settings</h1>
+          <h1 class="settings-sidebar-title">Settings</h1>
         </div>
-        <label class="downloads-search-box">
-          <svg class="downloads-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l3.73 3.74a1.35 1.35 0 0 0 1.91-1.91l-3.74-3.73A7.5 7.5 0 0 0 10.5 3ZM5.7 10.5a4.8 4.8 0 1 1 9.6 0 4.8 4.8 0 0 1-9.6 0Z" clip-rule="evenodd" />
-          </svg>
-          <input
-            id="settings-search-input"
-            class="downloads-search-input"
-            type="search"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="Search settings"
-            aria-label="Search settings"
-          />
-        </label>
-        <span id="settings-saved-pill" class="settings-saved-pill" aria-live="polite">Saved locally</span>
-      </header>
 
-      <main class="settings-page-body">
-        <p id="settings-search-empty" class="settings-search-empty" hidden>No settings match your search.</p>
-        <div class="settings-grid">
-          <section class="settings-card" aria-labelledby="settings-appearance-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-appearance-heading" class="settings-card-title">Appearance</h2>
-              <p class="settings-card-copy">Switch Nimble&rsquo;s clear-glass chrome between Dark and Light modes.</p>
-            </div>
-            <div class="settings-segment-group" role="radiogroup" aria-label="Appearance">
-              <button
-                id="pref-appearance-dark"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="true"
-                data-pref-appearance="dark"
-              >
-                <span class="settings-swatch settings-swatch-dark" aria-hidden="true"></span>
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Clear glass / Dark</span>
-                  <span class="settings-choice-sub">Deep translucent charcoal controls</span>
-                </span>
-              </button>
-              <button
-                id="pref-appearance-light"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="false"
-                data-pref-appearance="light"
-              >
-                <span class="settings-swatch settings-swatch-light" aria-hidden="true"></span>
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Clear glass / Light</span>
-                  <span class="settings-choice-sub">Frosted daylight glass controls</span>
-                </span>
-              </button>
-            </div>
-          </section>
+        <nav
+          id="settings-sidebar-nav"
+          class="settings-sidebar-nav"
+          role="tablist"
+          aria-orientation="vertical"
+          aria-label="Settings categories"
+        >
+          <button
+            class="settings-nav-item is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            data-settings-tab="startup"
+            aria-controls="settings-startup-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M20.5 3.5c-4.3-.1-7.9 1.5-10.7 4.3L8.5 9.1H5.6c-.7 0-1.3.4-1.6 1l-1.1 2.3c-.3.6.1 1.3.8 1.3h2.7l3.9 3.9v2.7c0 .7.7 1.1 1.3.8l2.3-1.1c.6-.3 1-.9 1-1.6v-2.9l1.3-1.3c2.8-2.8 4.4-6.4 4.3-10.7Zm-5.7 3.85a1.85 1.85 0 1 0 0 3.7 1.85 1.85 0 0 0 0-3.7Z" clip-rule="evenodd" />
+                <path d="M4.6 16.5c.8-.8 2.1-.8 2.9 0 .8.8.8 2.1 0 2.9-.9.9-2.7 1.5-3.8 1.7-.5.1-.9-.3-.8-.8.2-1.1.8-2.9 1.7-3.8Z" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">On startup</span>
+          </button>
 
-          <section class="settings-card" aria-labelledby="settings-search-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-search-heading" class="settings-card-title">Search engine</h2>
-              <p class="settings-card-copy">Queries are sent only when you press Enter in the address bar.</p>
-            </div>
-            <div class="settings-segment-group" role="radiogroup" aria-label="Search engine">
-              <button
-                id="pref-search-google"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="true"
-                data-pref-search="google"
-              >
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Google Search</span>
-                  <span class="settings-choice-sub">https://www.google.com/search?q=</span>
-                </span>
-              </button>
-              <button
-                id="pref-search-brave"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="false"
-                data-pref-search="brave"
-              >
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Brave Search</span>
-                  <span class="settings-choice-sub">https://search.brave.com/search?q=</span>
-                </span>
-              </button>
-            </div>
-          </section>
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="appearance"
+            aria-controls="settings-appearance-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M12 2.5C6.75 2.5 2.5 6.55 2.5 11.6c0 5.05 4.25 9.9 9.5 9.9 1.65 0 2.75-1.05 2.75-2.35 0-.62-.25-1.15-.62-1.56-.33-.36-.53-.82-.53-1.34 0-1.1.9-1.95 2-1.95h2.1c2.15 0 3.8-1.65 3.8-3.8C21.5 6.1 17.25 2.5 12 2.5ZM6.8 10.6a1.45 1.45 0 1 0 0 2.9 1.45 1.45 0 0 0 0-2.9Zm2.6-4.1a1.45 1.45 0 1 0 0 2.9 1.45 1.45 0 0 0 0-2.9Zm5.2 0a1.45 1.45 0 1 0 0 2.9 1.45 1.45 0 0 0 0-2.9Zm2.8 3.6a1.45 1.45 0 1 0 0 2.9 1.45 1.45 0 0 0 0-2.9Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Appearance</span>
+          </button>
 
-          <section class="settings-card" aria-labelledby="settings-startup-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-startup-heading" class="settings-card-title">On startup</h2>
-              <p class="settings-card-copy">Choose what opens when you launch Nimble.</p>
-            </div>
-            <div class="settings-segment-group" role="radiogroup" aria-label="On startup">
-              <button
-                id="pref-startup-restore"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="true"
-                data-pref-startup="restore-session"
-              >
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Restore previous session</span>
-                  <span class="settings-choice-sub">Reopen saved workspaces &amp; tabs (lazy background load)</span>
-                </span>
-              </button>
-              <button
-                id="pref-startup-newtab"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="false"
-                data-pref-startup="new-tab"
-              >
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Open a New tab</span>
-                  <span class="settings-choice-sub">Start fresh into the local new-tab page</span>
-                </span>
-              </button>
-            </div>
-          </section>
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="search"
+            aria-controls="settings-search-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M10.6 3.1a7.5 7.5 0 1 0 4.42 13.56l4.02 4.02a1.2 1.2 0 0 0 1.7-1.7l-4.03-4.01A7.5 7.5 0 0 0 10.6 3.1Zm0 2.4a5.1 5.1 0 1 1 0 10.2 5.1 5.1 0 0 1 0-10.2Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Search engine</span>
+          </button>
 
-          <section class="settings-card" aria-labelledby="settings-downloads-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-downloads-heading" class="settings-card-title">Downloads</h2>
-              <p class="settings-card-copy">Control how Nimble saves files downloaded from websites.</p>
-            </div>
-            <div class="settings-segment-group" role="radiogroup" aria-label="Download behavior">
-              <button
-                id="pref-dl-ask"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="true"
-                data-pref-download="ask-where-to-save"
-              >
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Ask where to save each file</span>
-                  <span class="settings-choice-sub">Open the system file chooser before downloading</span>
-                </span>
-              </button>
-              <button
-                id="pref-dl-auto"
-                class="settings-choice-btn"
-                type="button"
-                role="radio"
-                aria-checked="false"
-                data-pref-download="auto-save"
-              >
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Save automatically</span>
-                  <span class="settings-choice-sub">Download straight into your chosen folder</span>
-                </span>
-              </button>
-            </div>
-            <form id="settings-dl-dir-form" class="settings-dir-row" novalidate>
-              <label class="settings-dir-label" for="settings-dl-dir-input">Default folder</label>
-              <div class="settings-dir-controls">
-                <input
-                  id="settings-dl-dir-input"
-                  class="settings-dir-input"
-                  type="text"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="~/Downloads (system default)"
-                />
-                <button id="btn-save-dl-dir" class="settings-dir-btn" type="submit">Apply</button>
-                <button id="btn-reset-dl-dir" class="settings-dir-btn is-subtle" type="button">Reset</button>
-              </div>
-              <p id="settings-dl-dir-error" class="settings-dir-error" role="alert" hidden></p>
-            </form>
-          </section>
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="shields"
+            aria-controls="settings-shields-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 720 860" fill="currentColor">
+                <g transform="translate(0 860) scale(1 -1)">
+                  <path d="M356 849 c-1 -1 -8 -5 -15 -11 -75 -56 -182 -78 -293 -60 -26 4 -31 4 -35 -4 -2 -5 -3 -26 -3 -84 l0 -53 6 -14 c95 -191 347 -359 555 -370 16 -1 44 0 54 1 l5 1 6 12 c38 67 65 181 72 302 0 6 0 13 1 15 0 3 -8 15 -26 38 -44 55 -100 105 -164 149 -14 10 -16 11 -24 13 -45 11 -84 30 -118 56 -14 11 -15 11 -21 9z" />
+                  <path d="M680 779 c-26 -4 -64 -7 -93 -7 l-18 1 3 -2 c38 -29 94 -81 130 -122 4 -5 8 -9 8 -9 2 0 1 92 -1 115 -2 26 -5 29 -29 24z" />
+                  <path d="M20 480 c1 -2 2 -11 4 -20 11 -79 34 -151 62 -198 26 -43 99 -124 160 -176 42 -35 103 -76 114 -76 6 0 38 18 65 38 36 25 67 51 105 90 21 21 51 53 52 56 0 0 -8 1 -17 1 -185 2 -408 118 -536 278 -9 11 -9 11 -9 7z" />
+                </g>
+              </svg>
+            </span>
+            <span class="settings-nav-label">Shields</span>
+          </button>
 
-          <section id="settings-shields-card" class="settings-card" aria-labelledby="settings-shields-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-shields-heading" class="settings-card-title">Shields &amp; Ad Blocking</h2>
-              <p class="settings-card-copy">Block ads, trackers, and analytics natively across websites with WebKit content filters.</p>
-            </div>
-            <div class="settings-segment-group settings-shields-levels" role="radiogroup" aria-label="Default blocking level">
-              <button class="settings-choice-btn" type="button" role="radio" aria-checked="false" data-default-shields-level="off">
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Off</span>
-                  <span class="settings-choice-sub">Allow all ads &amp; trackers</span>
-                </span>
-              </button>
-              <button class="settings-choice-btn" type="button" role="radio" aria-checked="true" data-default-shields-level="standard">
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Standard</span>
-                  <span class="settings-choice-sub">Block ads, trackers &amp; YouTube ads</span>
-                </span>
-              </button>
-              <button class="settings-choice-btn" type="button" role="radio" aria-checked="false" data-default-shields-level="strict">
-                <span class="settings-choice-meta">
-                  <span class="settings-choice-title">Strict</span>
-                  <span class="settings-choice-sub">Aggressive trackers &amp; widgets</span>
-                </span>
-              </button>
-            </div>
-            <div class="settings-toggle-list">
-              <div class="settings-toggle-row">
-                <div class="settings-toggle-copy">
-                  <label for="pref-shields-https">Upgrade connections to HTTPS</label>
-                  <p>Automatically upgrade plain HTTP connections on public websites.</p>
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="privacy"
+            aria-controls="settings-privacy-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M7.5 10V7.8a4.5 4.5 0 0 1 9 0V10h1.1A2.4 2.4 0 0 1 20 12.4v6.7a2.9 2.9 0 0 1-2.9 2.9H6.9A2.9 2.9 0 0 1 4 19.1v-6.7A2.4 2.4 0 0 1 6.4 10h1.1Zm2.3-2.2a2.2 2.2 0 0 1 4.4 0V10H9.8V7.8ZM12 13.7a1.55 1.55 0 0 0-.9 2.8v1.55a.9.9 0 1 0 1.8 0V16.5a1.55 1.55 0 0 0-.9-2.8Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Privacy &amp; security</span>
+          </button>
+
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="performance"
+            aria-controls="settings-performance-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M13.75 2.35a1.05 1.05 0 0 1 1.85.68l-.7 6.47h4.45a1.05 1.05 0 0 1 .83 1.7l-9.2 10.55a1.05 1.05 0 0 1-1.83-.77l.75-6.48H5.4a1.05 1.05 0 0 1-.83-1.7L13.75 2.35Z" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Performance</span>
+          </button>
+
+          <div class="settings-nav-divider" role="separator"></div>
+
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="passwords"
+            aria-controls="settings-passwords-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M8.5 6.2a5.8 5.8 0 1 0 5.42 7.85h2.28l1.2 1.2a1.1 1.1 0 0 0 1.56 0l.74-.74.9.9a1.1 1.1 0 0 0 1.55 0l.55-.55a1.1 1.1 0 0 0 0-1.56l-2.3-2.3a1.5 1.5 0 0 0-1.06-.44h-5.42A5.8 5.8 0 0 0 8.5 6.2Zm-1.2 4a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Passwords &amp; autofill</span>
+          </button>
+
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="languages"
+            aria-controls="settings-languages-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12.9 15.1 10.5 12.7l.03-.03a16.8 16.8 0 0 0 3.55-6.17h2.72a1.1 1.1 0 1 0 0-2.2h-6.4V3a1.1 1.1 0 1 0-2.2 0v1.3H2.2a1.1 1.1 0 1 0 0 2.2h9.54a14.4 14.4 0 0 1-2.84 4.8 14.3 14.3 0 0 1-2.16-3.15 1.1 1.1 0 1 0-1.97.98 16.6 16.6 0 0 0 2.57 3.74L3.05 17.1a1.1 1.1 0 1 0 1.56 1.56l4.29-4.29 2.45 2.45a1.1 1.1 0 0 0 1.55-1.72Zm5.65-4.3a1.2 1.2 0 0 0-2.24 0l-3.75 9.8a1.1 1.1 0 1 0 2.06.78l.84-2.28h3.95l.84 2.28a1.1 1.1 0 1 0 2.06-.78l-3.76-9.8Zm-2.32 6.2 1.2-3.27 1.2 3.27h-2.4Z" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Languages</span>
+          </button>
+
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="downloads"
+            aria-controls="settings-downloads-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12 2.8c.7 0 1.25.55 1.25 1.25v6.6l1.9-1.9a1.25 1.25 0 0 1 1.76 1.77l-4.03 4.03a1.25 1.25 0 0 1-1.76 0L7.1 10.52a1.25 1.25 0 1 1 1.76-1.77l1.9 1.9v-6.6c0-.7.55-1.25 1.24-1.25Z" />
+                <path d="M4.5 13H7l2.7 2.8a3.2 3.2 0 0 0 4.6 0L17 13h2.5a2.5 2.5 0 0 1 2.5 2.5v2.8a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18.3v-2.8A2.5 2.5 0 0 1 4.5 13Z" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Downloads</span>
+          </button>
+
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="accessibility"
+            aria-controls="settings-accessibility-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 3.7a1.55 1.55 0 1 1 0 3.1 1.55 1.55 0 0 1 0-3.1Zm-5.1 4.35a.95.95 0 0 1 .95-.95h8.3a.95.95 0 1 1 0 1.9H13.5v2.25l1.35 4.05a.95.95 0 1 1-1.8.6L12 14.75l-1.05 3.15a.95.95 0 1 1-1.8-.6l1.35-4.05V11H7.85a.95.95 0 0 1-.95-.95Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Accessibility</span>
+          </button>
+
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="shortcuts"
+            aria-controls="settings-shortcuts-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M4.5 5.5A2.5 2.5 0 0 0 2 8v8a2.5 2.5 0 0 0 2.5 2.5h15A2.5 2.5 0 0 0 22 16V8a2.5 2.5 0 0 0-2.5-2.5h-15ZM6 9a1 1 0 0 1 1-1h1a1 1 0 1 1 0 2H7a1 1 0 0 1-1-1Zm4.5-1a1 1 0 1 0 0 2h1a1 1 0 1 0 0-2h-1Zm4.5 0a1 1 0 1 0 0 2h1a1 1 0 1 0 0-2h-1ZM6 12.5a1 1 0 0 1 1-1h1.5a1 1 0 1 1 0 2H7a1 1 0 0 1-1-1Zm5.5-1a1 1 0 1 0 0 2H13a1 1 0 1 0 0-2h-1.5Zm4.5 0a1 1 0 1 0 0 2h1a1 1 0 1 0 0-2h-1ZM8 15a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2H8Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Shortcuts</span>
+          </button>
+
+          <button
+            class="settings-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-settings-tab="system"
+            aria-controls="settings-system-card"
+          >
+            <span class="settings-nav-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M9.6 3c.1-.6.6-1.1 1.2-1.1h2.4c.6 0 1.1.5 1.2 1.1l.3 1.6c.6.2 1.2.6 1.8 1l1.5-.6c.6-.2 1.2 0 1.5.5l1.2 2.1c.3.5.2 1.2-.3 1.6l-1.2 1c.1.6.1 1.3 0 2l1.2 1c.5.4.6 1.1.3 1.6l-1.2 2.1c-.3.5-.9.7-1.5.5l-1.5-.6c-.6.4-1.2.8-1.8 1l-.3 1.6c-.1.6-.6 1.1-1.2 1.1h-2.4c-.6 0-1.1-.5-1.2-1.1l-.3-1.6c-.6-.2-1.2-.6-1.8-1l-1.5.6c-.6.2-1.2 0-1.5-.5l-1.2-2.1c-.3-.5-.2-1.2.3-1.6l1.2-1a7 7 0 0 1 0-2l-1.2-1a1.2 1.2 0 0 1-.3-1.6l1.2-2.1c.3-.5.9-.7 1.5-.5l1.5.6c.6-.4 1.2-.8 1.8-1L9.6 3ZM12 7.7a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" clip-rule="evenodd" transform="translate(0 .8)" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">System &amp; reset</span>
+          </button>
+        </nav>
+
+        <button
+          id="btn-settings-about-tab"
+          class="settings-sidebar-footer settings-about-nav-btn"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-settings-tab="about"
+          aria-controls="settings-about-card"
+        >
+          <span class="settings-footer-mark" aria-hidden="true"></span>
+          <div class="settings-footer-meta">
+            <span class="settings-footer-title">About Nimble</span>
+            <span class="settings-footer-version">v 0.1.0</span>
+          </div>
+        </button>
+      </aside>
+
+      <div class="settings-workspace">
+        <header class="settings-topbar">
+          <div class="settings-topbar-spacer" aria-hidden="true"></div>
+          <label class="settings-search-box">
+            <svg class="downloads-search-icon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M10.6 3.1a7.5 7.5 0 1 0 4.42 13.56l4.02 4.02a1.2 1.2 0 0 0 1.7-1.7l-4.03-4.01A7.5 7.5 0 0 0 10.6 3.1Zm0 2.4a5.1 5.1 0 1 1 0 10.2 5.1 5.1 0 0 1 0-10.2Z" clip-rule="evenodd" />
+            </svg>
+            <input
+              id="settings-search-input"
+              class="downloads-search-input"
+              type="search"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Search settings"
+              aria-label="Search settings"
+            />
+          </label>
+          <div class="settings-topbar-status">
+            <span id="settings-saved-pill" class="settings-saved-pill" aria-live="polite">Saved locally</span>
+          </div>
+        </header>
+
+        <main id="settings-page-body" class="settings-page-body">
+          <div class="settings-content-inner">
+            <p id="settings-search-summary" class="settings-search-summary" hidden></p>
+            <p id="settings-search-empty" class="settings-search-empty" hidden>No settings match your search.</p>
+            <div class="settings-grid">
+              <section id="settings-startup-card" class="settings-card" data-settings-category="startup" role="tabpanel" aria-labelledby="settings-startup-heading">
+                <div class="settings-card-header">
+                  <h2 id="settings-startup-heading" class="settings-card-title">On startup</h2>
+                  <p class="settings-card-copy">Choose what opens when you launch Nimble.</p>
                 </div>
-                <button id="pref-shields-https" class="nimble-switch" type="button" role="switch" aria-checked="false">
-                  <span aria-hidden="true"></span>
-                </button>
-              </div>
-              <div class="settings-toggle-row">
-                <div class="settings-toggle-copy">
-                  <label for="pref-shields-3p-cookies">Block third-party cookies</label>
-                  <p>Prevent cross-site tracking cookies while keeping first-party logins working.</p>
+                <div class="settings-segment-group" role="radiogroup" aria-label="On startup">
+                  <button
+                    id="pref-startup-restore"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-pref-startup="restore-session"
+                  >
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Restore previous session</span>
+                      <span class="settings-choice-sub">Reopen saved workspaces &amp; tabs (lazy background load)</span>
+                    </span>
+                  </button>
+                  <button
+                    id="pref-startup-newtab"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-pref-startup="new-tab"
+                  >
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Open a New tab</span>
+                      <span class="settings-choice-sub">Start fresh into the local new-tab page</span>
+                    </span>
+                  </button>
                 </div>
-                <button id="pref-shields-3p-cookies" class="nimble-switch" type="button" role="switch" aria-checked="false">
-                  <span aria-hidden="true"></span>
-                </button>
-              </div>
-              <div class="settings-toggle-row">
-                <div class="settings-toggle-copy">
-                  <label for="pref-shields-scripts">Block scripts by default</label>
-                  <p>Disable JavaScript globally unless allowed per site in Shields.</p>
+              </section>
+
+              <section id="settings-appearance-card" class="settings-card" data-settings-category="appearance" role="tabpanel" aria-labelledby="settings-appearance-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-appearance-heading" class="settings-card-title">Appearance</h2>
+                  <p class="settings-card-copy">Choose a browser control style and theme. Private windows always stay in Dark mode.</p>
                 </div>
-                <button id="pref-shields-scripts" class="nimble-switch" type="button" role="switch" aria-checked="false">
-                  <span aria-hidden="true"></span>
-                </button>
+
+                <div class="appearance-styles-stack">
+                  <div class="appearance-style-group" data-control-style="clear-glass">
+                    <div class="appearance-style-header">
+                      <div class="appearance-style-meta">
+                        <div class="appearance-style-title-row">
+                          <h3 class="appearance-style-title">Clear Glass</h3>
+                          <span class="appearance-style-badge is-active">Active style</span>
+                        </div>
+                        <p class="appearance-style-copy">Crisp translucent glass controls that let your wallpaper and pages show through</p>
+                      </div>
+                    </div>
+
+                    <div class="theme-preview-grid" role="radiogroup" aria-label="Clear Glass themes">
+                      <button
+                        id="pref-appearance-dark"
+                        class="theme-preview-card"
+                        type="button"
+                        role="radio"
+                        aria-checked="true"
+                        data-pref-appearance="dark"
+                      >
+                        <span class="theme-preview-frame">
+                          <img
+                            class="theme-preview-img"
+                            src="/src/assets/themes/clear-glass-dark.webp"
+                            alt="Clear Glass Dark preview"
+                            width="576"
+                            height="324"
+                            decoding="async"
+                            draggable="false"
+                          />
+                        </span>
+                        <span class="theme-preview-footer">
+                          <span class="theme-preview-title">Dark</span>
+                          <span class="theme-preview-radio" aria-hidden="true"></span>
+                        </span>
+                      </button>
+
+                      <button
+                        id="pref-appearance-light"
+                        class="theme-preview-card"
+                        type="button"
+                        role="radio"
+                        aria-checked="false"
+                        data-pref-appearance="light"
+                      >
+                        <span class="theme-preview-frame">
+                          <img
+                            class="theme-preview-img"
+                            src="/src/assets/themes/clear-glass-light.webp"
+                            alt="Clear Glass Light preview"
+                            width="576"
+                            height="324"
+                            decoding="async"
+                            draggable="false"
+                          />
+                        </span>
+                        <span class="theme-preview-footer">
+                          <span class="theme-preview-title">Light</span>
+                          <span class="theme-preview-radio" aria-hidden="true"></span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="appearance-style-group is-upcoming" data-control-style="frosted-glass" aria-disabled="true">
+                    <div class="appearance-style-header">
+                      <div class="appearance-style-meta">
+                        <div class="appearance-style-title-row">
+                          <h3 class="appearance-style-title">Frosted Glass</h3>
+                          <span class="appearance-style-badge">Coming soon</span>
+                        </div>
+                        <p class="appearance-style-copy">Soft diffused acrylic chrome with deeper backdrop blur</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="appearance-style-group is-upcoming" data-control-style="liquid-glass" aria-disabled="true">
+                    <div class="appearance-style-header">
+                      <div class="appearance-style-meta">
+                        <div class="appearance-style-title-row">
+                          <h3 class="appearance-style-title">Liquid Glass</h3>
+                          <span class="appearance-style-badge">Coming soon</span>
+                        </div>
+                        <p class="appearance-style-copy">Refractive specular glass controls with luminous edge depth</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-search-card" class="settings-card" data-settings-category="search" role="tabpanel" aria-labelledby="settings-search-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-search-heading" class="settings-card-title">Search engine</h2>
+                  <p class="settings-card-copy">Queries are sent only when you press Enter in the address bar.</p>
+                </div>
+                <div class="settings-segment-group" role="radiogroup" aria-label="Search engine">
+                  <button
+                    id="pref-search-google"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-pref-search="google"
+                  >
+                    <span class="search-engine-logo" aria-hidden="true">
+                      <svg width="24" height="24" viewBox="0 0 24 24">
+                        <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82Z"/>
+                        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24Z"/>
+                        <path fill="#FBBC05" d="M5.27 14.29A7.12 7.12 0 0 1 4.9 12c0-.79.14-1.56.37-2.29V6.62H1.29A11.97 11.97 0 0 0 0 12c0 1.93.46 3.76 1.29 5.38l3.98-3.09Z"/>
+                        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96Z"/>
+                      </svg>
+                    </span>
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Google Search</span>
+                      <span class="settings-choice-sub">https://www.google.com/search?q=</span>
+                    </span>
+                  </button>
+                  <button
+                    id="pref-search-brave"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-pref-search="brave"
+                  >
+                    <span class="search-engine-logo" aria-hidden="true">
+                      <svg width="24" height="24" viewBox="0 0 24 24">
+                        <path fill="#FB542B" d="M19.8 5.2 18.7 3h-2.5l-1.3-1.4h-5.8L7.8 3H5.3L4.2 5.2 2.5 8.1l1.6 7.5 3.5 4.8L12 23l4.4-2.6 3.5-4.8 1.6-7.5-1.7-2.9Z"/>
+                        <path fill="#FFFFFF" d="M12 5.5 7.4 7.8l1.2 2.4-2.1 2.2 2.7 4.7L12 19l2.8-1.9 2.7-4.7-2.1-2.2 1.2-2.4L12 5.5Zm0 2.6 2 1-1 1.7 1.4 1.4-1.3 2.7L12 15.7l-1.1-.8-1.3-2.7 1.4-1.4-1-1.7 2-1Z"/>
+                      </svg>
+                    </span>
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Brave Search</span>
+                      <span class="settings-choice-sub">https://search.brave.com/search?q=</span>
+                    </span>
+                  </button>
+                  <button
+                    id="pref-search-duckduckgo"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-pref-search="duckduckgo"
+                  >
+                    <span class="search-engine-logo" aria-hidden="true">
+                      <svg width="24" height="24" viewBox="0 0 24 24">
+                        <circle cx="12" cy="12" r="11.2" fill="#DE5833"/>
+                        <path fill="#FFFFFF" d="M12.3 5.2c-2.6 0-4.6 1.9-4.6 4.6 0 1.4.4 3.5.7 5.5.2 1.4.3 2.5.4 3.3h6.4c.1-1.2.4-2.9.6-4.1.2-1.1.7-2 1.1-2.7-.9.1-1.8-.3-2.1-.9.8-.1 1.6-.4 2.1-1-.8-.3-1.4-1-1.7-1.9-.6-1.7-1.6-2.8-2.9-2.8Z"/>
+                        <path fill="#F4C542" d="M13.3 11.4c1.3-.3 2.7-.2 3.8.3.5.2.6.8.2 1.2-.8.7-2.1 1.1-3.6 1-.7-.1-1.1-.6-1.1-1.2 0-.6.3-1.1.7-1.3Z"/>
+                        <circle cx="10.4" cy="9.7" r="1.15" fill="#1F2937"/>
+                        <circle cx="13.5" cy="9.5" r="0.95" fill="#1F2937"/>
+                        <path fill="#65BC46" d="m10.1 15.8 1.9 1.1 1.9-1.1.4 1.6-2.3.8-2.3-.8.4-1.6Z"/>
+                      </svg>
+                    </span>
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">DuckDuckGo</span>
+                      <span class="settings-choice-sub">https://duckduckgo.com/?q=</span>
+                    </span>
+                  </button>
+                  <button
+                    id="pref-search-bing"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-pref-search="bing"
+                  >
+                    <span class="search-engine-logo" aria-hidden="true">
+                      <svg width="24" height="24" viewBox="0 0 24 24">
+                        <path fill="#008373" d="M5.4 2.2 9.4 3.6v13.5l5.9-3.4-2.8-1.3-1.8-4.4 9.1 3.2v4.6L9.4 21.8l-4-2.3V2.2Z"/>
+                        <path fill="#00B4A0" d="M15.3 13.7 9.4 17.1v4.7l10.4-6v-4.6l-4.5 2.5Z"/>
+                      </svg>
+                    </span>
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Bing</span>
+                      <span class="settings-choice-sub">https://www.bing.com/search?q=</span>
+                    </span>
+                  </button>
+                </div>
+              </section>
+
+              <section id="settings-shields-card" class="settings-card" data-settings-category="shields" role="tabpanel" aria-labelledby="settings-shields-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-shields-heading" class="settings-card-title">Shields &amp; Ad Blocking</h2>
+                  <p class="settings-card-copy">Block ads, trackers, and analytics natively across websites with WebKit content filters.</p>
+                </div>
+                <div class="settings-segment-group settings-shields-levels" role="radiogroup" aria-label="Default blocking level">
+                  <button class="settings-choice-btn" type="button" role="radio" aria-checked="false" data-default-shields-level="off">
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Off</span>
+                      <span class="settings-choice-sub">Allow all ads &amp; trackers</span>
+                    </span>
+                  </button>
+                  <button class="settings-choice-btn" type="button" role="radio" aria-checked="true" data-default-shields-level="standard">
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Standard</span>
+                      <span class="settings-choice-sub">Block ads, trackers &amp; YouTube ads</span>
+                    </span>
+                  </button>
+                  <button class="settings-choice-btn" type="button" role="radio" aria-checked="false" data-default-shields-level="strict">
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Strict</span>
+                      <span class="settings-choice-sub">Aggressive trackers &amp; widgets</span>
+                    </span>
+                  </button>
+                </div>
+                <div class="settings-toggle-list">
+                  <div class="settings-toggle-row">
+                    <div class="settings-toggle-copy">
+                      <label for="pref-shields-https">Upgrade connections to HTTPS</label>
+                      <p>Automatically upgrade plain HTTP connections on public websites.</p>
+                    </div>
+                    <button id="pref-shields-https" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                      <span aria-hidden="true"></span>
+                    </button>
+                  </div>
+                  <div class="settings-toggle-row">
+                    <div class="settings-toggle-copy">
+                      <label for="pref-shields-3p-cookies">Block third-party cookies</label>
+                      <p>Prevent cross-site tracking cookies while keeping first-party logins working.</p>
+                    </div>
+                    <button id="pref-shields-3p-cookies" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                      <span aria-hidden="true"></span>
+                    </button>
+                  </div>
+                  <div class="settings-toggle-row">
+                    <div class="settings-toggle-copy">
+                      <label for="pref-shields-scripts">Block scripts by default</label>
+                      <p>Disable JavaScript globally unless allowed per site in Shields.</p>
+                    </div>
+                    <button id="pref-shields-scripts" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                      <span aria-hidden="true"></span>
+                    </button>
+                  </div>
+                </div>
+                <form id="settings-custom-filters-form" class="settings-dir-row" novalidate>
+                  <div class="settings-filters-head">
+                    <div class="settings-filters-title-group">
+                      <label class="settings-dir-label" for="settings-custom-filters-input">Custom filter rules</label>
+                      <button
+                        id="btn-custom-filters-help"
+                        class="settings-info-btn"
+                        type="button"
+                        aria-expanded="false"
+                        aria-controls="settings-custom-filters-guide"
+                        aria-label="How custom filter rules work"
+                        title="How custom filter rules work"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="9.5" />
+                          <path d="M12 16v-4" />
+                          <path d="M12 8h.01" />
+                        </svg>
+                      </button>
+                    </div>
+                    <span id="settings-custom-filters-count" class="settings-filters-count">0 active rules</span>
+                  </div>
+                  <div id="settings-custom-filters-guide" class="settings-filters-guide" hidden>
+                    <div class="settings-filters-guide-head">
+                      <strong>How custom filter rules work</strong>
+                      <button id="btn-insert-example-filters" class="settings-dir-btn is-subtle" type="button">Insert examples</button>
+                    </div>
+                    <p class="settings-filters-guide-intro">
+                      Enter one Adblock / EasyList rule per line and click <strong>Save filter list</strong>. Rules compile directly into WebKit&rsquo;s native content blocker and apply across tabs.
+                    </p>
+                    <dl class="settings-filters-syntax-list">
+                      <div>
+                        <dt><code>||ads.example.com^</code></dt>
+                        <dd>Block a domain and all of its subdomains.</dd>
+                      </div>
+                      <div>
+                        <dt><code>tracker.example.org/pixel</code></dt>
+                        <dd>Block a specific host and URL path.</dd>
+                      </div>
+                      <div>
+                        <dt><code>||cdn.example.com^$third-party,script</code></dt>
+                        <dd>Block by type (<code>$third-party</code>, <code>$script</code>, <code>$image</code>, <code>$stylesheet</code>, <code>$xhr</code>, <code>$media</code>, <code>$font</code>).</dd>
+                      </div>
+                      <div>
+                        <dt><code>##.sponsored-banner</code></dt>
+                        <dd>Hide page elements matching a CSS selector on every site.</dd>
+                      </div>
+                      <div>
+                        <dt><code>example.com##.promo-bar</code></dt>
+                        <dd>Hide a CSS selector only on <code>example.com</code>.</dd>
+                      </div>
+                      <div>
+                        <dt><code>@@||allowed-site.com^</code></dt>
+                        <dd>Allowlist a domain so prior blocking rules ignore it.</dd>
+                      </div>
+                      <div>
+                        <dt><code>! My comment</code></dt>
+                        <dd>Lines starting with <code>!</code> are treated as notes and ignored.</dd>
+                      </div>
+                    </dl>
+                  </div>
+                  <textarea
+                    id="settings-custom-filters-input"
+                    class="settings-filters-textarea"
+                    rows="5"
+                    spellcheck="false"
+                    placeholder="One rule per line:&#10;||ads.example.com^&#10;tracker.example.org&#10;##.sponsored-banner&#10;@@||allowed-site.com^"
+                  ></textarea>
+                  <div class="settings-dir-controls">
+                    <button id="btn-save-custom-filters" class="settings-dir-btn" type="submit">Save filter list</button>
+                    <span id="settings-custom-filters-error" class="settings-dir-error" role="alert" hidden></span>
+                  </div>
+                </form>
+              </section>
+
+              <section id="settings-privacy-card" class="settings-card" data-settings-category="privacy" role="tabpanel" aria-labelledby="settings-privacy-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-privacy-heading" class="settings-card-title">Privacy &amp; Site Data</h2>
+                  <p class="settings-card-copy">Clear browsing history, cookies, cached files, download history, site permissions, or uploaded wallpapers by time range.</p>
+                </div>
+                <div class="settings-privacy-action-row">
+                  <div class="settings-toggle-copy">
+                    <strong>Delete browsing data</strong>
+                    <p>Choose categories and time range (Ctrl+Shift+Del).</p>
+                  </div>
+                  <button id="btn-settings-delete-data" class="site-info-danger-btn" type="button">Delete data…</button>
+                </div>
+                <div class="settings-permissions-block">
+                  <div class="settings-filters-head">
+                    <span class="settings-dir-label">Configured site permissions</span>
+                    <span id="settings-permissions-count" class="settings-filters-count">0 sites</span>
+                  </div>
+                  <ul id="settings-permissions-list" class="settings-permissions-list" hidden></ul>
+                  <p id="settings-permissions-empty" class="settings-permissions-empty">
+                    No sites have custom camera, microphone, location, notification, autoplay, or popup rules yet.
+                  </p>
+                </div>
+              </section>
+
+              <section id="settings-performance-card" class="settings-card" data-settings-category="performance" role="tabpanel" aria-labelledby="settings-performance-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-performance-heading" class="settings-card-title">Performance &amp; Tab Sleep</h2>
+                  <p class="settings-card-copy">Control when inactive background tabs sleep to save RAM and exclude important sites.</p>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-tab-sleep-select">Sleep inactive tabs after</label>
+                    <p>Active tabs, split panes, and audio tabs never sleep.</p>
+                  </div>
+                  <select id="pref-tab-sleep-select" class="delete-data-range-select">
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="60">1 hour</option>
+                    <option value="120">2 hours</option>
+                    <option value="240">4 hours</option>
+                    <option value="0">Never</option>
+                  </select>
+                </div>
+                <form id="settings-sleep-excl-form" class="settings-dir-row" novalidate>
+                  <label class="settings-dir-label" for="settings-sleep-excl-input">Always keep active (never sleep)</label>
+                  <div class="settings-dir-controls">
+                    <input
+                      id="settings-sleep-excl-input"
+                      class="settings-dir-input"
+                      type="text"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="e.g. mail.google.com or localhost"
+                    />
+                    <button class="settings-dir-btn" type="submit">Add</button>
+                  </div>
+                </form>
+                <ul id="settings-sleep-excl-list" class="settings-permissions-list" hidden></ul>
+              </section>
+
+              <section id="settings-passwords-card" class="settings-card" data-settings-category="passwords" role="tabpanel" aria-labelledby="settings-passwords-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-passwords-heading" class="settings-card-title">Passwords &amp; Autofill</h2>
+                  <p class="settings-card-copy">Encrypted local login vault backed by your OS keyring.</p>
+                </div>
+                <form id="settings-add-login-form" class="settings-login-add-grid" novalidate>
+                  <input id="login-add-origin" class="settings-dir-input" type="url" placeholder="https://example.com" aria-label="Site origin" required />
+                  <input id="login-add-username" class="settings-dir-input" type="text" placeholder="Username or email" aria-label="Username" required />
+                  <input id="login-add-password" class="settings-dir-input" type="password" placeholder="Password" aria-label="Password" required />
+                  <button class="settings-dir-btn" type="submit">Save login</button>
+                </form>
+                <input id="settings-logins-search" class="settings-dir-input" type="search" placeholder="Filter saved logins…" aria-label="Filter saved logins" hidden />
+                <ul id="settings-logins-list" class="settings-permissions-list" hidden></ul>
+                <p id="settings-logins-empty" class="settings-permissions-empty">No saved logins yet.</p>
+              </section>
+
+              <section id="settings-languages-card" class="settings-card" data-settings-category="languages" role="tabpanel" aria-labelledby="settings-languages-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-languages-heading" class="settings-card-title">Spellcheck &amp; Translation</h2>
+                  <p class="settings-card-copy">Configure native spellcheck languages and an optional local translation endpoint.</p>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-spellcheck-enabled">Check spelling as you type</label>
+                    <p id="settings-spellcheck-note">Uses built-in local spellchecking.</p>
+                  </div>
+                  <button id="pref-spellcheck-enabled" class="nimble-switch" type="button" role="switch" aria-checked="true">
+                    <span aria-hidden="true"></span>
+                  </button>
+                </div>
+                <div class="settings-spellcheck-langs" role="group" aria-label="Spellcheck languages">
+                  <label class="spellcheck-lang-chip"><input type="checkbox" value="en_US" checked /><span>English (US)</span></label>
+                  <label class="spellcheck-lang-chip"><input type="checkbox" value="en_GB" /><span>English (UK)</span></label>
+                  <label class="spellcheck-lang-chip"><input type="checkbox" value="es_ES" /><span>Spanish</span></label>
+                  <label class="spellcheck-lang-chip"><input type="checkbox" value="fr_FR" /><span>French</span></label>
+                  <label class="spellcheck-lang-chip"><input type="checkbox" value="de_DE" /><span>German</span></label>
+                  <label class="spellcheck-lang-chip"><input type="checkbox" value="pt_BR" /><span>Portuguese</span></label>
+                  <label class="spellcheck-lang-chip"><input type="checkbox" value="ja_JP" /><span>Japanese</span></label>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-translate-lang-select">Preferred translation language</label>
+                    <p>Highlight text on any page and right-click to translate into this language.</p>
+                  </div>
+                  <select id="pref-translate-lang-select" class="delete-data-range-select">
+                    <option value="en">English</option>
+                    <option value="tl">Filipino (Tagalog)</option>
+                    <option value="es">Spanish</option>
+                    <option value="fr">French</option>
+                    <option value="de">German</option>
+                    <option value="pt">Portuguese</option>
+                    <option value="ja">Japanese</option>
+                    <option value="ko">Korean</option>
+                    <option value="zh-CN">Chinese</option>
+                    <option value="it">Italian</option>
+                    <option value="ru">Russian</option>
+                    <option value="ar">Arabic</option>
+                    <option value="hi">Hindi</option>
+                    <option value="vi">Vietnamese</option>
+                    <option value="id">Indonesian</option>
+                    <option value="th">Thai</option>
+                  </select>
+                </div>
+                <form id="settings-translate-form" class="settings-dir-row" novalidate>
+                  <label class="settings-dir-label" for="settings-translate-endpoint">Custom LibreTranslate endpoint (optional)</label>
+                  <div class="settings-dir-controls">
+                    <input
+                      id="settings-translate-endpoint"
+                      class="settings-dir-input"
+                      type="url"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="http://127.0.0.1:5000/translate"
+                    />
+                    <button class="settings-dir-btn" type="submit">Apply</button>
+                  </div>
+                </form>
+              </section>
+
+              <section id="settings-downloads-card" class="settings-card" data-settings-category="downloads" role="tabpanel" aria-labelledby="settings-downloads-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-downloads-heading" class="settings-card-title">Downloads</h2>
+                  <p class="settings-card-copy">Control how Nimble saves files downloaded from websites.</p>
+                </div>
+                <div class="settings-segment-group" role="radiogroup" aria-label="Download behavior">
+                  <button
+                    id="pref-dl-ask"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-pref-download="ask-where-to-save"
+                  >
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Ask where to save each file</span>
+                      <span class="settings-choice-sub">Open the system file chooser before downloading</span>
+                    </span>
+                  </button>
+                  <button
+                    id="pref-dl-auto"
+                    class="settings-choice-btn"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-pref-download="auto-save"
+                  >
+                    <span class="settings-choice-meta">
+                      <span class="settings-choice-title">Save automatically</span>
+                      <span class="settings-choice-sub">Download straight into your chosen folder</span>
+                    </span>
+                  </button>
+                </div>
+                <form id="settings-dl-dir-form" class="settings-dir-row" novalidate>
+                  <label class="settings-dir-label" for="settings-dl-dir-input">Default folder</label>
+                  <div class="settings-dir-controls">
+                    <input
+                      id="settings-dl-dir-input"
+                      class="settings-dir-input"
+                      type="text"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="~/Downloads (system default)"
+                    />
+                    <button id="btn-save-dl-dir" class="settings-dir-btn" type="submit">Apply</button>
+                    <button id="btn-reset-dl-dir" class="settings-dir-btn is-subtle" type="button">Reset</button>
+                  </div>
+                  <p id="settings-dl-dir-error" class="settings-dir-error" role="alert" hidden></p>
+                </form>
+              </section>
+
+              <section id="settings-accessibility-card" class="settings-card" data-settings-category="accessibility" role="tabpanel" aria-labelledby="settings-accessibility-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-accessibility-heading" class="settings-card-title">Accessibility &amp; Fonts</h2>
+                  <p class="settings-card-copy">Customize default webpage typography and keyboard navigation.</p>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-font-family-select">Default font family</label>
+                    <p>Applied to pages that do not specify their own font.</p>
+                  </div>
+                  <select id="pref-font-family-select" class="delete-data-range-select">
+                    <option value="">System default</option>
+                    <option value="sans-serif">Sans-serif</option>
+                    <option value="serif">Serif</option>
+                    <option value="monospace">Monospace</option>
+                    <option value="DM Sans">DM Sans</option>
+                    <option value="Inter">Inter</option>
+                    <option value="Noto Sans">Noto Sans</option>
+                  </select>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-font-size-select">Default font size</label>
+                    <p>Base text size on websites (px).</p>
+                  </div>
+                  <select id="pref-font-size-select" class="delete-data-range-select">
+                    <option value="12">12 px</option>
+                    <option value="14">14 px</option>
+                    <option value="16">16 px (Default)</option>
+                    <option value="18">18 px</option>
+                    <option value="20">20 px</option>
+                    <option value="24">24 px</option>
+                  </select>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-min-font-select">Minimum font size</label>
+                    <p>Prevent websites from rendering tiny illegible text.</p>
+                  </div>
+                  <select id="pref-min-font-select" class="delete-data-range-select">
+                    <option value="0">Off</option>
+                    <option value="10">10 px</option>
+                    <option value="12">12 px</option>
+                    <option value="14">14 px</option>
+                    <option value="16">16 px</option>
+                    <option value="18">18 px</option>
+                  </select>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-caret-browsing">Caret browsing</label>
+                    <p>Navigate and select text inside webpages with a keyboard cursor.</p>
+                  </div>
+                  <button id="pref-caret-browsing" class="nimble-switch" type="button" role="switch" aria-checked="false">
+                    <span aria-hidden="true"></span>
+                  </button>
+                </div>
+              </section>
+
+              <section id="settings-shortcuts-card" class="settings-card" data-settings-category="shortcuts" role="tabpanel" aria-labelledby="settings-shortcuts-heading" hidden>
+                <div class="settings-card-header settings-shortcuts-header">
+                  <div>
+                    <h2 id="settings-shortcuts-heading" class="settings-card-title">Keyboard Shortcuts</h2>
+                    <p class="settings-card-copy">Click any binding to record a custom shortcut. Press Esc to cancel.</p>
+                  </div>
+                  <button id="btn-reset-all-shortcuts" class="settings-dir-btn is-subtle" type="button" hidden>Reset all</button>
+                </div>
+                <p id="settings-shortcuts-status" class="settings-shortcuts-status" role="status" aria-live="polite" hidden></p>
+                <div id="settings-shortcuts-groups" class="settings-shortcuts-groups"></div>
+              </section>
+
+              <section id="settings-system-card" class="settings-card" data-settings-category="system" role="tabpanel" aria-labelledby="settings-system-heading" hidden>
+                <div class="settings-card-header">
+                  <h2 id="settings-system-heading" class="settings-card-title">System &amp; Reset</h2>
+                  <p class="settings-card-copy">Register Nimble as your default browser or restore all settings to defaults.</p>
+                </div>
+                <div class="settings-privacy-action-row">
+                  <div class="settings-toggle-copy">
+                    <strong>Default browser</strong>
+                    <p id="settings-default-browser-status">Checking default browser status…</p>
+                  </div>
+                  <button id="btn-set-default-browser" class="settings-dir-btn" type="button">Set as default</button>
+                </div>
+                <div class="settings-privacy-action-row">
+                  <div class="settings-toggle-copy">
+                    <strong>Reset settings</strong>
+                    <p>Restore appearance, search, downloads, sleep, fonts, and spellcheck to defaults.</p>
+                  </div>
+                  <button id="btn-reset-all-settings" class="site-info-danger-btn" type="button">Reset to defaults</button>
+                </div>
+              </section>
+
+              <section id="settings-about-card" class="settings-card settings-about-section" data-settings-category="about" role="tabpanel" aria-labelledby="settings-about-heading" hidden>
+                <h2 id="settings-about-heading" class="settings-about-page-title">About Nimble</h2>
+
+                <div class="about-panel">
+                  <div class="about-brand-row">
+                    <span class="about-brand-mark" aria-hidden="true"></span>
+                    <span class="about-brand-name">Nimble</span>
+                  </div>
+
+                  <div class="about-version-block">
+                    <p class="about-version-primary">Nimble 0.1.0 (Official Build) (x86_64)</p>
+                    <p class="about-version-secondary">Tauri 2 · WebKitGTK 4.1 · Rust</p>
+                  </div>
+
+                  <div class="about-link-list">
+                    <button id="btn-open-privacy-policy" class="about-link-row" type="button">
+                      <span>Privacy Policy</span>
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M14 5h5v5" />
+                        <path d="M10 14 19 5" />
+                        <path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4" />
+                      </svg>
+                    </button>
+                    <button id="btn-open-legal-terms" class="about-link-row" type="button">
+                      <span>Legal Terms</span>
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M14 5h5v5" />
+                        <path d="M10 14 19 5" />
+                        <path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="about-panel about-legal-notice">
+                  <p class="about-notice-brand">Nimble</p>
+                  <p class="about-notice-copy">Copyright &copy; 2026 Nimble Browser. All rights reserved.</p>
+                  <p class="about-notice-copy">
+                    Nimble is built with open-source technologies including Tauri, Rust, and WebKitGTK.
+                    For privacy inquiries, feedback, or legal notices, reach out at
+                    <button class="about-inline-link" type="button" data-copy-email="subayhvhan@gmail.com">subayhvhan@gmail.com</button>.
+                  </p>
+                </div>
+              </section>
+            </div>
+          </div>
+        </main>
+      </div>
+    </section>
+
+    <!-- Structured Internal Legal Pages (Privacy Policy & Legal Terms) -->
+    <section id="legal-page-stage" class="internal-page-stage legal-page-stage" aria-label="Nimble legal document" hidden>
+      <div class="legal-page-scroll">
+        <article id="legal-doc-privacy" class="legal-document" hidden>
+          <header class="legal-doc-header">
+            <div class="legal-doc-kicker">
+              <div class="legal-doc-brand">
+                <span class="legal-doc-brand-mark" aria-hidden="true"></span>
+                <span class="legal-doc-brand-name">Nimble Browser</span>
+              </div>
+              <span class="legal-doc-date">Effective: December 10, 2026</span>
+            </div>
+            <h1 class="legal-doc-title">Privacy Policy</h1>
+            <p class="legal-doc-lead">
+              Nimble is designed as a local-first desktop browser. We do not run telemetry servers, sell browsing activity, or collect personal profiles.
+            </p>
+            <div class="legal-summary-grid">
+              <div class="legal-summary-pill">
+                <strong>Zero Telemetry</strong>
+                <span>No analytics, crash beacons, or background usage tracking.</span>
+              </div>
+              <div class="legal-summary-pill">
+                <strong>Local Storage</strong>
+                <span>History, bookmarks, workspaces, and settings remain on your device.</span>
+              </div>
+              <div class="legal-summary-pill">
+                <strong>Encrypted Vault</strong>
+                <span>Saved logins are encrypted locally using your OS keyring.</span>
               </div>
             </div>
-            <form id="settings-custom-filters-form" class="settings-dir-row" novalidate>
-              <div class="settings-filters-head">
-                <label class="settings-dir-label" for="settings-custom-filters-input">Custom filter rules</label>
-                <span id="settings-custom-filters-count" class="settings-filters-count">0 active rules</span>
-              </div>
-              <textarea
-                id="settings-custom-filters-input"
-                class="settings-filters-textarea"
-                rows="5"
-                spellcheck="false"
-                placeholder="One rule per line:&#10;||ads.example.com^&#10;tracker.example.org&#10;##.sponsored-banner&#10;@@||allowed-site.com^"
-              ></textarea>
-              <div class="settings-dir-controls">
-                <button id="btn-save-custom-filters" class="settings-dir-btn" type="submit">Save filter list</button>
-              </div>
-            </form>
+          </header>
+
+          <section class="legal-section">
+            <h2>1. Information Stored Locally on Your Device</h2>
+            <p>To deliver browser functionality, Nimble stores the following data strictly inside your local user profile directory:</p>
+            <ul>
+              <li><strong>Browsing state:</strong> Open tabs, workspaces, history entries, Quick Sites, download records, and BetterMarks collections.</li>
+              <li><strong>Preferences &amp; Shields:</strong> Appearance mode, default search engine, tab sleep preferences, site permissions, and custom content filter rules.</li>
+              <li><strong>Credentials:</strong> Website usernames and passwords you explicitly choose to save are encrypted locally and protected by your operating system&rsquo;s keyring.</li>
+              <li><strong>WebKit website data:</strong> Cookies, localStorage, IndexedDB, and HTTP cache created by websites you visit.</li>
+            </ul>
           </section>
 
-          <section id="settings-privacy-card" class="settings-card" aria-labelledby="settings-privacy-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-privacy-heading" class="settings-card-title">Privacy &amp; Site Data</h2>
-              <p class="settings-card-copy">Clear browsing history, cookies, cached files, download history, site permissions, or uploaded wallpapers by time range.</p>
-            </div>
-            <div class="settings-privacy-action-row">
-              <div class="settings-toggle-copy">
-                <strong>Delete browsing data</strong>
-                <p>Choose categories and time range (Ctrl+Shift+Del).</p>
-              </div>
-              <button id="btn-settings-delete-data" class="settings-dir-btn" type="button">Delete data…</button>
-            </div>
-            <div class="settings-permissions-block">
-              <div class="settings-filters-head">
-                <span class="settings-dir-label">Configured site permissions</span>
-                <span id="settings-permissions-count" class="settings-filters-count">0 sites</span>
-              </div>
-              <ul id="settings-permissions-list" class="settings-permissions-list" hidden></ul>
-              <p id="settings-permissions-empty" class="settings-permissions-empty">
-                No sites have custom camera, microphone, location, notification, autoplay, or popup rules yet.
-              </p>
-            </div>
+          <section class="legal-section">
+            <h2>2. Private Browsing Windows</h2>
+            <p>
+              Private windows run in an ephemeral session isolated from your regular profile. When all private windows are closed, Nimble clears private browsing history, cookies, site storage, and form entries from memory. Files you explicitly download remain on disk where you saved them.
+            </p>
           </section>
 
-          <section id="settings-performance-card" class="settings-card" aria-labelledby="settings-performance-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-performance-heading" class="settings-card-title">Performance &amp; Tab Sleep</h2>
-              <p class="settings-card-copy">Control when inactive background tabs sleep to save RAM and exclude important sites.</p>
-            </div>
-            <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <label for="pref-tab-sleep-select">Sleep inactive tabs after</label>
-                <p>Active tabs, split panes, and audio tabs never sleep.</p>
-              </div>
-              <select id="pref-tab-sleep-select" class="delete-data-range-select">
-                <option value="15">15 minutes</option>
-                <option value="30">30 minutes</option>
-                <option value="60">1 hour</option>
-                <option value="120">2 hours</option>
-                <option value="240">4 hours</option>
-                <option value="0">Never</option>
-              </select>
-            </div>
-            <form id="settings-sleep-excl-form" class="settings-dir-row" novalidate>
-              <label class="settings-dir-label" for="settings-sleep-excl-input">Always keep active (never sleep)</label>
-              <div class="settings-dir-controls">
-                <input
-                  id="settings-sleep-excl-input"
-                  class="settings-dir-input"
-                  type="text"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="e.g. mail.google.com or localhost"
-                />
-                <button class="settings-dir-btn" type="submit">Add</button>
-              </div>
-            </form>
-            <ul id="settings-sleep-excl-list" class="settings-permissions-list" hidden></ul>
+          <section class="legal-section">
+            <h2>3. Network Requests Initiated by You</h2>
+            <p>Nimble does not send background telemetry. Network requests occur only when you take a direct action:</p>
+            <ul>
+              <li><strong>Web navigation:</strong> Visiting URLs connects directly to the destination website.</li>
+              <li><strong>Address bar searches:</strong> Queries are sent to your selected search engine (Google, Brave, DuckDuckGo, or Bing) only when you press Enter.</li>
+              <li><strong>Text translation:</strong> Highlighting text and choosing Translate sends only the highlighted excerpt to either your configured local LibreTranslate endpoint or the default translation service.</li>
+              <li><strong>Favicons &amp; downloads:</strong> Site icons and files are fetched only for sites you visit or explicitly import.</li>
+            </ul>
           </section>
 
-          <section id="settings-accessibility-card" class="settings-card" aria-labelledby="settings-accessibility-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-accessibility-heading" class="settings-card-title">Accessibility &amp; Fonts</h2>
-              <p class="settings-card-copy">Customize default webpage typography and keyboard navigation.</p>
-            </div>
-            <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <label for="pref-font-family-select">Default font family</label>
-                <p>Applied to pages that do not specify their own font.</p>
-              </div>
-              <select id="pref-font-family-select" class="delete-data-range-select">
-                <option value="">System default</option>
-                <option value="sans-serif">Sans-serif</option>
-                <option value="serif">Serif</option>
-                <option value="monospace">Monospace</option>
-                <option value="DM Sans">DM Sans</option>
-                <option value="Inter">Inter</option>
-                <option value="Noto Sans">Noto Sans</option>
-              </select>
-            </div>
-            <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <label for="pref-font-size-select">Default font size</label>
-                <p>Base text size on websites (px).</p>
-              </div>
-              <select id="pref-font-size-select" class="delete-data-range-select">
-                <option value="12">12 px</option>
-                <option value="14">14 px</option>
-                <option value="16">16 px (Default)</option>
-                <option value="18">18 px</option>
-                <option value="20">20 px</option>
-                <option value="24">24 px</option>
-              </select>
-            </div>
-            <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <label for="pref-min-font-select">Minimum font size</label>
-                <p>Prevent websites from rendering tiny illegible text.</p>
-              </div>
-              <select id="pref-min-font-select" class="delete-data-range-select">
-                <option value="0">Off</option>
-                <option value="10">10 px</option>
-                <option value="12">12 px</option>
-                <option value="14">14 px</option>
-                <option value="16">16 px</option>
-                <option value="18">18 px</option>
-              </select>
-            </div>
-            <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <label for="pref-caret-browsing">Caret browsing</label>
-                <p>Navigate and select text inside webpages with a keyboard cursor.</p>
-              </div>
-              <button id="pref-caret-browsing" class="nimble-switch" type="button" role="switch" aria-checked="false">
-                <span aria-hidden="true"></span>
-              </button>
-            </div>
+          <section class="legal-section">
+            <h2>4. Built-in Ad &amp; Tracker Blocking (Shields)</h2>
+            <p>
+              Nimble Shields compiles built-in EasyList-style rules and your custom filter rules locally into WebKit&rsquo;s native content blocker. Filtering happens entirely on-device without forwarding URLs to any external scanning service.
+            </p>
           </section>
 
-          <section id="settings-languages-card" class="settings-card" aria-labelledby="settings-languages-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-languages-heading" class="settings-card-title">Spellcheck &amp; Translation</h2>
-              <p class="settings-card-copy">Configure native GTK spellcheck languages and an optional local translation endpoint.</p>
-            </div>
-            <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <label for="pref-spellcheck-enabled">Check spelling as you type</label>
-                <p id="settings-spellcheck-note">Uses WebKitGTK&rsquo;s built-in local spellchecker.</p>
-              </div>
-              <button id="pref-spellcheck-enabled" class="nimble-switch" type="button" role="switch" aria-checked="true">
-                <span aria-hidden="true"></span>
-              </button>
-            </div>
-            <div class="settings-spellcheck-langs" role="group" aria-label="Spellcheck languages">
-              <label class="spellcheck-lang-chip"><input type="checkbox" value="en_US" checked /><span>English (US)</span></label>
-              <label class="spellcheck-lang-chip"><input type="checkbox" value="en_GB" /><span>English (UK)</span></label>
-              <label class="spellcheck-lang-chip"><input type="checkbox" value="es_ES" /><span>Spanish</span></label>
-              <label class="spellcheck-lang-chip"><input type="checkbox" value="fr_FR" /><span>French</span></label>
-              <label class="spellcheck-lang-chip"><input type="checkbox" value="de_DE" /><span>German</span></label>
-              <label class="spellcheck-lang-chip"><input type="checkbox" value="pt_BR" /><span>Portuguese</span></label>
-              <label class="spellcheck-lang-chip"><input type="checkbox" value="ja_JP" /><span>Japanese</span></label>
-            </div>
-            <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <label for="pref-translate-lang-select">Preferred translation language</label>
-                <p>Highlight text on any page and right-click to translate into this language.</p>
-              </div>
-              <select id="pref-translate-lang-select" class="delete-data-range-select">
-                <option value="en">English</option>
-                <option value="tl">Filipino (Tagalog)</option>
-                <option value="es">Spanish</option>
-                <option value="fr">French</option>
-                <option value="de">German</option>
-                <option value="pt">Portuguese</option>
-                <option value="ja">Japanese</option>
-                <option value="ko">Korean</option>
-                <option value="zh-CN">Chinese</option>
-                <option value="it">Italian</option>
-                <option value="ru">Russian</option>
-                <option value="ar">Arabic</option>
-                <option value="hi">Hindi</option>
-                <option value="vi">Vietnamese</option>
-                <option value="id">Indonesian</option>
-                <option value="th">Thai</option>
-              </select>
-            </div>
-            <form id="settings-translate-form" class="settings-dir-row" novalidate>
-              <label class="settings-dir-label" for="settings-translate-endpoint">Custom LibreTranslate endpoint (optional)</label>
-              <div class="settings-dir-controls">
-                <input
-                  id="settings-translate-endpoint"
-                  class="settings-dir-input"
-                  type="url"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="http://127.0.0.1:5000/translate"
-                />
-                <button class="settings-dir-btn" type="submit">Apply</button>
-              </div>
-            </form>
+          <section class="legal-section">
+            <h2>5. Your Controls &amp; Data Deletion</h2>
+            <p>
+              You retain full ownership and control of your data. At any time you can inspect or clear history, cookies, cached files, site permissions, saved logins, and uploaded wallpapers via <strong>Settings &rarr; Privacy &amp; security</strong> or by pressing <code>Ctrl+Shift+Del</code>.
+            </p>
           </section>
 
-          <section id="settings-passwords-card" class="settings-card" aria-labelledby="settings-passwords-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-passwords-heading" class="settings-card-title">Passwords &amp; Autofill</h2>
-              <p class="settings-card-copy">Encrypted local login vault backed by your OS keyring.</p>
+          <section class="legal-section legal-contact-card">
+            <h2>6. Contact</h2>
+            <p>
+              If you have questions, privacy requests, or security reports regarding Nimble Browser, please contact the maintainer directly:
+            </p>
+            <div class="legal-contact-row">
+              <a class="legal-contact-email" href="mailto:subayhvhan@gmail.com">subayhvhan@gmail.com</a>
+              <button class="settings-dir-btn" type="button" data-copy-email="subayhvhan@gmail.com">Copy email</button>
+              <button class="settings-dir-btn is-subtle" type="button" data-open-legal="terms">Read Legal Terms</button>
             </div>
-            <form id="settings-add-login-form" class="settings-login-add-grid" novalidate>
-              <input id="login-add-origin" class="settings-dir-input" type="url" placeholder="https://example.com" aria-label="Site origin" required />
-              <input id="login-add-username" class="settings-dir-input" type="text" placeholder="Username or email" aria-label="Username" required />
-              <input id="login-add-password" class="settings-dir-input" type="password" placeholder="Password" aria-label="Password" required />
-              <button class="settings-dir-btn" type="submit">Save login</button>
-            </form>
-            <input id="settings-logins-search" class="settings-dir-input" type="search" placeholder="Filter saved logins…" aria-label="Filter saved logins" hidden />
-            <ul id="settings-logins-list" class="settings-permissions-list" hidden></ul>
-            <p id="settings-logins-empty" class="settings-permissions-empty">No saved logins yet.</p>
+          </section>
+        </article>
+
+        <article id="legal-doc-terms" class="legal-document" hidden>
+          <header class="legal-doc-header">
+            <div class="legal-doc-kicker">
+              <div class="legal-doc-brand">
+                <span class="legal-doc-brand-mark" aria-hidden="true"></span>
+                <span class="legal-doc-brand-name">Nimble Browser</span>
+              </div>
+              <span class="legal-doc-date">Effective: December 10, 2026</span>
+            </div>
+            <h1 class="legal-doc-title">Legal Terms</h1>
+            <p class="legal-doc-lead">
+              These terms govern your use of Nimble Browser and outline software licensing, third-party open-source attributions, and limitations of liability.
+            </p>
+          </header>
+
+          <section class="legal-section">
+            <h2>1. License &amp; Permitted Use</h2>
+            <p>
+              Nimble Browser is provided for personal and professional desktop web browsing under the license included in the Nimble source repository. You may install, run, and inspect the software in accordance with that license and all applicable laws in your jurisdiction.
+            </p>
           </section>
 
-          <section id="settings-system-card" class="settings-card" aria-labelledby="settings-system-heading">
-            <div class="settings-card-header">
-              <h2 id="settings-system-heading" class="settings-card-title">System &amp; Reset</h2>
-              <p class="settings-card-copy">Register Nimble as your default browser or restore all settings to defaults.</p>
-            </div>
-            <div class="settings-privacy-action-row">
-              <div class="settings-toggle-copy">
-                <strong>Default browser</strong>
-                <p id="settings-default-browser-status">Checking default browser status…</p>
-              </div>
-              <button id="btn-set-default-browser" class="settings-dir-btn" type="button">Set as default</button>
-            </div>
-            <div class="settings-privacy-action-row">
-              <div class="settings-toggle-copy">
-                <strong>Reset settings</strong>
-                <p>Restore appearance, search, downloads, sleep, fonts, and spellcheck to defaults.</p>
-              </div>
-              <button id="btn-reset-all-settings" class="site-info-danger-btn" type="button">Reset to defaults</button>
+          <section class="legal-section">
+            <h2>2. Third-Party Websites &amp; Services</h2>
+            <p>
+              Nimble acts as a client for accessing websites, search engines (Google, Brave, DuckDuckGo, Bing), and optional translation endpoints operated by independent third parties. Nimble does not control and is not responsible for the content, availability, privacy practices, or terms of service of external sites you choose to visit.
+            </p>
+          </section>
+
+          <section class="legal-section">
+            <h2>3. Open-Source Components &amp; Trademarks</h2>
+            <p>Nimble is built using open-source libraries and platform components, each governed by its respective license:</p>
+            <ul>
+              <li><strong>Tauri &amp; Rust ecosystem:</strong> Desktop application runtime, IPC security boundaries, and native system integration.</li>
+              <li><strong>WebKitGTK &amp; GTK:</strong> Web rendering engine, content filter engine, and native Linux desktop integration.</li>
+              <li><strong>Poppler (<code>pdftoppm</code> / <code>pdfinfo</code>):</strong> Local PDF page inspection and rendering in the built-in document viewer.</li>
+              <li><strong>Third-party trademarks:</strong> Google, Brave, DuckDuckGo, Bing, and other names or logos displayed in settings remain the property of their respective owners.</li>
+            </ul>
+          </section>
+
+          <section class="legal-section">
+            <h2>4. Disclaimer of Warranties</h2>
+            <p>
+              Nimble Browser is provided on an <strong>&ldquo;AS IS&rdquo;</strong> and <strong>&ldquo;AS AVAILABLE&rdquo;</strong> basis, without warranties of any kind, express or implied, including merchantability, fitness for a particular purpose, or non-infringement. You are responsible for maintaining backups of important local files, downloads, and bookmarks.
+            </p>
+          </section>
+
+          <section class="legal-section">
+            <h2>5. Limitation of Liability</h2>
+            <p>
+              To the fullest extent permitted by law, the authors and contributors of Nimble Browser shall not be liable for any indirect, incidental, special, consequential, or punitive damages, or any loss of data or profits arising from your use of or inability to use the software.
+            </p>
+          </section>
+
+          <section class="legal-section">
+            <h2>6. Updates to These Terms</h2>
+            <p>
+              These Legal Terms may be revised as Nimble evolves. Updated terms take effect with the release in which they are bundled and are always viewable locally under <strong>Settings &rarr; About Nimble</strong>.
+            </p>
+          </section>
+
+          <section class="legal-section legal-contact-card">
+            <h2>7. Contact</h2>
+            <p>
+              For legal notices, licensing inquiries, or attribution questions, please contact:
+            </p>
+            <div class="legal-contact-row">
+              <a class="legal-contact-email" href="mailto:subayhvhan@gmail.com">subayhvhan@gmail.com</a>
+              <button class="settings-dir-btn" type="button" data-copy-email="subayhvhan@gmail.com">Copy email</button>
+              <button class="settings-dir-btn is-subtle" type="button" data-open-legal="privacy">Read Privacy Policy</button>
             </div>
           </section>
-        </div>
-      </main>
+        </article>
+      </div>
     </section>
 
     <!-- Built-in Browser Document Viewer Stage for PDFs (NO wallpaper) -->
@@ -1317,28 +1936,28 @@
               <img id="icon-menu-plus" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>New tab</span>
             </span>
-            <span class="shortcut-hint">Ctrl+T</span>
+            <span class="shortcut-hint" data-shortcut-action="new-tab">Ctrl+T</span>
           </button>
           <button id="btn-menu-private" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+N">
             <span class="menu-item-left">
               <img src="/src/assets/icons/private-menu.svg" class="private-menu-icon" width="16" height="16" alt="" aria-hidden="true" />
               <span>New private window</span>
             </span>
-            <span class="shortcut-hint">Ctrl+Shift+N</span>
+            <span class="shortcut-hint" data-shortcut-action="new-private-window">Ctrl+Shift+N</span>
           </button>
           <button id="btn-menu-downloads" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
               <img id="icon-menu-download" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>Downloads</span>
             </span>
-            <span class="shortcut-hint">Ctrl+J</span>
+            <span class="shortcut-hint" data-shortcut-action="open-downloads">Ctrl+J</span>
           </button>
           <button id="btn-menu-history" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
               <img id="icon-menu-history" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>History</span>
             </span>
-            <span class="shortcut-hint">Ctrl+H</span>
+            <span class="shortcut-hint" data-shortcut-action="open-history">Ctrl+H</span>
           </button>
           <button id="btn-menu-delete-data" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+Delete">
             <span class="menu-item-left">
@@ -1348,7 +1967,7 @@
               </svg>
               <span>Delete browsing data…</span>
             </span>
-            <span class="shortcut-hint">Ctrl+Shift+Del</span>
+            <span class="shortcut-hint" data-shortcut-action="delete-browsing-data">Ctrl+Shift+Del</span>
           </button>
           <div class="menu-divider" role="separator"></div>
           <div id="menu-zoom-row" class="menu-zoom-row">
@@ -1378,7 +1997,7 @@
               </svg>
               <span>Save page as…</span>
             </span>
-            <span class="shortcut-hint">Ctrl+S</span>
+            <span class="shortcut-hint" data-shortcut-action="save-page-as">Ctrl+S</span>
           </button>
           <button id="btn-menu-page-qr" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
@@ -1408,7 +2027,7 @@
               </svg>
               <span>Task manager</span>
             </span>
-            <span class="shortcut-hint">Shift+Esc</span>
+            <span class="shortcut-hint" data-shortcut-action="task-manager">Shift+Esc</span>
           </button>
           <div class="menu-divider" role="separator"></div>
           <button id="btn-menu-inspect" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="F12 Control+Shift+I">
@@ -1418,14 +2037,14 @@
               </svg>
               <span id="menu-inspector-label">Web Inspector</span>
             </span>
-            <span class="shortcut-hint">F12</span>
+            <span class="shortcut-hint" data-shortcut-action="web-inspector">F12</span>
           </button>
           <button id="btn-menu-settings" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
               <img id="icon-menu-gear" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
               <span>Settings</span>
             </span>
-            <span class="shortcut-hint">Ctrl+,</span>
+            <span class="shortcut-hint" data-shortcut-action="open-settings">Ctrl+,</span>
           </button>
         </div>
       </div>

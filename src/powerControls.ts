@@ -1,6 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
+import { enhanceNativeSelect } from "./customDropdown";
 import { isBackdropClick } from "./dialog";
 import { formatBytes } from "./overlayCoordinator";
+import {
+  BROWSER_SHORTCUT_DEFS,
+  BROWSER_SHORTCUT_GROUPS,
+  type BrowserShortcutActionId,
+  captureShortcutFromEvent,
+  findShortcutConflict,
+  formatShortcutDisplay,
+  getEffectiveShortcut,
+  isShortcutCustomized,
+} from "./shortcuts";
 import type {
   DefaultBrowserStatus,
   PendingSavePasswordPrompt,
@@ -51,8 +62,14 @@ export interface PowerControlsOptions {
 }
 
 export function createPowerControls(options: PowerControlsOptions) {
-  // Settings Search
+  // Settings Search & Category Navigation
+  const settingsSidebar = document.querySelector(".settings-sidebar") as HTMLElement;
+  const settingsNavButtons = Array.from(
+    settingsSidebar.querySelectorAll<HTMLButtonElement>("[data-settings-tab]"),
+  );
+  const settingsPageBody = document.getElementById("settings-page-body") as HTMLElement;
   const settingsSearchInput = document.getElementById("settings-search-input") as HTMLInputElement;
+  const settingsSearchSummary = document.getElementById("settings-search-summary") as HTMLElement;
   const settingsSearchEmpty = document.getElementById("settings-search-empty") as HTMLElement;
   const settingsGrid = document.querySelector(".settings-grid") as HTMLElement;
 
@@ -86,6 +103,12 @@ export function createPowerControls(options: PowerControlsOptions) {
     "settings-translate-endpoint",
   ) as HTMLInputElement;
 
+  const tabSleepDropdown = enhanceNativeSelect(tabSleepSelect);
+  const fontFamilyDropdown = enhanceNativeSelect(fontFamilySelect);
+  const fontSizeDropdown = enhanceNativeSelect(fontSizeSelect);
+  const minFontDropdown = enhanceNativeSelect(minFontSelect);
+  const translateLangDropdown = enhanceNativeSelect(translateLangPrefSelect);
+
   // Passwords & Autofill
   const addLoginForm = document.getElementById("settings-add-login-form") as HTMLFormElement;
   const loginOriginInput = document.getElementById("login-add-origin") as HTMLInputElement;
@@ -101,6 +124,13 @@ export function createPowerControls(options: PowerControlsOptions) {
   const savePwConfirmBtn = document.getElementById("btn-save-pw-confirm") as HTMLButtonElement;
   const savePwDismissBtn = document.getElementById("btn-save-pw-dismiss") as HTMLButtonElement;
   const savePwNeverBtn = document.getElementById("btn-save-pw-never") as HTMLButtonElement;
+
+  // Keyboard Shortcuts
+  const shortcutsGroupsEl = document.getElementById("settings-shortcuts-groups") as HTMLElement;
+  const shortcutsStatusEl = document.getElementById("settings-shortcuts-status") as HTMLElement;
+  const resetAllShortcutsBtn = document.getElementById(
+    "btn-reset-all-shortcuts",
+  ) as HTMLButtonElement;
 
   // OS Default Browser & Reset
   const defaultBrowserStatusEl = document.getElementById(
@@ -208,6 +238,8 @@ export function createPowerControls(options: PowerControlsOptions) {
   let tmPeakCpu = 0;
   const TM_HISTORY_LIMIT = 40;
   let lastSleepExclKey = "";
+  let lastShortcutsKey = "";
+  let recordingShortcutId: BrowserShortcutActionId | null = null;
   let resetArmed = false;
   let resetArmedTimer = 0;
   let cachedLogins: SavedLoginSummary[] = [];
@@ -217,26 +249,71 @@ export function createPowerControls(options: PowerControlsOptions) {
   let currentTranslateTargetLang = "en";
   let translateSeq = 0;
 
-  function filterSettingsCards(): void {
-    const query = settingsSearchInput.value.trim().toLowerCase();
+  let activeSettingsCategory = "startup";
+
+  function syncSettingsView(): void {
+    const rawQuery = settingsSearchInput.value.trim();
+    const query = rawQuery.toLowerCase();
     const cards = Array.from(settingsGrid.querySelectorAll<HTMLElement>(".settings-card"));
+
+    if (!query) {
+      settingsSearchSummary.hidden = true;
+      settingsSearchEmpty.hidden = true;
+      for (const card of cards) {
+        card.hidden = card.dataset.settingsCategory !== activeSettingsCategory;
+      }
+      for (const btn of settingsNavButtons) {
+        const active = btn.dataset.settingsTab === activeSettingsCategory;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", String(active));
+        btn.tabIndex = active ? 0 : -1;
+      }
+      return;
+    }
+
+    for (const btn of settingsNavButtons) {
+      btn.classList.remove("is-active");
+      btn.setAttribute("aria-selected", "false");
+      btn.tabIndex = 0;
+    }
+
     let visibleCount = 0;
     for (const card of cards) {
-      if (!query) {
-        card.hidden = false;
-        visibleCount += 1;
-        continue;
-      }
-      const text = (card.textContent ?? "").toLowerCase();
-      const match = text.includes(query);
+      const cat = card.dataset.settingsCategory ?? "";
+      const navLabel =
+        settingsNavButtons.find((btn) => btn.dataset.settingsTab === cat)?.textContent ?? "";
+      const haystack = `${navLabel} ${card.textContent ?? ""}`.toLowerCase();
+      const match = haystack.includes(query);
       card.hidden = !match;
       if (match) visibleCount += 1;
     }
-    settingsSearchEmpty.hidden = visibleCount > 0;
+    if (visibleCount > 0) {
+      const noun = visibleCount === 1 ? "section" : "sections";
+      settingsSearchSummary.textContent = `${visibleCount} matching ${noun} for “${rawQuery}”`;
+      settingsSearchSummary.hidden = false;
+      settingsSearchEmpty.hidden = true;
+    } else {
+      settingsSearchSummary.hidden = true;
+      settingsSearchEmpty.hidden = false;
+    }
+  }
+
+  function selectSettingsCategory(category: string, opts?: { focusTab?: boolean }): void {
+    const match = settingsNavButtons.find((btn) => btn.dataset.settingsTab === category);
+    activeSettingsCategory = match?.dataset.settingsTab ?? "startup";
+    if (settingsSearchInput.value) {
+      settingsSearchInput.value = "";
+    }
+    syncSettingsView();
+    settingsPageBody.scrollTop = 0;
+    if (opts?.focusTab && match) {
+      match.focus();
+    }
   }
 
   function renderSettingsControls(prefs: UserPreferences): void {
     tabSleepSelect.value = String(prefs.tabSleepMinutes ?? 120);
+    tabSleepDropdown.sync();
 
     const exclusions = prefs.sleepExclusions ?? [];
     const exclKey = JSON.stringify(exclusions);
@@ -271,6 +348,9 @@ export function createPowerControls(options: PowerControlsOptions) {
     fontFamilySelect.value = prefs.defaultFontFamily ?? "";
     fontSizeSelect.value = String(prefs.defaultFontSize ?? 16);
     minFontSelect.value = String(prefs.minimumFontSize ?? 0);
+    fontFamilyDropdown.sync();
+    fontSizeDropdown.sync();
+    minFontDropdown.sync();
     caretBrowsingBtn.setAttribute("aria-checked", String(Boolean(prefs.caretBrowsing)));
 
     const spellOn = prefs.spellcheckEnabled ?? true;
@@ -283,9 +363,153 @@ export function createPowerControls(options: PowerControlsOptions) {
     }
 
     translateLangPrefSelect.value = prefs.translateLanguage ?? "en";
+    translateLangDropdown.sync();
     if (document.activeElement !== translateEndpointInput) {
       translateEndpointInput.value = prefs.translateEndpoint ?? "";
     }
+
+    syncQuickMenuShortcutHints(prefs.customShortcuts);
+    renderShortcutsSection(prefs.customShortcuts);
+  }
+
+  function currentOs(): string {
+    return document.documentElement.dataset.os || "linux";
+  }
+
+  function setNativeShortcutRecording(recording: boolean): void {
+    void invoke("ext_bettermarks_set_shortcut_recording", { recording }).catch(() => {});
+  }
+
+  function showShortcutStatus(message: string, isError = false): void {
+    shortcutsStatusEl.textContent = message;
+    shortcutsStatusEl.classList.toggle("is-error", isError);
+    shortcutsStatusEl.hidden = !message;
+  }
+
+  function stopRecordingShortcut(): void {
+    if (!recordingShortcutId) return;
+    recordingShortcutId = null;
+    setNativeShortcutRecording(false);
+    lastShortcutsKey = "";
+    renderShortcutsSection(options.state()?.preferences.customShortcuts);
+  }
+
+  function syncQuickMenuShortcutHints(customShortcuts: Record<string, string> | undefined): void {
+    const os = currentOs();
+    for (const el of document.querySelectorAll<HTMLElement>("[data-shortcut-action]")) {
+      const action = el.dataset.shortcutAction as BrowserShortcutActionId | undefined;
+      if (!action) continue;
+      const combo = getEffectiveShortcut(customShortcuts, action);
+      if (combo) {
+        el.textContent = formatShortcutDisplay(combo, os);
+      }
+    }
+  }
+
+  function renderShortcutsSection(customShortcuts: Record<string, string> | undefined): void {
+    const os = currentOs();
+    const map = customShortcuts ?? {};
+    const customCount = BROWSER_SHORTCUT_DEFS.filter((def) =>
+      isShortcutCustomized(map, def.id),
+    ).length;
+    resetAllShortcutsBtn.hidden = customCount === 0;
+
+    const key = `${os}|${recordingShortcutId ?? ""}|${JSON.stringify(map)}`;
+    if (key === lastShortcutsKey) return;
+    lastShortcutsKey = key;
+
+    shortcutsGroupsEl.replaceChildren(
+      ...BROWSER_SHORTCUT_GROUPS.map((groupName) => {
+        const groupWrap = document.createElement("div");
+        groupWrap.className = "settings-shortcuts-group";
+
+        const groupHeading = document.createElement("h3");
+        groupHeading.className = "settings-shortcuts-group-title";
+        groupHeading.textContent = groupName;
+
+        const list = document.createElement("div");
+        list.className = "settings-shortcuts-list";
+
+        for (const def of BROWSER_SHORTCUT_DEFS.filter((d) => d.group === groupName)) {
+          const row = document.createElement("div");
+          row.className = "settings-shortcut-row";
+          row.dataset.shortcutId = def.id;
+
+          const info = document.createElement("div");
+          info.className = "settings-shortcut-info";
+
+          const title = document.createElement("span");
+          title.className = "settings-shortcut-label";
+          title.textContent = def.label;
+
+          const desc = document.createElement("span");
+          desc.className = "settings-shortcut-desc";
+          desc.textContent = def.description;
+          info.append(title, desc);
+
+          const controls = document.createElement("div");
+          controls.className = "settings-shortcut-controls";
+
+          const isRecording = recordingShortcutId === def.id;
+          const customized = isShortcutCustomized(map, def.id);
+          const effective = getEffectiveShortcut(map, def.id);
+
+          const keyBtn = document.createElement("button");
+          keyBtn.type = "button";
+          keyBtn.className = "shortcut-recorder-btn";
+          keyBtn.classList.toggle("is-recording", isRecording);
+          keyBtn.classList.toggle("is-custom", customized && !isRecording);
+          keyBtn.dataset.shortcutRecord = def.id;
+          keyBtn.setAttribute("aria-pressed", String(isRecording));
+          keyBtn.title = isRecording
+            ? "Press a key combination, or Esc to cancel"
+            : `Click to change shortcut for ${def.label}`;
+          keyBtn.textContent = isRecording
+            ? "Press keys…"
+            : formatShortcutDisplay(effective, os);
+
+          keyBtn.addEventListener("click", () => {
+            if (recordingShortcutId === def.id) {
+              stopRecordingShortcut();
+              showShortcutStatus("");
+              return;
+            }
+            recordingShortcutId = def.id;
+            setNativeShortcutRecording(true);
+            showShortcutStatus(
+              `Recording shortcut for "${def.label}" — press your key combination (Esc to cancel).`,
+            );
+            lastShortcutsKey = "";
+            renderShortcutsSection(options.state()?.preferences.customShortcuts);
+          });
+
+          controls.append(keyBtn);
+
+          if (customized) {
+            const resetBtn = document.createElement("button");
+            resetBtn.type = "button";
+            resetBtn.className = "settings-dir-btn is-subtle shortcut-row-reset-btn";
+            resetBtn.textContent = "Reset";
+            resetBtn.title = `Reset ${def.label} to ${formatShortcutDisplay(def.defaultCombo, os)}`;
+            resetBtn.addEventListener("click", async () => {
+              if (recordingShortcutId === def.id) stopRecordingShortcut();
+              const nextMap = { ...(options.state()?.preferences.customShortcuts ?? {}) };
+              delete nextMap[def.id];
+              showShortcutStatus("");
+              const saved = await options.patchPreferences({ customShortcuts: nextMap });
+              if (saved) options.flashSettingsSaved("Shortcut reset");
+            });
+            controls.append(resetBtn);
+          }
+
+          row.append(info, controls);
+          list.append(row);
+        }
+
+        groupWrap.append(groupHeading, list);
+        return groupWrap;
+      }),
+    );
   }
 
   function onSettingsOpened(): void {
@@ -298,16 +522,11 @@ export function createPowerControls(options: PowerControlsOptions) {
     try {
       const status = await invoke<SpellcheckStatus>("get_spellcheck_status");
       spellcheckAvailable = status.available;
-      if (!status.available) {
-        spellcheckNoteEl.textContent =
-          "No system spellcheck dictionaries detected. Install hunspell + hunspell-en_us to activate GTK spellcheck.";
-      } else {
-        const count = status.availableLanguages.length;
-        spellcheckNoteEl.textContent =
-          count > 0
-            ? `Uses WebKitGTK's local spellchecker (${count} system ${count === 1 ? "dictionary" : "dictionaries"} installed).`
-            : "Uses WebKitGTK's built-in local spellchecker.";
-      }
+      const count = status.availableLanguages.length;
+      spellcheckNoteEl.textContent =
+        count > 1
+          ? `Active with Nimble's built-in spellchecker and ${count} languages (red underlines + right-click suggestions).`
+          : "Active with Nimble's built-in local spellchecker (red underlines + right-click suggestions).";
       const prefs = options.state()?.preferences;
       if (prefs) renderSettingsControls(prefs);
     } catch {
@@ -1193,12 +1412,42 @@ export function createPowerControls(options: PowerControlsOptions) {
   }
 
   // Event wiring
-  settingsSearchInput.addEventListener("input", filterSettingsCards);
+  syncSettingsView();
+  settingsSidebar.addEventListener("click", (event) => {
+    const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-settings-tab]");
+    const tab = btn?.dataset.settingsTab;
+    if (tab) {
+      selectSettingsCategory(tab);
+    }
+  });
+  settingsSidebar.addEventListener("keydown", (event) => {
+    const current = document.activeElement as HTMLButtonElement | null;
+    const idx = current ? settingsNavButtons.indexOf(current) : -1;
+    if (idx < 0) return;
+    let nextIdx = -1;
+    if (event.key === "ArrowDown") {
+      nextIdx = (idx + 1) % settingsNavButtons.length;
+    } else if (event.key === "ArrowUp") {
+      nextIdx = (idx - 1 + settingsNavButtons.length) % settingsNavButtons.length;
+    } else if (event.key === "Home") {
+      nextIdx = 0;
+    } else if (event.key === "End") {
+      nextIdx = settingsNavButtons.length - 1;
+    }
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      const targetTab = settingsNavButtons[nextIdx]?.dataset.settingsTab;
+      if (targetTab) {
+        selectSettingsCategory(targetTab, { focusTab: true });
+      }
+    }
+  });
+  settingsSearchInput.addEventListener("input", syncSettingsView);
   settingsSearchInput.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && settingsSearchInput.value) {
       event.preventDefault();
       settingsSearchInput.value = "";
-      filterSettingsCards();
+      syncSettingsView();
     }
   });
   loginsSearchInput.addEventListener("input", renderSavedLoginsList);
@@ -1448,11 +1697,65 @@ export function createPowerControls(options: PowerControlsOptions) {
     }
   });
 
+  resetAllShortcutsBtn.addEventListener("click", async () => {
+    stopRecordingShortcut();
+    showShortcutStatus("");
+    const saved = await options.patchPreferences({ customShortcuts: {} });
+    if (saved) options.flashSettingsSaved("Shortcuts reset");
+  });
+
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (!recordingShortcutId) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+        stopRecordingShortcut();
+        showShortcutStatus("Shortcut recording cancelled.");
+        return;
+      }
+
+      const { combo, error } = captureShortcutFromEvent(event, currentOs());
+      if (error) {
+        showShortcutStatus(error, true);
+        return;
+      }
+      if (!combo) return;
+
+      const targetId = recordingShortcutId;
+      const currentMap = options.state()?.preferences.customShortcuts ?? {};
+      const conflict = findShortcutConflict(currentMap, targetId, combo);
+      if (conflict) {
+        showShortcutStatus(
+          `${formatShortcutDisplay(combo, currentOs())} is already assigned to "${conflict.label}". Pick a different combination or reset "${conflict.label}" first.`,
+          true,
+        );
+        return;
+      }
+
+      const nextMap = { ...currentMap, [targetId]: combo };
+      stopRecordingShortcut();
+      showShortcutStatus("");
+      void options.patchPreferences({ customShortcuts: nextMap }).then((saved) => {
+        if (saved) options.flashSettingsSaved("Shortcut saved");
+      });
+    },
+    true,
+  );
+
+  window.addEventListener("blur", () => {
+    if (recordingShortcutId) stopRecordingShortcut();
+  });
+
   return {
     savePwPromptEl,
     isTaskManagerOpen: () => taskManagerDialog.open,
     isTranslateOpen: () => translateDialog.open,
+    isRecordingShortcut: () => recordingShortcutId !== null,
     onSettingsOpened,
+    selectSettingsCategory,
     renderSettingsControls,
     renderSavePasswordPrompt,
     renderAutofillTrigger,

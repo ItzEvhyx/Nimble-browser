@@ -83,28 +83,28 @@ html.iframe-mode {
   background-position: center;
 }
 
-/* Scale up category cards in iframe/overlay mode */
+/* Scale category cards in iframe/overlay mode */
 body.iframe-mode .category-card,
 body.iframe-mode .add-btn {
-  min-width: 150px;
-  width: 150px;
-  height: 110px;
+  min-width: 132px;
+  width: 132px;
+  height: 96px;
 }
 
 body.iframe-mode .category-label {
-  font-size: 12px;
+  font-size: 13px;
 }
 
-/* Also scale up when in a popup window (larger than default 720px) */
+/* Also scale cleanly when in a popup window (larger than default 720px) */
 @media (min-width: 721px) {
   .category-card,
   .add-btn {
-    min-width: 150px;
-    width: 150px;
-    height: 110px;
+    min-width: 132px;
+    width: 132px;
+    height: 96px;
   }
   .category-label {
-    font-size: 12px;
+    font-size: 13.5px;
   }
 }
 
@@ -1835,3 +1835,378 @@ body.sidebar-collapsed .main {
   opacity: 0.7;
 }
 .about-whats-new-btn.showing-changelog { opacity: 0.9; }
+
+
+/* ============================================================================
+   TYPOGRAPHY & READABILITY UPGRADE
+   Distinct Header (--font-heading) & heavier Body (--font-body) fonts,
+   scaled-up sizes, higher contrast, and comfortably scrollable modals.
+   ============================================================================ */
+:root {
+  --font-heading: 'Rubik', var(--font), system-ui, -apple-system, sans-serif;
+  --font-body: 'DM Sans', var(--font), system-ui, -apple-system, sans-serif;
+  --subtext: rgba(255, 255, 255, 0.78);
+}
+
+body {
+  font-family: var(--font-body);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Header typography */
+.brand-name,
+.brand-title,
+.modal-title,
+.category-label,
+body.iframe-mode .category-label,
+.back-btn,
+.shortcut-label,
+#modal-about .about-name,
+#modal-about .about-section-label,
+.empty-state-title {
+  font-family: var(--font-heading);
+}
+
+.brand-name,
+.brand-title {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.brand-logo-mask {
+  width: 19px;
+  height: 24px;
+}
+
+.category-label,
+body.iframe-mode .category-label {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+@media (min-width: 721px) {
+  .category-label {
+    font-size: 13.5px;
+  }
+}
+
+.category-count,
+.favourites-count {
+  font-family: var(--font-body);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* Main view body typography — compact and refined while preserving readability */
+.search-input {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 500;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.search-section-label {
+  font-family: var(--font-heading);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--subtext);
+}
+
+.back-btn {
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.bookmark-item {
+  font-family: var(--font-body);
+  padding: 8px 12px;
+  gap: 10px;
+}
+
+.bookmark-name {
+  font-family: var(--font-body);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.bookmark-url {
+  font-family: var(--font-body);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--subtext);
+}
+
+.bookmark-delete,
+.add-bookmark-row,
+.empty-state {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.empty-state {
+  color: var(--subtext);
+}
+
+/* Scrollable, generously scaled modals */
+.modal {
+  width: min(430px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  padding: 26px 26px 24px;
+  gap: 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.modal-wide {
+  width: min(510px, calc(100vw - 32px));
+}
+
+.modal-close {
+  top: 16px;
+  right: 18px;
+  font-size: 17px;
+  font-weight: 600;
+  padding: 4px 6px;
+}
+
+.modal-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+}
+
+.modal-input {
+  font-family: var(--font-body);
+  font-size: 14.5px;
+  font-weight: 500;
+  padding: 11px 14px;
+}
+
+.modal-confirm-btn,
+.tab-btn,
+.crop-btn-cancel {
+  font-family: var(--font-body);
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.upload-area {
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 600;
+  padding: 20px 16px;
+}
+
+/* Font Style modal */
+.font-embed-hint {
+  font-family: var(--font-body);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--subtext);
+  line-height: 1.5;
+}
+
+.font-embed-row .modal-input {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.font-embed-btn {
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 700;
+  padding: 11px 16px;
+}
+
+.font-options {
+  gap: 8px;
+  max-height: 360px;
+}
+
+.font-opt {
+  padding: 12px 16px;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.font-opt .custom-tag,
+.font-opt small,
+.font-opt span {
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0.78;
+}
+
+/* Keyboard Shortcuts modal */
+.shortcuts-instructions {
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.65;
+  color: rgba(255, 255, 255, 0.88);
+  text-align: left;
+  margin-bottom: 4px;
+}
+
+.shortcuts-instructions p {
+  margin: 0 0 8px;
+}
+
+.shortcuts-instructions ol {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.shortcuts-kbd {
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 5px;
+  padding: 2px 7px;
+  color: var(--text);
+}
+
+.shortcuts-reset-btn {
+  display: block;
+  width: 100%;
+  text-align: center;
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1.5px solid rgba(255, 255, 255, 0.16);
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s;
+}
+
+.shortcuts-reset-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+.shortcuts-list {
+  gap: 10px;
+}
+
+.shortcut-row {
+  padding: 13px 16px;
+  gap: 14px;
+}
+
+.shortcut-info {
+  gap: 4px;
+}
+
+.shortcut-label {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.shortcut-desc {
+  font-family: var(--font-body);
+  font-size: 13.5px;
+  font-weight: 500;
+  opacity: 0.82;
+  line-height: 1.45;
+}
+
+.shortcut-keys {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 6px 12px;
+  border-radius: 8px;
+}
+
+.shortcuts-footer-hint,
+.bm-contact-hint {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--subtext);
+  text-align: center;
+  line-height: 1.5;
+  margin-top: 6px;
+}
+
+/* About, Export/Import, Crop & Toast readability */
+#modal-about .about-name {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+#modal-about .about-version {
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+#modal-about .about-desc,
+#modal-about .about-tip-item,
+#modal-about .about-shortcut-row,
+.crop-hint {
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.55;
+}
+
+#modal-about .about-section-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+#modal-about kbd,
+.export-status,
+#bookmark-error,
+.toast {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Light-colored custom modal surfaces */
+.modal-light {
+  --subtext: rgba(20, 20, 28, 0.74);
+}
+
+.modal-light .shortcuts-instructions {
+  color: rgba(20, 20, 28, 0.88);
+}
+
+.modal-light .shortcuts-kbd {
+  background: rgba(0, 0, 0, 0.08);
+  border-color: rgba(0, 0, 0, 0.2);
+  color: #111;
+}
+
+.modal-light .shortcuts-reset-btn {
+  background: rgba(0, 0, 0, 0.05);
+  border-color: rgba(0, 0, 0, 0.16);
+}
+
+.modal-light .shortcut-desc {
+  opacity: 0.78;
+}

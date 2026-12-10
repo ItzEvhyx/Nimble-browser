@@ -493,7 +493,7 @@ pub fn normalize_shortcut_key(raw: &str, shift: bool) -> String {
         "tab" | "iso_left_tab" | "kp_tab" => "tab".to_string(),
         "return" | "enter" | "kp_enter" => "enter".to_string(),
         "backspace" => "backspace".to_string(),
-        "delete" | "kp_delete" => "delete".to_string(),
+        "delete" | "del" | "kp_delete" => "delete".to_string(),
         "insert" | "kp_insert" => "insert".to_string(),
         "home" | "kp_home" => "home".to_string(),
         "end" | "kp_end" => "end".to_string(),

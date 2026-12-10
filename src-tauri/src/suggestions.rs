@@ -235,6 +235,8 @@ fn search_provider_display_label(provider: SearchProvider) -> &'static str {
     match provider {
         SearchProvider::Google => "Google Search",
         SearchProvider::Brave => "Brave Search",
+        SearchProvider::DuckDuckGo => "DuckDuckGo",
+        SearchProvider::Bing => "Bing",
     }
 }
 

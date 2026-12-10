@@ -96,15 +96,16 @@ fn scan_dictionary_languages() -> Vec<String> {
 pub fn detect_spellcheck_status() -> SpellcheckStatus {
     #[cfg(target_os = "linux")]
     {
-        if !has_spellcheck_backend_library() {
-            return SpellcheckStatus {
-                available: false,
-                available_languages: Vec::new(),
-            };
+        let mut available_languages = if has_spellcheck_backend_library() {
+            scan_dictionary_languages()
+        } else {
+            Vec::new()
+        };
+        if !available_languages.iter().any(|lang| lang == "en_US") {
+            available_languages.insert(0, "en_US".to_string());
         }
-        let available_languages = scan_dictionary_languages();
         SpellcheckStatus {
-            available: !available_languages.is_empty(),
+            available: true,
             available_languages,
         }
     }
@@ -118,7 +119,16 @@ pub fn detect_spellcheck_status() -> SpellcheckStatus {
 }
 
 pub fn is_spellcheck_runtime_available() -> bool {
-    *SPELLCHECK_AVAILABLE_CACHE.get_or_init(|| detect_spellcheck_status().available)
+    *SPELLCHECK_AVAILABLE_CACHE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            has_spellcheck_backend_library() && !scan_dictionary_languages().is_empty()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    })
 }
 
 pub fn get_default_browser_status() -> DefaultBrowserStatus {

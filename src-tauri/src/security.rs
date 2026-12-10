@@ -679,6 +679,7 @@ mod tests {
             "allow-open-downloads-tab",
             "allow-open-history-tab",
             "allow-open-settings-tab",
+            "allow-open-legal-tab",
             "allow-open-history-entry",
             "allow-remove-history-entry",
             "allow-clear-history",

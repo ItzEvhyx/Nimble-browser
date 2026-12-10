@@ -257,7 +257,7 @@
           <div class="about-divider"></div>
           <div class="about-credit">BetterMarks — Developed by Yhvhan Suba</div>
 
-          <p style="font-size:10px;opacity:0.4;text-align:center;font-family:var(--font);margin-top:10px;">Get in touch</p>
+          <p class="bm-contact-hint">Get in touch</p>
           <div class="about-socials">
             <a href="https://www.linkedin.com/in/yhvhan-suba-4b985339b/" target="_blank" rel="noopener" class="about-social-icon" title="LinkedIn">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M19 0h-14c-2.761 0-5 2.239-5 5v14c0 2.761 2.239 5 5 5h14c2.762 0 5-2.239 5-5v-14c0-2.761-2.238-5-5-5zm-11 19h-3v-11h3v11zm-1.5-12.268c-.966 0-1.75-.79-1.75-1.764s.784-1.764 1.75-1.764 1.75.79 1.75 1.764-.783 1.764-1.75 1.764zm13.5 12.268h-3v-5.604c0-3.368-4-3.113-4 0v5.604h-3v-11h3v1.765c1.396-2.586 7-2.777 7 2.476v6.759z"/></svg>
@@ -546,16 +546,16 @@
       <h2 class="modal-title">Keyboard Shortcuts</h2>
       <div class="modal-divider"></div>
 
-      <div style="font-size:12px;opacity:0.75;line-height:1.7;margin-bottom:14px;font-family:var(--font);text-align:left;">
-        <p style="margin:0 0 8px;">BetterMarks shortcuts work directly across Nimble. To change them:</p>
-        <ol style="margin:0;padding-left:18px;">
+      <div class="shortcuts-instructions">
+        <p>BetterMarks shortcuts work directly across Nimble. To change them:</p>
+        <ol>
           <li>Click a shortcut below and press your preferred key combo</li>
-          <li>Press <kbd style="background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.18);border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">Enter</kbd> to confirm and apply immediately</li>
-          <li>Press <kbd style="background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.18);border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">Esc</kbd> to cancel recording</li>
+          <li>Press <kbd class="shortcuts-kbd">Enter</kbd> to confirm and apply immediately</li>
+          <li>Press <kbd class="shortcuts-kbd">Esc</kbd> to cancel recording</li>
         </ol>
       </div>
 
-      <button type="button" id="reset-shortcuts-btn" style="display:block;width:100%;text-align:center;font-size:11px;font-family:var(--font);color:var(--accent);opacity:0.85;margin-bottom:14px;padding:8px 12px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);cursor:pointer;transition:background 0.2s,border-color 0.2s;">
+      <button type="button" id="reset-shortcuts-btn" class="shortcuts-reset-btn">
         Reset shortcuts to defaults
       </button>
 
@@ -585,7 +585,7 @@
         </div>
       </div>
 
-      <p id="shortcut-hint" style="font-size:10px;opacity:0.4;text-align:center;font-family:var(--font);margin-top:10px;line-height:1.5;">
+      <p id="shortcut-hint" class="shortcuts-footer-hint">
         Changes take effect immediately across all Nimble windows.
       </p>
     </div>

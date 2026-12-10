@@ -1927,7 +1927,11 @@ pub mod linux {
             }
 
             match config.level {
-                BlockingLevel::Off => {}
+                BlockingLevel::Off => {
+                    if let Some(ref custom) = self.custom {
+                        add_filter_to_manager(manager, custom);
+                    }
+                }
                 BlockingLevel::Standard => {
                     add_filter_to_manager(manager, &self.standard);
                     if let Some(ref custom) = self.custom {

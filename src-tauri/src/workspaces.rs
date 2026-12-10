@@ -190,6 +190,16 @@ fn sanitize_persisted_tabs(raw: Vec<PersistedTab>) -> Vec<PersistedTab> {
                     tab.pdf_path = None;
                     tab.title = "Settings".to_string();
                 }
+                "privacy-policy" => {
+                    tab.url.clear();
+                    tab.pdf_path = None;
+                    tab.title = "Privacy Policy".to_string();
+                }
+                "legal-terms" => {
+                    tab.url.clear();
+                    tab.pdf_path = None;
+                    tab.title = "Legal Terms".to_string();
+                }
                 "pdf-viewer" => {
                     tab.url.clear();
                     if tab.pdf_path.as_deref().is_none_or(|p| p.trim().is_empty()) {

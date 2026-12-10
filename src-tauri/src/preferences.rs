@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -118,6 +118,8 @@ pub struct UserPreferences {
     pub translate_language: String,
     #[serde(default)]
     pub translate_endpoint: String,
+    #[serde(default)]
+    pub custom_shortcuts: BTreeMap<String, String>,
 }
 
 fn default_version() -> u32 {
@@ -184,6 +186,49 @@ pub fn sanitize_translate_language(raw: &str) -> String {
     }
 }
 
+pub fn default_browser_shortcut(action: &str) -> Option<&'static str> {
+    match action {
+        "new-tab" => Some("Ctrl+T"),
+        "close-tab" => Some("Ctrl+W"),
+        "reopen-closed-tab" => Some("Ctrl+Shift+T"),
+        "new-private-window" => Some("Ctrl+Shift+N"),
+        "toggle-fullscreen" => Some("F11"),
+        "focus-address-bar" => Some("Ctrl+L"),
+        "reload" => Some("Ctrl+R"),
+        "hard-reload" => Some("Ctrl+Shift+R"),
+        "find-in-page" => Some("Ctrl+F"),
+        "save-page-as" => Some("Ctrl+S"),
+        "zoom-in" => Some("Ctrl++"),
+        "zoom-out" => Some("Ctrl+-"),
+        "zoom-reset" => Some("Ctrl+0"),
+        "open-downloads" => Some("Ctrl+J"),
+        "open-history" => Some("Ctrl+H"),
+        "open-settings" => Some("Ctrl+,"),
+        "delete-browsing-data" => Some("Ctrl+Shift+Delete"),
+        "task-manager" => Some("Shift+Escape"),
+        "web-inspector" => Some("F12"),
+        _ => None,
+    }
+}
+
+pub fn sanitize_custom_shortcuts(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut cleaned = BTreeMap::new();
+    for (action, combo) in raw {
+        let Some(default_combo) = default_browser_shortcut(&action) else {
+            continue;
+        };
+        let trimmed = combo.trim();
+        if trimmed.is_empty() || trimmed.len() > 48 {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case(default_combo) {
+            continue;
+        }
+        cleaned.insert(action, trimmed.to_string());
+    }
+    cleaned
+}
+
 impl Default for UserPreferences {
     fn default() -> Self {
         Self {
@@ -206,6 +251,7 @@ impl Default for UserPreferences {
             spellcheck_languages: default_spellcheck_languages(),
             translate_language: default_translate_language(),
             translate_endpoint: String::new(),
+            custom_shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -229,6 +275,7 @@ pub struct UserPreferencesUpdate {
     pub spellcheck_languages: Option<Vec<String>>,
     pub translate_language: Option<String>,
     pub translate_endpoint: Option<String>,
+    pub custom_shortcuts: Option<BTreeMap<String, String>>,
 }
 
 impl UserPreferences {
@@ -253,6 +300,7 @@ impl UserPreferences {
             prefs.spellcheck_languages = default_spellcheck_languages();
         }
         prefs.translate_language = sanitize_translate_language(&prefs.translate_language);
+        prefs.custom_shortcuts = sanitize_custom_shortcuts(prefs.custom_shortcuts);
         prefs
     }
 
@@ -350,7 +398,23 @@ impl UserPreferences {
                 );
             }
         }
+        if let Some(shortcuts) = update.custom_shortcuts {
+            self.custom_shortcuts = sanitize_custom_shortcuts(shortcuts);
+        }
         Ok(())
+    }
+
+    pub fn effective_shortcut(&self, action: &str) -> &str {
+        if let Some(custom) = self.custom_shortcuts.get(action)
+            && !custom.trim().is_empty()
+        {
+            return custom.as_str();
+        }
+        default_browser_shortcut(action).unwrap_or("")
+    }
+
+    pub fn is_shortcut_custom(&self, action: &str) -> bool {
+        self.custom_shortcuts.contains_key(action)
     }
 
     pub fn reset_to_defaults(&mut self) {

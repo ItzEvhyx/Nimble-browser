@@ -7,10 +7,29 @@ import { createInspectorControls } from "./inspectorControls";
 import { isBackdropClick } from "./dialog";
 import { createPowerControls } from "./powerControls";
 import { createPrivacyControls } from "./privacyControls";
+import {
+  type BrowserShortcutActionId,
+  getEffectiveShortcut,
+  isShortcutCustomized,
+  matchesBrowserShortcut,
+} from "./shortcuts";
 import { createQrDialog } from "./qrDialog";
 import { createTabLayout } from "./tabLayout";
 import { createTabSearch } from "./tabSearch";
 import { createWallpaperControls } from "./wallpaper";
+import {
+  computeTargetScrollTopForPage,
+  computeVisiblePdfPage,
+  DEFAULT_PDF_ZOOM,
+  MAX_CACHED_PDF_DOCS,
+  MAX_PDF_RENDER_PAGES,
+  PDF_ZOOM_STEPS,
+  PdfRenderCache,
+  PdfSessionStore,
+  type PdfFrameMetric,
+  type PdfReadingPosition,
+  type PdfRenderCacheEntry,
+} from "./pdfViewerState";
 import { createExtensionHost } from "./extensions/host";
 import { BETTERMARKS_EXTENSION_ID } from "./extensions/bettermarks/manifest";
 
@@ -178,6 +197,10 @@ const findCloseBtn = document.getElementById("btn-find-close") as HTMLButtonElem
 
 // Quick sites grid and sidebar controls
 
+const legalPageStage = document.getElementById("legal-page-stage") as HTMLElement;
+const legalDocPrivacy = document.getElementById("legal-doc-privacy") as HTMLElement;
+const legalDocTerms = document.getElementById("legal-doc-terms") as HTMLElement;
+
 const pdfViewerStage = document.getElementById("pdf-viewer-stage") as HTMLElement;
 const pdfViewerFilename = document.getElementById("pdf-viewer-filename") as HTMLElement;
 const pdfPrevPageBtn = document.getElementById("pdf-prev-page") as HTMLButtonElement;
@@ -237,6 +260,12 @@ const prefShieldsScriptsBtn = document.getElementById("pref-shields-scripts") as
 const settingsCustomFiltersForm = document.getElementById("settings-custom-filters-form") as HTMLFormElement;
 const settingsCustomFiltersInput = document.getElementById("settings-custom-filters-input") as HTMLTextAreaElement;
 const settingsCustomFiltersCount = document.getElementById("settings-custom-filters-count") as HTMLElement;
+const settingsCustomFiltersError = document.getElementById("settings-custom-filters-error") as HTMLElement;
+const customFiltersHelpBtn = document.getElementById("btn-custom-filters-help") as HTMLButtonElement;
+const customFiltersGuide = document.getElementById("settings-custom-filters-guide") as HTMLElement;
+const insertExampleFiltersBtn = document.getElementById("btn-insert-example-filters") as HTMLButtonElement;
+const openPrivacyPolicyBtn = document.getElementById("btn-open-privacy-policy") as HTMLButtonElement;
+const openLegalTermsBtn = document.getElementById("btn-open-legal-terms") as HTMLButtonElement;
 const downloadsList = document.getElementById("downloads-list") as HTMLElement;
 const downloadsEmpty = document.getElementById("downloads-empty") as HTMLElement;
 const closeDownloadsBtn = document.getElementById("btn-close-downloads") as HTMLButtonElement;
@@ -421,12 +450,31 @@ let historySearchQuery = "";
 let settingsSavedTimer: number | undefined;
 
 // Built-in PDF document viewer state
-const PDF_ZOOM_STEPS = [75, 100, 125, 150, 175, 200] as const;
-let pdfZoomPercent = 100;
+const pdfSessionStore = new PdfSessionStore();
+const pdfRenderCache = new PdfRenderCache<HTMLDivElement>(MAX_CACHED_PDF_DOCS);
+let pdfZoomPercent: number = DEFAULT_PDF_ZOOM;
 let pdfCurrentPage = 1;
-let pdfLoadedKey: string | null = null;
+let activePdfTabId: number | null = null;
+let activePdfPath: string | null = null;
+let activePdfPageCount = 1;
+let mountedPdfEntry: PdfRenderCacheEntry<HTMLDivElement> | null = null;
+let renderingPdfEntry: PdfRenderCacheEntry<HTMLDivElement> | null = null;
 let pdfRenderSeq = 0;
-let pdfObjectUrls: string[] = [];
+
+interface PendingPdfRestore {
+  tabId: number;
+  path: string;
+  zoomPercent: number;
+  mode: "exact-scroll" | "page-anchor";
+  page: number;
+  scrollTop: number;
+  scrollLeft: number;
+  pageOffsetRatio: number;
+}
+
+let pdfPendingRestore: PendingPdfRestore | null = null;
+let pdfRestoringScroll = false;
+let pdfScrollRestoreToken = 0;
 
 function isInternalPage(page: ShellPage): boolean {
   return page.kind !== "web";
@@ -442,6 +490,10 @@ function addressDisplayFor(state: ShellSnapshot): string {
       return "nimble://history";
     case "settings":
       return "nimble://settings";
+    case "privacy-policy":
+      return "nimble://privacy-policy";
+    case "legal-terms":
+      return "nimble://legal-terms";
     case "pdf-viewer":
       return state.activePage.filename;
     case "web":
@@ -662,6 +714,9 @@ function setTabIcon(iconEl: SVGSVGElement, pageKind: TabPageKind): void {
       '<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5A9.51 9.51 0 0 0 12 2.5Zm.05 4.2a1.3 1.3 0 0 1 1.3 1.3v3.52l2.46 1.48a1.3 1.3 0 1 1-1.34 2.23l-3.1-1.86a1.3 1.3 0 0 1-.62-1.11V8a1.3 1.3 0 0 1 1.3-1.3Z" clip-rule="evenodd"/>';
   } else if (pageKind === "settings" || pageKind === "new-tab") {
     iconEl.replaceChildren();
+  } else if (pageKind === "privacy-policy" || pageKind === "legal-terms") {
+    iconEl.innerHTML =
+      '<path fill-rule="evenodd" d="M12 2.4 4.5 5.4v5.8c0 4.9 3.2 9.2 7.5 10.4 4.3-1.2 7.5-5.5 7.5-10.4V5.4L12 2.4Zm-1.2 12.1-2.8-2.8 1.5-1.5 1.3 1.3 3.7-3.7 1.5 1.5-5.2 5.2Z" clip-rule="evenodd"/>';
   } else if (pageKind === "pdf-viewer") {
     iconEl.innerHTML =
       '<path fill-rule="evenodd" d="M6.2 2.5h6.8l5.8 5.8v11.2a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2Zm6.3 2.3v4h4l-4-4Z"/>';
@@ -1208,13 +1263,23 @@ function renderQuickSites(sites: QuickSiteRecord[]): void {
     }
 
     slot.className = "quick-site-slot";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "quick-site-btn";
-    btn.title = `${site.title}\n${site.url}`;
-    btn.setAttribute("aria-label", `Open ${site.title}`);
-    btn.addEventListener("click", () => {
-      void invoke<ShellSnapshot>("open_quick_site", { url: site.url }).then(render);
+    const link = document.createElement("a");
+    link.href = site.url;
+    link.className = "quick-site-btn";
+    link.draggable = false;
+    link.title = `${site.title}\n${site.url}`;
+    link.setAttribute("aria-label", `Open ${site.title}`);
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      const background = event.ctrlKey || event.metaKey;
+      void invoke<ShellSnapshot>("open_quick_site", { url: site.url, background }).then(render);
+    });
+    link.addEventListener("auxclick", (event) => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      void invoke<ShellSnapshot>("open_quick_site", { url: site.url, background: true }).then(
+        render,
+      );
     });
 
     if (site.faviconDataUrl) {
@@ -1224,6 +1289,7 @@ function renderQuickSites(sites: QuickSiteRecord[]): void {
       img.width = 38;
       img.height = 38;
       img.decoding = "async";
+      img.draggable = false;
       img.alt = "";
       img.setAttribute("aria-hidden", "true");
       img.addEventListener("error", () => {
@@ -1233,13 +1299,13 @@ function renderQuickSites(sites: QuickSiteRecord[]): void {
         mono.textContent = shortQuickSiteName(site).charAt(0).toUpperCase();
         img.replaceWith(mono);
       });
-      btn.append(img);
+      link.append(img);
     } else {
       const mono = document.createElement("span");
       mono.className = "quick-site-monogram";
       mono.setAttribute("aria-hidden", "true");
       mono.textContent = shortQuickSiteName(site).charAt(0).toUpperCase();
-      btn.append(mono);
+      link.append(mono);
     }
 
     const removeBtn = document.createElement("button");
@@ -1255,7 +1321,7 @@ function renderQuickSites(sites: QuickSiteRecord[]): void {
       void invoke<ShellSnapshot>("remove_quick_site", { origin: site.origin }).then(render);
     });
 
-    slot.append(btn, removeBtn);
+    slot.append(link, removeBtn);
     slots.push(slot);
   }
   quickSitesGrid.replaceChildren(...slots);
@@ -1944,11 +2010,140 @@ function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
   downloadsPageGroups.replaceChildren(...groupNodes);
 }
 
-function revokePdfObjectUrls(): void {
-  for (const url of pdfObjectUrls) {
+function disposePdfCacheEntry(entry: PdfRenderCacheEntry<HTMLDivElement>): void {
+  for (const url of entry.objectUrls) {
     URL.revokeObjectURL(url);
   }
-  pdfObjectUrls = [];
+  entry.objectUrls = [];
+  entry.container.remove();
+  if (mountedPdfEntry === entry) {
+    mountedPdfEntry = null;
+  }
+  if (renderingPdfEntry === entry) {
+    pdfRenderSeq += 1;
+    renderingPdfEntry = null;
+  }
+}
+
+function cancelPdfScrollRestore(): void {
+  pdfPendingRestore = null;
+  pdfRestoringScroll = false;
+  pdfScrollRestoreToken += 1;
+}
+
+function collectPdfFrameMetrics(container: HTMLElement): PdfFrameMetric[] {
+  const frames = container.querySelectorAll<HTMLElement>(".pdf-page-frame");
+  const metrics: PdfFrameMetric[] = [];
+  for (const frame of frames) {
+    const page = Number(frame.dataset.page);
+    if (!Number.isFinite(page) || page < 1) continue;
+    const rect = frame.getBoundingClientRect();
+    metrics.push({ page, top: rect.top, bottom: rect.bottom });
+  }
+  return metrics;
+}
+
+function captureCurrentPdfPosition(
+  tabId: number,
+  path: string,
+  pageCount = activePdfPageCount,
+): PdfReadingPosition | null {
+  if (
+    pdfRestoringScroll ||
+    (pdfPendingRestore &&
+      pdfPendingRestore.tabId === tabId &&
+      pdfPendingRestore.path === path)
+  ) {
+    return pdfSessionStore.getForTab(tabId) ?? null;
+  }
+  if (pdfViewerStage.hidden || pdfViewport.clientHeight <= 0) {
+    return pdfSessionStore.getForTab(tabId) ?? null;
+  }
+  const container = mountedPdfEntry?.container ?? pdfPagesContainer;
+  const visible = computeVisiblePdfPage(
+    collectPdfFrameMetrics(container),
+    pdfViewport.getBoundingClientRect().top,
+    pdfViewport.clientHeight,
+  );
+  if (!visible) {
+    return pdfSessionStore.getForTab(tabId) ?? null;
+  }
+  return pdfSessionStore.save(
+    tabId,
+    {
+      path,
+      page: visible.page,
+      scrollTop: pdfViewport.scrollTop,
+      scrollLeft: pdfViewport.scrollLeft,
+      pageOffsetRatio: visible.pageOffsetRatio,
+      zoomPercent: pdfZoomPercent,
+      viewportWidth: pdfViewport.clientWidth,
+    },
+    pageCount,
+  );
+}
+
+function resolveRestoreScrollTop(
+  restore: PendingPdfRestore,
+  container: HTMLElement,
+): number | null {
+  if (restore.mode === "exact-scroll") {
+    return restore.scrollTop;
+  }
+  const clampedPage = Math.max(1, Math.min(activePdfPageCount, restore.page));
+  const frame = container.querySelector<HTMLElement>(`[data-page="${clampedPage}"]`);
+  if (!frame) return null;
+  const frameRect = frame.getBoundingClientRect();
+  const viewportRect = pdfViewport.getBoundingClientRect();
+  const frameTopInScrollContent = frameRect.top - viewportRect.top + pdfViewport.scrollTop;
+  const paddingTop = Number.parseFloat(window.getComputedStyle(pdfViewport).paddingTop) || 24;
+  return computeTargetScrollTopForPage(
+    frameTopInScrollContent,
+    frameRect.height,
+    restore.pageOffsetRatio,
+    paddingTop,
+  );
+}
+
+function applyPdfScrollRestore(
+  restore: PendingPdfRestore,
+  container: HTMLElement,
+): boolean {
+  if (pdfViewerStage.hidden || pdfViewport.clientHeight <= 0) {
+    return false;
+  }
+  const initialTop = resolveRestoreScrollTop(restore, container);
+  if (initialTop === null) return false;
+
+  const token = ++pdfScrollRestoreToken;
+  pdfRestoringScroll = true;
+  pdfViewport.scrollTop = initialTop;
+  pdfViewport.scrollLeft = restore.scrollLeft;
+
+  window.requestAnimationFrame(() => {
+    if (
+      token !== pdfScrollRestoreToken ||
+      activePdfTabId !== restore.tabId ||
+      activePdfPath !== restore.path ||
+      pdfViewerStage.hidden
+    ) {
+      return;
+    }
+    const settledTop = resolveRestoreScrollTop(restore, container);
+    if (settledTop !== null) {
+      pdfViewport.scrollTop = settledTop;
+      pdfViewport.scrollLeft = restore.scrollLeft;
+    }
+    window.requestAnimationFrame(() => {
+      if (token !== pdfScrollRestoreToken) return;
+      pdfRestoringScroll = false;
+      if (pdfPendingRestore === restore) {
+        pdfPendingRestore = null;
+      }
+    });
+  });
+
+  return true;
 }
 
 function updatePdfToolbar(pageCount: number): void {
@@ -1962,6 +2157,7 @@ function updatePdfToolbar(pageCount: number): void {
 }
 
 async function renderPdfDocument(
+  tabId: number,
   path: string,
   filename: string,
   pageCount: number,
@@ -1969,66 +2165,150 @@ async function renderPdfDocument(
 ): Promise<void> {
   pdfViewerFilename.textContent = filename;
   pdfViewerFilename.title = path;
-  const key = `${path}::${pdfZoomPercent}`;
-  if (!forceReload && pdfLoadedKey === key) {
-    updatePdfToolbar(pageCount);
-    return;
-  }
-
-  pdfLoadedKey = key;
-  const seq = ++pdfRenderSeq;
-  revokePdfObjectUrls();
-  pdfPagesContainer.replaceChildren();
-  pdfStatusBanner.hidden = false;
-  pdfStatusBanner.textContent = "Rendering document…";
   updatePdfToolbar(pageCount);
 
-  const dpi = Math.round((136 * pdfZoomPercent) / 100);
-  const maxPages = Math.min(pageCount, 40);
+  const targetPages = Math.min(pageCount, MAX_PDF_RENDER_PAGES);
+  let entry = forceReload ? undefined : pdfRenderCache.get(tabId, path, pdfZoomPercent);
+  if (!entry) {
+    const container = document.createElement("div");
+    container.className = "pdf-pages-container";
+    entry = {
+      tabId,
+      path,
+      zoomPercent: pdfZoomPercent,
+      renderedPages: 0,
+      targetPages,
+      complete: false,
+      objectUrls: [],
+      container,
+    };
+    pdfRenderCache.set(entry, disposePdfCacheEntry);
+  }
 
-  for (let page = 1; page <= maxPages; page += 1) {
-    if (seq !== pdfRenderSeq) return;
-    try {
-      const bytes = await invoke<ArrayBuffer | Uint8Array | number[]>("render_pdf_page", {
-        path,
-        page,
-        dpi,
-      });
-      if (seq !== pdfRenderSeq) return;
-      if (binaryPayloadLength(bytes) === 0) continue;
-      const { src: url, isObjectUrl } = await imageSrcFromBytes(bytes, "image/png");
-      if (isObjectUrl) pdfObjectUrls.push(url);
+  if (mountedPdfEntry !== entry) {
+    pdfPagesContainer.replaceChildren(entry.container);
+    mountedPdfEntry = entry;
+  }
 
-      const frame = document.createElement("div");
-      frame.className = "pdf-page-frame";
-      frame.dataset.page = String(page);
+  if (entry.renderedPages === 0) {
+    pdfStatusBanner.hidden = false;
+    pdfStatusBanner.textContent = "Rendering document…";
+  } else if (entry.complete && pageCount > targetPages) {
+    pdfStatusBanner.hidden = false;
+    pdfStatusBanner.textContent = `Showing first ${targetPages} of ${pageCount} pages. Use "Open externally" to view all pages.`;
+  } else {
+    pdfStatusBanner.hidden = true;
+  }
 
-      const img = document.createElement("img");
-      img.className = "pdf-page-img";
-      img.alt = `${filename} — page ${page}`;
-      img.src = url;
-      frame.append(img);
-
-      pdfPagesContainer.append(frame);
-      if (page === 1) {
-        pdfStatusBanner.hidden = true;
-      }
-    } catch (err) {
-      if (seq !== pdfRenderSeq) return;
-      pdfStatusBanner.hidden = false;
-      pdfStatusBanner.textContent = `Unable to render PDF document: ${String(err)}`;
-      break;
+  if (
+    pdfPendingRestore &&
+    pdfPendingRestore.tabId === tabId &&
+    pdfPendingRestore.path === path &&
+    entry.renderedPages > 0
+  ) {
+    const neededPage = Math.max(1, Math.min(targetPages, pdfPendingRestore.page));
+    if (entry.renderedPages >= neededPage || entry.complete) {
+      applyPdfScrollRestore(pdfPendingRestore, entry.container);
     }
   }
 
-  if (seq === pdfRenderSeq && pageCount > maxPages) {
-    pdfStatusBanner.hidden = false;
-    pdfStatusBanner.textContent = `Showing first ${maxPages} of ${pageCount} pages. Use "Open externally" to view all pages.`;
+  if (entry.complete || renderingPdfEntry === entry) {
+    return;
+  }
+
+  const seq = ++pdfRenderSeq;
+  renderingPdfEntry = entry;
+  const dpi = Math.round((136 * pdfZoomPercent) / 100);
+
+  try {
+    for (let page = entry.renderedPages + 1; page <= targetPages; page += 1) {
+      if (seq !== pdfRenderSeq) return;
+      try {
+        const bytes = await invoke<ArrayBuffer | Uint8Array | number[]>("render_pdf_page", {
+          path,
+          page,
+          dpi,
+        });
+        if (seq !== pdfRenderSeq) return;
+        if (binaryPayloadLength(bytes) === 0) {
+          entry.renderedPages = page;
+          continue;
+        }
+        const { src: url, isObjectUrl } = await imageSrcFromBytes(bytes, "image/png");
+        if (seq !== pdfRenderSeq) {
+          if (isObjectUrl) URL.revokeObjectURL(url);
+          return;
+        }
+        if (isObjectUrl) entry.objectUrls.push(url);
+
+        const frame = document.createElement("div");
+        frame.className = "pdf-page-frame";
+        frame.dataset.page = String(page);
+
+        const img = document.createElement("img");
+        img.className = "pdf-page-img";
+        img.alt = `${filename} — page ${page}`;
+        img.src = url;
+        frame.append(img);
+
+        entry.container.append(frame);
+        entry.renderedPages = page;
+        if (page === 1) {
+          pdfStatusBanner.hidden = true;
+        }
+
+        if (
+          pdfPendingRestore &&
+          pdfPendingRestore.tabId === tabId &&
+          pdfPendingRestore.path === path
+        ) {
+          const restoreTargetPage = Math.max(1, Math.min(targetPages, pdfPendingRestore.page));
+          if (page <= restoreTargetPage) {
+            await img.decode().catch(() => undefined);
+            if (seq !== pdfRenderSeq) return;
+          }
+          if (
+            !pdfRestoringScroll &&
+            page >= restoreTargetPage &&
+            pdfPendingRestore &&
+            pdfPendingRestore.tabId === tabId &&
+            pdfPendingRestore.path === path
+          ) {
+            applyPdfScrollRestore(pdfPendingRestore, entry.container);
+          }
+        }
+      } catch (err) {
+        if (seq !== pdfRenderSeq) return;
+        pdfStatusBanner.hidden = false;
+        pdfStatusBanner.textContent = `Unable to render PDF document: ${String(err)}`;
+        return;
+      }
+    }
+
+    if (seq === pdfRenderSeq) {
+      entry.complete = true;
+      if (pageCount > targetPages) {
+        pdfStatusBanner.hidden = false;
+        pdfStatusBanner.textContent = `Showing first ${targetPages} of ${pageCount} pages. Use "Open externally" to view all pages.`;
+      }
+      if (
+        pdfPendingRestore &&
+        pdfPendingRestore.tabId === tabId &&
+        pdfPendingRestore.path === path
+      ) {
+        applyPdfScrollRestore(pdfPendingRestore, entry.container);
+      }
+    }
+  } finally {
+    if (renderingPdfEntry === entry && seq === pdfRenderSeq) {
+      renderingPdfEntry = null;
+    }
   }
 }
 
 function scrollToPdfPage(pageNum: number): void {
-  const frame = pdfPagesContainer.querySelector<HTMLElement>(`[data-page="${pageNum}"]`);
+  const container = mountedPdfEntry?.container ?? pdfPagesContainer;
+  const frame = container.querySelector<HTMLElement>(`[data-page="${pageNum}"]`);
   if (frame) {
     frame.scrollIntoView({ behavior: reducedMotionQuery.matches ? "auto" : "smooth", block: "start" });
   }
@@ -2694,8 +2974,10 @@ function render(state: ShellSnapshot): void {
     }
   }
 
-  document.documentElement.dataset.appearance = state.preferences.appearance;
   const privateMode = Boolean(state.privateMode);
+  document.documentElement.dataset.appearance = privateMode
+    ? "dark"
+    : state.preferences.appearance;
   document.body.dataset.private = String(privateMode);
   document.body.dataset.appMode = String(Boolean(state.appMode));
   const wasFullscreen = Boolean(previous?.fullscreen);
@@ -2722,12 +3004,39 @@ function render(state: ShellSnapshot): void {
   addressInput.placeholder =
     state.preferences.searchProvider === "brave"
       ? "Search Brave or enter a URL"
-      : "Search or enter a URL";
+      : state.preferences.searchProvider === "duckduckgo"
+        ? "Search DuckDuckGo or enter a URL"
+        : state.preferences.searchProvider === "bing"
+          ? "Search Bing or enter a URL"
+          : "Search or enter a URL";
+
+  const outgoingPdfTabId =
+    previous?.activePage.kind === "pdf-viewer" ? previous.activeTab : null;
+  const outgoingPdfPath =
+    previous?.activePage.kind === "pdf-viewer" ? previous.activePage.path : null;
+  const leavingCurrentPdfView =
+    outgoingPdfTabId !== null &&
+    (state.activePage.kind !== "pdf-viewer" ||
+      state.activeTab !== outgoingPdfTabId ||
+      state.activePage.path !== outgoingPdfPath);
+
+  if (leavingCurrentPdfView && outgoingPdfTabId !== null && outgoingPdfPath !== null) {
+    captureCurrentPdfPosition(outgoingPdfTabId, outgoingPdfPath);
+  }
+
+  const openTabIds = new Set(state.tabs.map((tab) => tab.id));
+  pdfSessionStore.pruneClosedTabs(openTabIds);
+  pdfRenderCache.pruneClosedTabs(openTabIds, disposePdfCacheEntry);
 
   newTabStage.hidden = state.activePage.kind !== "new-tab";
   downloadsPageStage.hidden = state.activePage.kind !== "downloads";
   historyPageStage.hidden = state.activePage.kind !== "history";
   settingsPageStage.hidden = state.activePage.kind !== "settings";
+  const isPrivacyPolicy = state.activePage.kind === "privacy-policy";
+  const isLegalTerms = state.activePage.kind === "legal-terms";
+  legalPageStage.hidden = !isPrivacyPolicy && !isLegalTerms;
+  legalDocPrivacy.hidden = !isPrivacyPolicy;
+  legalDocTerms.hidden = !isLegalTerms;
   pdfViewerStage.hidden = state.activePage.kind !== "pdf-viewer";
 
   const activeTabInfo = state.tabs.find((t) => t.id === state.activeTab);
@@ -2739,19 +3048,52 @@ function render(state: ShellSnapshot): void {
   }
 
   if (state.activePage.kind === "pdf-viewer") {
-    if (changedTab) {
-      pdfCurrentPage = 1;
+    const tabId = state.activeTab;
+    const { path, filename, pageCount } = state.activePage;
+    const enteredPdfView = activePdfTabId !== tabId || activePdfPath !== path;
+    activePdfTabId = tabId;
+    activePdfPath = path;
+    activePdfPageCount = pageCount;
+
+    if (enteredPdfView) {
+      cancelPdfScrollRestore();
+      const saved = pdfSessionStore.getOrCreate(tabId, path, pageCount);
+      pdfZoomPercent = saved.zoomPercent;
+      pdfCurrentPage = saved.page;
+
+      const hasSavedOffset = saved.scrollTop > 0 || saved.scrollLeft > 0 || saved.page > 1;
+      if (hasSavedOffset) {
+        const cached = pdfRenderCache.get(tabId, path, pdfZoomPercent);
+        const currentWidth = pdfViewport.clientWidth;
+        const widthMatches =
+          saved.viewportWidth <= 0 ||
+          currentWidth <= 0 ||
+          Math.abs(currentWidth - saved.viewportWidth) <= 2;
+        const mode: PendingPdfRestore["mode"] =
+          cached && widthMatches && saved.scrollTop > 0 ? "exact-scroll" : "page-anchor";
+        pdfPendingRestore = {
+          tabId,
+          path,
+          zoomPercent: pdfZoomPercent,
+          mode,
+          page: saved.page,
+          scrollTop: saved.scrollTop,
+          scrollLeft: saved.scrollLeft,
+          pageOffsetRatio: saved.pageOffsetRatio,
+        };
+      } else {
+        pdfViewport.scrollTop = 0;
+        pdfViewport.scrollLeft = 0;
+      }
     }
-    void renderPdfDocument(
-      state.activePage.path,
-      state.activePage.filename,
-      state.activePage.pageCount,
-    );
-  } else if (pdfLoadedKey !== null) {
-    pdfLoadedKey = null;
+
+    void renderPdfDocument(tabId, path, filename, pageCount);
+  } else if (activePdfTabId !== null || renderingPdfEntry !== null) {
     pdfRenderSeq += 1;
-    revokePdfObjectUrls();
-    pdfPagesContainer.replaceChildren();
+    renderingPdfEntry = null;
+    cancelPdfScrollRestore();
+    activePdfTabId = null;
+    activePdfPath = null;
   }
 
   wallpaperControls.render(
@@ -3031,32 +3373,88 @@ async function init(): Promise<void> {
   pdfPrevPageBtn.addEventListener("click", () => {
     if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
     if (pdfCurrentPage > 1) {
+      cancelPdfScrollRestore();
       pdfCurrentPage -= 1;
       updatePdfToolbar(latestSnapshot.activePage.pageCount);
       scrollToPdfPage(pdfCurrentPage);
+      pdfSessionStore.save(
+        latestSnapshot.activeTab,
+        {
+          path: latestSnapshot.activePage.path,
+          page: pdfCurrentPage,
+          scrollTop: pdfViewport.scrollTop,
+          scrollLeft: pdfViewport.scrollLeft,
+          pageOffsetRatio: 0,
+          zoomPercent: pdfZoomPercent,
+          viewportWidth: pdfViewport.clientWidth,
+        },
+        latestSnapshot.activePage.pageCount,
+      );
     }
   });
 
   pdfNextPageBtn.addEventListener("click", () => {
     if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
     if (pdfCurrentPage < latestSnapshot.activePage.pageCount) {
+      cancelPdfScrollRestore();
       pdfCurrentPage += 1;
       updatePdfToolbar(latestSnapshot.activePage.pageCount);
       scrollToPdfPage(pdfCurrentPage);
+      pdfSessionStore.save(
+        latestSnapshot.activeTab,
+        {
+          path: latestSnapshot.activePage.path,
+          page: pdfCurrentPage,
+          scrollTop: pdfViewport.scrollTop,
+          scrollLeft: pdfViewport.scrollLeft,
+          pageOffsetRatio: 0,
+          zoomPercent: pdfZoomPercent,
+          viewportWidth: pdfViewport.clientWidth,
+        },
+        latestSnapshot.activePage.pageCount,
+      );
     }
   });
+
+  const applyPdfZoomChange = (nextZoom: number): void => {
+    if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
+    const tabId = latestSnapshot.activeTab;
+    const { path, filename, pageCount } = latestSnapshot.activePage;
+    const currentPos =
+      captureCurrentPdfPosition(tabId, path, pageCount) ??
+      pdfSessionStore.getOrCreate(tabId, path, pageCount);
+    pdfZoomPercent = nextZoom;
+    pdfCurrentPage = currentPos.page;
+    pdfSessionStore.save(
+      tabId,
+      {
+        ...currentPos,
+        zoomPercent: pdfZoomPercent,
+        viewportWidth: pdfViewport.clientWidth,
+      },
+      pageCount,
+    );
+    cancelPdfScrollRestore();
+    if (currentPos.page > 1 || currentPos.pageOffsetRatio > 0.001) {
+      pdfPendingRestore = {
+        tabId,
+        path,
+        zoomPercent: pdfZoomPercent,
+        mode: "page-anchor",
+        page: currentPos.page,
+        scrollTop: currentPos.scrollTop,
+        scrollLeft: 0,
+        pageOffsetRatio: currentPos.pageOffsetRatio,
+      };
+    }
+    void renderPdfDocument(tabId, path, filename, pageCount, true);
+  };
 
   pdfZoomOutBtn.addEventListener("click", () => {
     if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
     const idx = PDF_ZOOM_STEPS.indexOf(pdfZoomPercent as (typeof PDF_ZOOM_STEPS)[number]);
     if (idx > 0) {
-      pdfZoomPercent = PDF_ZOOM_STEPS[idx - 1];
-      void renderPdfDocument(
-        latestSnapshot.activePage.path,
-        latestSnapshot.activePage.filename,
-        latestSnapshot.activePage.pageCount,
-        true,
-      );
+      applyPdfZoomChange(PDF_ZOOM_STEPS[idx - 1]);
     }
   });
 
@@ -3064,13 +3462,7 @@ async function init(): Promise<void> {
     if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
     const idx = PDF_ZOOM_STEPS.indexOf(pdfZoomPercent as (typeof PDF_ZOOM_STEPS)[number]);
     if (idx >= 0 && idx < PDF_ZOOM_STEPS.length - 1) {
-      pdfZoomPercent = PDF_ZOOM_STEPS[idx + 1];
-      void renderPdfDocument(
-        latestSnapshot.activePage.path,
-        latestSnapshot.activePage.filename,
-        latestSnapshot.activePage.pageCount,
-        true,
-      );
+      applyPdfZoomChange(PDF_ZOOM_STEPS[idx + 1]);
     }
   });
 
@@ -3084,23 +3476,45 @@ async function init(): Promise<void> {
     void invoke("open_download_externally", { path: latestSnapshot.activePage.path });
   });
 
+  const cancelRestoreOnUserInput = () => {
+    if (pdfPendingRestore || pdfRestoringScroll) {
+      cancelPdfScrollRestore();
+    }
+  };
+  pdfViewport.addEventListener("wheel", cancelRestoreOnUserInput, { passive: true });
+  pdfViewport.addEventListener("pointerdown", cancelRestoreOnUserInput, { passive: true });
+  pdfViewport.addEventListener("touchstart", cancelRestoreOnUserInput, { passive: true });
+
   pdfViewport.addEventListener(
     "scroll",
     () => {
       if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
-      const frames = pdfPagesContainer.querySelectorAll<HTMLElement>(".pdf-page-frame");
-      const midY = pdfViewport.getBoundingClientRect().top + pdfViewport.clientHeight * 0.35;
-      for (const frame of frames) {
-        const rect = frame.getBoundingClientRect();
-        if (rect.bottom >= midY) {
-          const p = Number(frame.dataset.page);
-          if (Number.isFinite(p) && p !== pdfCurrentPage) {
-            pdfCurrentPage = p;
-            updatePdfToolbar(latestSnapshot.activePage.pageCount);
-          }
-          break;
-        }
+      if (pdfViewerStage.hidden || pdfViewport.clientHeight <= 0) return;
+      if (pdfRestoringScroll || pdfPendingRestore) return;
+      const container = mountedPdfEntry?.container ?? pdfPagesContainer;
+      const visible = computeVisiblePdfPage(
+        collectPdfFrameMetrics(container),
+        pdfViewport.getBoundingClientRect().top,
+        pdfViewport.clientHeight,
+      );
+      if (!visible) return;
+      if (visible.page !== pdfCurrentPage) {
+        pdfCurrentPage = visible.page;
+        updatePdfToolbar(latestSnapshot.activePage.pageCount);
       }
+      pdfSessionStore.save(
+        latestSnapshot.activeTab,
+        {
+          path: latestSnapshot.activePage.path,
+          page: visible.page,
+          scrollTop: pdfViewport.scrollTop,
+          scrollLeft: pdfViewport.scrollLeft,
+          pageOffsetRatio: visible.pageOffsetRatio,
+          zoomPercent: pdfZoomPercent,
+          viewportWidth: pdfViewport.clientWidth,
+        },
+        latestSnapshot.activePage.pageCount,
+      );
     },
     { passive: true },
   );
@@ -3350,9 +3764,7 @@ async function init(): Promise<void> {
   shieldsSettingsBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("open_settings_tab");
     render(next);
-    window.requestAnimationFrame(() => {
-      document.getElementById("settings-shields-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
+    powerControls.selectSettingsCategory("shields");
   });
 
   // Quick Settings dropdown actions (M3)
@@ -3597,8 +4009,29 @@ async function init(): Promise<void> {
     const on = prefShieldsScriptsBtn.getAttribute("aria-checked") === "true";
     void patchDefaultShields({ blockScripts: !on });
   });
+  customFiltersHelpBtn.addEventListener("click", () => {
+    const nextOpen = Boolean(customFiltersGuide.hidden);
+    customFiltersGuide.hidden = !nextOpen;
+    customFiltersHelpBtn.setAttribute("aria-expanded", String(nextOpen));
+    customFiltersHelpBtn.classList.toggle("is-active", nextOpen);
+  });
+  insertExampleFiltersBtn.addEventListener("click", () => {
+    const sample = [
+      "! Block an ad domain and subdomains",
+      "||ads.example.com^",
+      "! Hide sponsored banners on all sites",
+      "##.sponsored-banner",
+      "! Allowlist a trusted site",
+      "@@||trusted-site.com^",
+    ].join("\n");
+    const existing = settingsCustomFiltersInput.value.trim();
+    settingsCustomFiltersInput.value = existing ? `${existing}\n\n${sample}` : sample;
+    settingsCustomFiltersInput.focus();
+  });
   settingsCustomFiltersForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    settingsCustomFiltersError.hidden = true;
+    settingsCustomFiltersError.textContent = "";
     try {
       const next = await invoke<ShellSnapshot>("update_shields_custom_rules", {
         rules: settingsCustomFiltersInput.value,
@@ -3606,9 +4039,48 @@ async function init(): Promise<void> {
       render(next);
       flashSettingsSaved("Filters compiled");
     } catch (err) {
-      console.warn("update_shields_custom_rules failed:", err);
+      settingsCustomFiltersError.hidden = false;
+      settingsCustomFiltersError.textContent = String(err);
     }
   });
+
+  const openLegalDocTab = async (doc: "privacy-policy" | "legal-terms") => {
+    try {
+      const next = await invoke<ShellSnapshot>("open_legal_tab", { doc });
+      render(next);
+    } catch (err) {
+      showShellToast(String(err));
+    }
+  };
+  openPrivacyPolicyBtn.addEventListener("click", () => {
+    void openLegalDocTab("privacy-policy");
+  });
+  openLegalTermsBtn.addEventListener("click", () => {
+    void openLegalDocTab("legal-terms");
+  });
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("[data-open-legal]")) {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.openLegal === "terms" ? "legal-terms" : "privacy-policy";
+      void openLegalDocTab(target);
+    });
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("[data-copy-email]")) {
+    btn.addEventListener("click", async () => {
+      const email = btn.dataset.copyEmail ?? "";
+      if (!email) return;
+      try {
+        await invoke("copy_plain_text", { text: email });
+        showShellToast(`Copied ${email}`);
+      } catch {
+        try {
+          await navigator.clipboard.writeText(email);
+          showShellToast(`Copied ${email}`);
+        } catch {
+          showShellToast(email);
+        }
+      }
+    });
+  }
 
   backBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("navigate_back");
@@ -3726,53 +4198,39 @@ async function init(): Promise<void> {
     platformInfo.os === "macos" ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 
   window.addEventListener("keydown", async (event) => {
-    if (extensionHost.isOpen()) {
+    if (extensionHost.isOpen() || powerControls.isRecordingShortcut()) {
       return;
     }
     const primaryMod = isPrimaryMod(event);
-    if (
-      event.shiftKey &&
-      !event.ctrlKey &&
-      !event.altKey &&
-      !event.metaKey &&
-      event.key === "Escape"
-    ) {
+    const customShortcuts = latestSnapshot?.preferences.customShortcuts;
+    const os = platformInfo.os;
+    const matchesAction = (action: BrowserShortcutActionId): boolean =>
+      matchesBrowserShortcut(event, getEffectiveShortcut(customShortcuts, action), os);
+
+    if (matchesAction("task-manager")) {
       event.preventDefault();
       powerControls.openTaskManager();
       return;
     }
     if (
-      (event.altKey &&
+      matchesAction("toggle-fullscreen") ||
+      (!isShortcutCustomized(customShortcuts, "toggle-fullscreen") &&
+        event.altKey &&
         !event.ctrlKey &&
         !event.shiftKey &&
         !event.metaKey &&
-        (event.key === "f" || event.key === "F")) ||
-      (!event.altKey &&
-        !event.ctrlKey &&
-        !event.shiftKey &&
-        !event.metaKey &&
-        event.key === "F11")
+        (event.key === "f" || event.key === "F"))
     ) {
       event.preventDefault();
       void invoke("window_action", { action: "toggle-fullscreen" }).catch(console.error);
       return;
     }
-    if (
-      primaryMod &&
-      !event.shiftKey &&
-      !event.altKey &&
-      (event.key === "s" || event.key === "S")
-    ) {
+    if (matchesAction("save-page-as")) {
       event.preventDefault();
       void runSavePageAs();
       return;
     }
-    if (
-      primaryMod &&
-      event.shiftKey &&
-      !event.altKey &&
-      event.key === "Delete"
-    ) {
+    if (matchesAction("delete-browsing-data")) {
       event.preventDefault();
       privacyControls.openDeleteDataDialog();
       return;
@@ -3813,58 +4271,94 @@ async function init(): Promise<void> {
     }
     lastShellSlashTapMs = 0;
 
-    if (primaryMod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
+    if (matchesAction("new-private-window")) {
       event.preventDefault();
       void invoke("window_action", { action: "new-private" }).catch(console.error);
       return;
     }
 
-    if (primaryMod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
+    if (matchesAction("reopen-closed-tab")) {
       event.preventDefault();
       void runTabAction({ kind: "reopen-closed" });
       return;
     }
 
-    if (primaryMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h") {
+    if (matchesAction("new-tab")) {
+      event.preventDefault();
+      void runTabAction({ kind: "new" });
+      return;
+    }
+
+    if (matchesAction("close-tab")) {
+      event.preventDefault();
+      if (latestSnapshot?.activeTab != null) {
+        void runTabAction({ kind: "close", id: latestSnapshot.activeTab });
+      }
+      return;
+    }
+
+    if (matchesAction("hard-reload")) {
+      event.preventDefault();
+      void invoke<ShellSnapshot>("reload_tab", { bypassCache: true }).then(render).catch(console.error);
+      return;
+    }
+
+    if (matchesAction("reload")) {
+      event.preventDefault();
+      void invoke<ShellSnapshot>("reload_tab", { bypassCache: false }).then(render).catch(console.error);
+      return;
+    }
+
+    if (matchesAction("open-history")) {
       event.preventDefault();
       if (!latestSnapshot?.privateMode) render(await invoke<ShellSnapshot>("open_history_tab"));
       return;
     }
 
-    if (primaryMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "j") {
+    if (matchesAction("open-downloads")) {
       event.preventDefault();
       const next = await invoke<ShellSnapshot>("open_downloads_tab");
       render(next);
       return;
     }
 
-    if (primaryMod && !event.altKey && !event.shiftKey && event.key === ",") {
+    if (matchesAction("open-settings")) {
       event.preventDefault();
       if (!latestSnapshot?.privateMode) render(await invoke<ShellSnapshot>("open_settings_tab"));
       return;
     }
 
-    if (primaryMod && !event.altKey && (event.key === "+" || event.key === "=")) {
+    if (
+      matchesAction("zoom-in") ||
+      (!isShortcutCustomized(customShortcuts, "zoom-in") &&
+        primaryMod &&
+        !event.altKey &&
+        (event.key === "+" || event.key === "="))
+    ) {
       event.preventDefault();
       void runZoom("in");
       return;
     }
 
-    if (primaryMod && !event.altKey && event.key === "-") {
+    if (matchesAction("zoom-out")) {
       event.preventDefault();
       void runZoom("out");
       return;
     }
 
-    if (primaryMod && !event.altKey && event.key === "0") {
+    if (matchesAction("zoom-reset")) {
       event.preventDefault();
       void runZoom("reset");
       return;
     }
 
     if (
-      (!event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.key === "F12") ||
-      (primaryMod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "i")
+      matchesAction("web-inspector") ||
+      (!isShortcutCustomized(customShortcuts, "web-inspector") &&
+        primaryMod &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "i")
     ) {
       event.preventDefault();
       if (latestSnapshot?.activePage.kind === "web") {
@@ -3873,7 +4367,7 @@ async function init(): Promise<void> {
       return;
     }
 
-    if (primaryMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+    if (matchesAction("find-in-page")) {
       event.preventDefault();
       void runFindAction({ kind: "open" });
       return;
@@ -3885,12 +4379,7 @@ async function init(): Promise<void> {
       return;
     }
 
-    if (
-      latestSnapshot?.toolsVisible &&
-      primaryMod &&
-      !event.altKey &&
-      event.key.toLowerCase() === "l"
-    ) {
+    if (latestSnapshot?.toolsVisible && matchesAction("focus-address-bar")) {
       event.preventDefault();
       focusAndSelectAddress();
       return;

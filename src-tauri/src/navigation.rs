@@ -14,6 +14,9 @@ pub enum SearchProvider {
     #[default]
     Google,
     Brave,
+    #[serde(rename = "duckduckgo")]
+    DuckDuckGo,
+    Bing,
 }
 
 impl SearchProvider {
@@ -22,6 +25,8 @@ impl SearchProvider {
         let raw = match self {
             Self::Google => format!("https://www.google.com/search?q={encoded}"),
             Self::Brave => format!("https://search.brave.com/search?q={encoded}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
+            Self::Bing => format!("https://www.bing.com/search?q={encoded}"),
         };
         Url::parse(&raw).expect("search provider template produces valid HTTPS URL")
     }
@@ -722,6 +727,18 @@ mod tests {
         assert_eq!(
             brave.url().as_str(),
             "https://search.brave.com/search?q=arch+linux+hyprland"
+        );
+
+        let ddg = parse_address_bar_input("nimble browser", SearchProvider::DuckDuckGo).unwrap();
+        assert_eq!(
+            ddg.url().as_str(),
+            "https://duckduckgo.com/?q=nimble+browser"
+        );
+
+        let bing = parse_address_bar_input("nimble browser", SearchProvider::Bing).unwrap();
+        assert_eq!(
+            bing.url().as_str(),
+            "https://www.bing.com/search?q=nimble+browser"
         );
 
         let single_word = parse_address_bar_input("nimble", SearchProvider::Google).unwrap();
