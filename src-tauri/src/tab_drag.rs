@@ -1,13 +1,106 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::security::{MAIN_WINDOW_LABEL, is_allowed_content_navigation};
+use crate::security::{
+    MAIN_WINDOW_LABEL, is_allowed_content_navigation, is_browser_viewable_local_file_path,
+    is_local_pdf_path,
+};
 
 pub const NIMBLE_TAB_MIME: &str = "application/x-nimble-tab";
 #[cfg(target_os = "linux")]
+pub const URI_LIST_MIME: &str = "text/uri-list";
+#[cfg(target_os = "linux")]
 const TAB_DRAG_INFO: u32 = 4201;
+#[cfg(target_os = "linux")]
+const URI_LIST_DRAG_INFO: u32 = 4202;
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 const MAX_FAVICON_DATA_URL_LEN: usize = 32 * 1024;
+pub const MAX_DROPPED_FILES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DroppedFileAction {
+    Pdf(PathBuf),
+    BrowserViewable(PathBuf, Url),
+    Unsupported,
+}
+
+/// Parses an RFC 2483 `text/uri-list` payload (or newline-separated local paths) into
+/// deduplicated local file paths, capped at `MAX_DROPPED_FILES`.
+pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let path_opt = if let Ok(url) = Url::parse(trimmed) {
+            if url.scheme() == "file" {
+                url.to_file_path().ok()
+            } else {
+                None
+            }
+        } else {
+            let candidate = PathBuf::from(trimmed);
+            candidate.is_absolute().then_some(candidate)
+        };
+        if let Some(path) = path_opt
+            && seen.insert(path.clone())
+        {
+            out.push(path);
+            if out.len() >= MAX_DROPPED_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Classifies a dropped local filesystem path into the appropriate browser action.
+/// Directories, non-existent paths, and non-viewable binary/archive/document formats
+/// are rejected as `DroppedFileAction::Unsupported`.
+pub fn classify_dropped_local_path(path: &Path) -> DroppedFileAction {
+    if !path.is_file() {
+        return DroppedFileAction::Unsupported;
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_local_pdf_path(&canonical) {
+        return DroppedFileAction::Pdf(canonical);
+    }
+    if is_browser_viewable_local_file_path(&canonical)
+        && let Ok(file_url) = Url::from_file_path(&canonical)
+    {
+        return DroppedFileAction::BrowserViewable(canonical, file_url);
+    }
+    DroppedFileAction::Unsupported
+}
+
+pub fn unsupported_drop_message(paths: &[PathBuf]) -> String {
+    if paths.len() == 1 {
+        let path = &paths[0];
+        if path.is_dir() {
+            return "Folders cannot be opened in Nimble".to_string();
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let clean = ext.trim();
+            if !clean.is_empty() && clean.len() <= 12 {
+                return format!("Can't open .{clean} files in Nimble");
+            }
+        }
+        return "Can't open this file type in Nimble".to_string();
+    }
+    "Can't open those file types in Nimble".to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDropPreviewEvent {
+    pub active: bool,
+}
 
 fn default_source_window() -> String {
     MAIN_WINDOW_LABEL.to_string()
@@ -144,21 +237,25 @@ pub fn compute_drop_tab_index(drop_x: f64, tab_count: usize) -> usize {
 #[cfg(target_os = "linux")]
 pub mod linux {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::f64::consts::FRAC_PI_2;
+    use std::path::PathBuf;
     use std::process;
 
     use base64::Engine;
     use gdk::gdk_pixbuf::{Pixbuf, PixbufLoader};
     use gdk::prelude::{DeviceExt, GdkContextExt, MonitorExt, PixbufLoaderExt, SeatExt};
+    use glib::object::{ObjectExt, ObjectType};
     use gtk::cairo::{Context, Extend, Filter, Format, ImageSurface, Surface};
     use gtk::prelude::{DragContextExtManual, WidgetExt, WidgetExtManual};
     use tauri::{AppHandle, Emitter, Manager};
+    use url::Url;
     use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
 
     use super::{
-        NIMBLE_TAB_MIME, TAB_DRAG_INFO, TabDragPayload, TabDropTargetEvent, TabTearPreviewEvent,
-        compute_drop_tab_index,
+        FileDropPreviewEvent, MAX_DROPPED_FILES, NIMBLE_TAB_MIME, TAB_DRAG_INFO, TabDragPayload,
+        TabDropTargetEvent, TabTearPreviewEvent, URI_LIST_DRAG_INFO, URI_LIST_MIME,
+        compute_drop_tab_index, parse_uri_list_paths,
     };
     use crate::security::topbar_label_for_window;
     use crate::{DetachSide, ShellState};
@@ -173,6 +270,7 @@ pub mod linux {
     const TAB_DROP_TARGET_EVENT: &str = "shell:tab-drop-target";
     const TAB_TEAR_PREVIEW_EVENT: &str = "shell:tab-tear-preview";
     const TAB_DRAG_ENDED_EVENT: &str = "shell:tab-drag-ended";
+    const FILE_DROP_PREVIEW_EVENT: &str = "shell:file-drop-preview";
 
     #[derive(Clone)]
     struct PreparedPreview {
@@ -202,6 +300,8 @@ pub mod linux {
             RefCell::new(HashMap::new());
         static TEAR_PREVIEW_SIDES: RefCell<HashMap<String, Option<(DetachSide, bool)>>> =
             RefCell::new(HashMap::new());
+        static FILE_DROP_PREVIEWS: RefCell<HashMap<String, bool>> =
+            RefCell::new(HashMap::new());
     }
 
     pub fn detach_window(win: &str) {
@@ -217,6 +317,29 @@ pub mod linux {
         TEAR_PREVIEW_SIDES.with(|m| {
             m.borrow_mut().remove(win);
         });
+        FILE_DROP_PREVIEWS.with(|m| {
+            m.borrow_mut().remove(win);
+        });
+    }
+
+    fn emit_file_drop_preview(app: &AppHandle, win: &str, active: bool) {
+        let changed = FILE_DROP_PREVIEWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let cur = map.entry(win.to_string()).or_insert(false);
+            if *cur == active {
+                false
+            } else {
+                *cur = active;
+                true
+            }
+        });
+        if changed {
+            let _ = app.emit_to(
+                topbar_label_for_window(win),
+                FILE_DROP_PREVIEW_EVENT,
+                FileDropPreviewEvent { active },
+            );
+        }
     }
 
     fn emit_tear_preview(app: &AppHandle, win: &str, preview: Option<(DetachSide, bool)>) {
@@ -247,9 +370,44 @@ pub mod linux {
         gdk::Atom::intern(NIMBLE_TAB_MIME)
     }
 
+    fn uri_list_atom() -> gdk::Atom {
+        gdk::Atom::intern(URI_LIST_MIME)
+    }
+
     fn context_has_nimble_tab(ctx: &gdk::DragContext) -> bool {
         let atom = nimble_tab_atom();
         ctx.list_targets().into_iter().any(|t| t == atom)
+    }
+
+    fn context_has_uri_list(ctx: &gdk::DragContext) -> bool {
+        let atom = uri_list_atom();
+        ctx.list_targets().into_iter().any(|t| t == atom)
+    }
+
+    fn extract_selection_file_paths(selection: &gtk::SelectionData) -> Vec<PathBuf> {
+        let uris = selection.uris();
+        if !uris.is_empty() {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for raw in uris {
+                if let Ok(url) = Url::parse(raw.as_str().trim())
+                    && url.scheme() == "file"
+                    && let Ok(path) = url.to_file_path()
+                    && seen.insert(path.clone())
+                {
+                    out.push(path);
+                    if out.len() >= MAX_DROPPED_FILES {
+                        break;
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        let bytes = selection.data();
+        let text = String::from_utf8_lossy(&bytes);
+        parse_uri_list_paths(&text)
     }
 
     fn emit_drop_target(app: &AppHandle, win: &str, active: bool, insert_index: Option<usize>) {
@@ -788,48 +946,62 @@ pub mod linux {
             });
         }
 
-        let target =
+        let tab_target =
             gtk::TargetEntry::new(NIMBLE_TAB_MIME, gtk::TargetFlags::empty(), TAB_DRAG_INFO);
-        topbar_widget.drag_dest_set(gtk::DestDefaults::empty(), &[target], gdk::DragAction::MOVE);
+        let uri_target =
+            gtk::TargetEntry::new(URI_LIST_MIME, gtk::TargetFlags::empty(), URI_LIST_DRAG_INFO);
+        topbar_widget.drag_dest_set(
+            gtk::DestDefaults::empty(),
+            &[tab_target, uri_target],
+            gdk::DragAction::MOVE | gdk::DragAction::COPY | gdk::DragAction::LINK,
+        );
 
         {
             let app_h = app.clone();
             let w = win_label.clone();
             topbar_widget.connect_drag_motion(move |_widget, ctx, x, y, time| {
-                if !context_has_nimble_tab(ctx) {
-                    return false;
-                }
-                let is_source_window = ACTIVE_DRAG.with(|cell| {
-                    if let Some(active) = cell.borrow_mut().as_mut()
-                        && active.source_window == w
-                    {
-                        active.last_client_x = f64::from(x);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if is_source_window && !over_tab_strip(&app_h, &w, x, y) {
-                    emit_drop_target(&app_h, &w, false, None);
-                    let has_peer = crate::has_other_browser_window(&app_h, &w);
-                    if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
-                        && (snap.tabs.len() > 1 || has_peer)
-                    {
-                        let side = if f64::from(x) < snap.viewport.width * 0.5 {
-                            DetachSide::Left
+                if context_has_nimble_tab(ctx) {
+                    emit_file_drop_preview(&app_h, &w, false);
+                    let is_source_window = ACTIVE_DRAG.with(|cell| {
+                        if let Some(active) = cell.borrow_mut().as_mut()
+                            && active.source_window == w
+                        {
+                            active.last_client_x = f64::from(x);
+                            true
                         } else {
-                            DetachSide::Right
-                        };
-                        emit_tear_preview(&app_h, &w, Some((side, has_peer)));
+                            false
+                        }
+                    });
+                    if is_source_window && !over_tab_strip(&app_h, &w, x, y) {
+                        emit_drop_target(&app_h, &w, false, None);
+                        let has_peer = crate::has_other_browser_window(&app_h, &w);
+                        if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
+                            && (snap.tabs.len() > 1 || has_peer)
+                        {
+                            let side = if f64::from(x) < snap.viewport.width * 0.5 {
+                                DetachSide::Left
+                            } else {
+                                DetachSide::Right
+                            };
+                            emit_tear_preview(&app_h, &w, Some((side, has_peer)));
+                        }
+                        ctx.drag_status(gdk::DragAction::empty(), time);
+                        return true;
                     }
-                    ctx.drag_status(gdk::DragAction::empty(), time);
+                    emit_tear_preview(&app_h, &w, None);
+                    ctx.drag_status(gdk::DragAction::MOVE, time);
+                    let insert_index = drop_index(&app_h, &w, x, y, true);
+                    emit_drop_target(&app_h, &w, true, Some(insert_index));
                     return true;
                 }
-                emit_tear_preview(&app_h, &w, None);
-                ctx.drag_status(gdk::DragAction::MOVE, time);
-                let insert_index = drop_index(&app_h, &w, x, y, true);
-                emit_drop_target(&app_h, &w, true, Some(insert_index));
-                true
+                if context_has_uri_list(ctx) {
+                    emit_drop_target(&app_h, &w, false, None);
+                    emit_tear_preview(&app_h, &w, None);
+                    emit_file_drop_preview(&app_h, &w, true);
+                    ctx.drag_status(gdk::DragAction::COPY, time);
+                    return true;
+                }
+                false
             });
         }
 
@@ -838,6 +1010,7 @@ pub mod linux {
             let w = win_label.clone();
             topbar_widget.connect_drag_leave(move |_widget, _ctx, _time| {
                 emit_drop_target(&app_h, &w, false, None);
+                emit_file_drop_preview(&app_h, &w, false);
             });
         }
 
@@ -845,19 +1018,23 @@ pub mod linux {
             let app_h = app.clone();
             let w = win_label.clone();
             topbar_widget.connect_drag_drop(move |widget, ctx, x, y, time| {
-                if !context_has_nimble_tab(ctx) {
-                    return false;
+                if context_has_nimble_tab(ctx) {
+                    let is_source_window = ACTIVE_DRAG.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .is_some_and(|active| active.source_window == w)
+                    });
+                    if is_source_window && !over_tab_strip(&app_h, &w, x, y) {
+                        return false;
+                    }
+                    widget.drag_get_data(ctx, &nimble_tab_atom(), time);
+                    return true;
                 }
-                let is_source_window = ACTIVE_DRAG.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .is_some_and(|active| active.source_window == w)
-                });
-                if is_source_window && !over_tab_strip(&app_h, &w, x, y) {
-                    return false;
+                if context_has_uri_list(ctx) {
+                    widget.drag_get_data(ctx, &uri_list_atom(), time);
+                    return true;
                 }
-                widget.drag_get_data(ctx, &nimble_tab_atom(), time);
-                true
+                false
             });
         }
 
@@ -865,8 +1042,19 @@ pub mod linux {
             let app_h = app.clone();
             let w = win_label.clone();
             topbar_widget.connect_drag_data_received(
-                move |_widget, ctx, x, y, selection, _info, time| {
-                    handle_received_tab_drop(&app_h, &w, ctx, (x, y), true, selection, time);
+                move |widget, ctx, x, y, selection, _info, time| {
+                    if selection.target() == nimble_tab_atom() {
+                        handle_received_tab_drop(&app_h, &w, ctx, (x, y), true, selection, time);
+                        widget.stop_signal_emission_by_name("drag-data-received");
+                        return;
+                    }
+                    if selection.target() == uri_list_atom() {
+                        emit_file_drop_preview(&app_h, &w, false);
+                        let paths = extract_selection_file_paths(selection);
+                        let opened = crate::open_dropped_local_files(&app_h, &w, paths);
+                        ctx.drag_finish(opened > 0, false, time);
+                        widget.stop_signal_emission_by_name("drag-data-received");
+                    }
                 },
             );
         }
@@ -1034,8 +1222,20 @@ pub mod linux {
             let app_h = app.clone();
             let w = win_label;
             content_wv.connect_drag_data_received(
-                move |_widget, ctx, x, y, selection, _info, time| {
-                    handle_received_tab_drop(&app_h, &w, ctx, (x, y), false, selection, time);
+                move |widget, ctx, x, y, selection, _info, time| {
+                    if selection.target() == nimble_tab_atom() {
+                        handle_received_tab_drop(&app_h, &w, ctx, (x, y), false, selection, time);
+                        widget.stop_signal_emission_by_name("drag-data-received");
+                        return;
+                    }
+                    if selection.target() == uri_list_atom() {
+                        // Record the user-dropped local paths without intercepting WebKit's native
+                        // drag handling so webpage upload dropzones still receive the files first.
+                        let paths = extract_selection_file_paths(selection);
+                        if !paths.is_empty() {
+                            crate::record_pending_local_file_drop(widget.as_ptr() as usize, paths);
+                        }
+                    }
                 },
             );
         }
@@ -1097,5 +1297,83 @@ mod tests {
         assert_eq!(compute_drop_tab_index(182.0, 3), 1);
         assert_eq!(compute_drop_tab_index(382.0, 3), 2);
         assert_eq!(compute_drop_tab_index(900.0, 3), 3);
+    }
+
+    #[test]
+    fn parses_uri_list_deduplicating_comments_and_non_file_schemes() {
+        let raw = if cfg!(windows) {
+            "# comment\r\nfile:///C:/Users/user/Downloads/SAD%20(2).pdf\r\nhttps://example.com/a.html\r\nfile:///C:/Users/user/Downloads/SAD%20(2).pdf\r\nfile:///C:/Users/user/Downloads/quiz.html\r\n"
+        } else {
+            "# comment\r\nfile:///home/user/Downloads/SAD%20(2).pdf\r\nhttps://example.com/a.html\r\nfile:///home/user/Downloads/SAD%20(2).pdf\r\nfile:///home/user/Downloads/quiz.html\r\n"
+        };
+        let paths = parse_uri_list_paths(raw);
+        assert_eq!(paths.len(), 2);
+        if cfg!(windows) {
+            assert_eq!(
+                paths[0],
+                PathBuf::from(r"C:\Users\user\Downloads\SAD (2).pdf")
+            );
+            assert_eq!(
+                paths[1],
+                PathBuf::from(r"C:\Users\user\Downloads\quiz.html")
+            );
+        } else {
+            assert_eq!(paths[0], PathBuf::from("/home/user/Downloads/SAD (2).pdf"));
+            assert_eq!(paths[1], PathBuf::from("/home/user/Downloads/quiz.html"));
+        }
+    }
+
+    #[test]
+    fn classifies_appropriate_and_unsupported_dropped_local_files() {
+        let dir = std::env::temp_dir().join(format!("nimble-drop-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let pdf = dir.join("reviewer.pdf");
+        let html = dir.join("quiz.html");
+        let png = dir.join("diagram.png");
+        let code = dir.join("notes.md");
+        let archive = dir.join("bundle.zip");
+        let subdir = dir.join("folder");
+        fs::write(&pdf, b"%PDF-1.4").unwrap();
+        fs::write(&html, b"<h1>hi</h1>").unwrap();
+        fs::write(&png, b"png").unwrap();
+        fs::write(&code, b"# notes").unwrap();
+        fs::write(&archive, b"PK").unwrap();
+        let _ = fs::create_dir_all(&subdir);
+
+        assert!(matches!(
+            classify_dropped_local_path(&pdf),
+            DroppedFileAction::Pdf(_)
+        ));
+        assert!(matches!(
+            classify_dropped_local_path(&html),
+            DroppedFileAction::BrowserViewable(_, ref url) if url.scheme() == "file"
+        ));
+        assert!(matches!(
+            classify_dropped_local_path(&png),
+            DroppedFileAction::BrowserViewable(_, _)
+        ));
+        assert!(matches!(
+            classify_dropped_local_path(&code),
+            DroppedFileAction::BrowserViewable(_, _)
+        ));
+        assert_eq!(
+            classify_dropped_local_path(&archive),
+            DroppedFileAction::Unsupported
+        );
+        assert_eq!(
+            classify_dropped_local_path(&subdir),
+            DroppedFileAction::Unsupported
+        );
+        assert_eq!(
+            unsupported_drop_message(&[archive]),
+            "Can't open .zip files in Nimble"
+        );
+        assert_eq!(
+            unsupported_drop_message(&[subdir]),
+            "Folders cannot be opened in Nimble"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

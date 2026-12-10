@@ -2426,6 +2426,7 @@ dependencies = [
  "aes-gcm",
  "arboard",
  "base64 0.23.1",
+ "block2",
  "gdk",
  "getrandom 0.3.4",
  "gio",
@@ -2433,6 +2434,9 @@ dependencies = [
  "gtk",
  "image",
  "keyring",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-web-kit",
  "qrcode",
  "rustls",
  "serde",
@@ -2447,6 +2451,9 @@ dependencies = [
  "ureq",
  "url",
  "webkit2gtk",
+ "webview2-com",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

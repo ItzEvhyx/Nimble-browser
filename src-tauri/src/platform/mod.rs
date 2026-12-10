@@ -1,4 +1,5 @@
 pub mod paths;
+pub mod webview;
 
 use std::io::Read;
 use std::path::Path;

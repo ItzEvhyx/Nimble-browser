@@ -24,7 +24,7 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(300);
 // continuously animating pages (e.g. CSS/SVG hero loops) to avoid hammering GPU readback.
 const STEADY_RESAMPLE_INTERVAL: Duration = Duration::from_millis(900);
 const TOOLBAR_SETTLE: Duration = Duration::from_millis(120);
-const ZOOM_SETTLE: Duration = Duration::from_millis(260);
+const ZOOM_SETTLE: Duration = Duration::from_millis(600);
 const DOWNSAMPLE: f64 = 6.0;
 const BLUR_RADIUS: f32 = 11.0;
 const BLEED: f64 = 48.0;
@@ -33,6 +33,7 @@ const BLEED: f64 = 48.0;
 const MEAN_DIFF_THRESHOLD: f64 = 2.0;
 
 static BACKDROP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ZOOM_PAUSED: AtomicBool = AtomicBool::new(false);
 
 struct RawFrame {
     width: u32,
@@ -119,6 +120,11 @@ thread_local! {
 fn recompute_active_flag(map: &HashMap<String, BackdropCoordinator>) {
     let any_active = map.values().any(|c| c.last_target.is_some());
     BACKDROP_ACTIVE.store(any_active, Ordering::Relaxed);
+    let now = Instant::now();
+    let any_paused = map
+        .values()
+        .any(|c| c.zoom_paused_until.is_some_and(|until| now < until));
+    ZOOM_PAUSED.store(any_paused, Ordering::Relaxed);
 }
 
 fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
@@ -234,6 +240,7 @@ pub(super) fn defer_during_zoom(win: &str) {
                 coord.immediate = true;
             }
             coord.zoom_paused_until = Some(now + ZOOM_SETTLE);
+            ZOOM_PAUSED.store(true, Ordering::Relaxed);
         }
     });
 }
@@ -274,7 +281,7 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
     {
         let win_for_draw = win_label.clone();
         view.connect_draw(move |_, _| {
-            if !BACKDROP_ACTIVE.load(Ordering::Relaxed) {
+            if !BACKDROP_ACTIVE.load(Ordering::Relaxed) || ZOOM_PAUSED.load(Ordering::Relaxed) {
                 return glib::Propagation::Proceed;
             }
             let now = Instant::now();
@@ -368,8 +375,10 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 || coord.zoom_paused_until.is_some_and(|until| now < until)
                 || !coord.dirty
             {
+                recompute_active_flag(&map);
                 return Some(None);
             }
+            coord.zoom_paused_until = None;
 
             // Throttle steady-state resamples once an image is already displayed.
             if coord.has_image
@@ -378,14 +387,17 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                     now.saturating_duration_since(last) < STEADY_RESAMPLE_INTERVAL
                 })
             {
+                recompute_active_flag(&map);
                 return Some(None);
             }
 
             let view = coord.views.get(&target.tab_id).and_then(|w| w.upgrade());
             let Some(view) = view else {
+                recompute_active_flag(&map);
                 return Some(None);
             };
             if !view.is_drawable() {
+                recompute_active_flag(&map);
                 return Some(None);
             }
 
@@ -393,7 +405,9 @@ fn start_sampler_loop(app: AppHandle, win: String) {
             coord.dirty = false;
             coord.immediate = false;
             coord.pending = true;
-            Some(Some((view, target, coord.generation)))
+            let generation = coord.generation;
+            recompute_active_flag(&map);
+            Some(Some((view, target, generation)))
         });
 
         let Some(maybe_job) = action else {

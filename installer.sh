@@ -10,7 +10,7 @@
 set -euo pipefail
 
 REPO="ItzEvhyx/Nimble-browser"
-FALLBACK_VERSION="v0.1.0-beta.1"
+FALLBACK_VERSION="v0.1.0-beta.2"
 PREFIX="${NIMBLE_PREFIX:-${HOME}/.local}"
 BIN_DIR="${PREFIX}/bin"
 BIN_PATH="${BIN_DIR}/nimble"

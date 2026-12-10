@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Repo = "ItzEvhyx/Nimble-browser"
-$FallbackVersion = "v0.1.0-beta.1"
+$FallbackVersion = "v0.1.0-beta.2"
 $InstallDir = Join-Path $env:USERPROFILE ".local\bin"
 $ExePath = Join-Path $InstallDir "nimble.exe"
 $AssetTarget = "x86_64-pc-windows-msvc"

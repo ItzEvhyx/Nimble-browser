@@ -3170,11 +3170,12 @@ body[data-fullscreen="true"] .extension-overlay-host {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 24px 20px 44px;
+  padding: 24px 0 44px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   gap: 18px;
+  touch-action: pan-x pan-y;
 }
 
 .pdf-pages-container {
@@ -3182,9 +3183,18 @@ body[data-fullscreen="true"] .extension-overlay-host {
   flex-direction: column;
   align-items: center;
   gap: 18px;
+  width: max-content;
+  min-width: 100%;
+  margin: 0 auto;
+}
+
+#pdf-pages-container {
+  padding: 0 20px;
+  box-sizing: border-box;
 }
 
 .pdf-page-frame {
+  flex: none;
   background: #ffffff;
   border-radius: 6px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.48);
@@ -3192,17 +3202,23 @@ body[data-fullscreen="true"] .extension-overlay-host {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-width: 320px;
-  min-height: 420px;
+}
+
+.pdf-page-frame.is-placeholder {
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
 }
 
 .pdf-page-img {
   display: block;
-  max-width: calc(100vw - 64px);
-  height: auto;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 
 .pdf-status-banner {
+  align-self: center;
   margin: 12px 0;
   font-size: 13px;
   color: var(--text-secondary);
@@ -3244,6 +3260,11 @@ body[data-fullscreen="true"] .extension-overlay-host {
 :root[data-appearance="light"] .pdf-page-frame {
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.08);
   border: 1px solid rgba(24, 24, 30, 0.08);
+}
+
+:root[data-appearance="light"] .pdf-page-frame.is-placeholder {
+  background: rgba(15, 23, 42, 0.06);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
 }
 
 /* Quick Settings Dropdown Shell (Figma Frosted glass / Dark icons & spacing) */
@@ -8713,4 +8734,33 @@ body[data-fullscreen="true"] .canvas-rim {
   background: #007aff;
   color: #ffffff;
   box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.2);
+}
+
+/* Interactive brand toggle + crisp floating-window framing on Windows & macOS */
+.tab-brand-mark {
+  cursor: pointer;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.tab-brand-mark:hover {
+  opacity: 0.8;
+}
+
+.tab-brand-mark:active {
+  transform: scale(0.93);
+}
+
+:root[data-os="windows"] body:not([data-fullscreen="true"])::after,
+:root[data-os="macos"] body:not([data-fullscreen="true"])::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+:root[data-os="windows"][data-appearance="light"] body:not([data-fullscreen="true"])::after,
+:root[data-os="macos"][data-appearance="light"] body:not([data-fullscreen="true"])::after {
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.14);
 }

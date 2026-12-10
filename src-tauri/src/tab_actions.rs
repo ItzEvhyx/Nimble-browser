@@ -95,7 +95,6 @@ pub(super) fn apply(
                 }
             })
             .ok_or("window is unavailable")?;
-            #[cfg(target_os = "linux")]
             apply_tab_mute(app, win, id, None);
             persist_regular_window_session(state, win);
         }
@@ -113,7 +112,6 @@ pub(super) fn apply(
                     prefs.muted_origins.push(origin.clone());
                 }
             })?;
-            #[cfg(target_os = "linux")]
             for label in state.open_window_labels() {
                 if let Some(window) = state.snapshot_for(&label) {
                     for tab in window.tabs {
@@ -212,9 +210,6 @@ fn split_tabs(
     id: u64,
     partner: Option<u64>,
 ) -> Result<ShellSnapshot, String> {
-    if !cfg!(target_os = "linux") {
-        return Err("Split view requires WebKitGTK".into());
-    }
     let active = snapshot.active_tab;
     let is_web = |id| {
         snapshot
@@ -328,9 +323,7 @@ pub(super) fn capture_session(
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn apply_tab_mute(app: &AppHandle, win: &str, id: u64, initial_url: Option<&str>) {
-    use webkit2gtk::WebViewExt;
     let muted = {
         let state = app.state::<ShellState>();
         let browser = state.browser.lock().expect("shell state lock poisoned");
@@ -348,7 +341,18 @@ pub(super) fn apply_tab_mute(app: &AppHandle, win: &str, id: u64, initial_url: O
                         })
             })
     };
-    with_linux_content_tab(app, win, id, move |view| view.set_is_muted(muted));
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::WebViewExt;
+        with_linux_content_tab(app, win, id, move |view| view.set_is_muted(muted));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(view) = app.get_webview(&content_label(id)) {
+        #[cfg(target_os = "windows")]
+        platform::webview::windows::set_muted(&view, muted);
+        #[cfg(target_os = "macos")]
+        platform::webview::macos::set_muted(&view, muted);
+    }
 }
 
 #[cfg(target_os = "linux")]

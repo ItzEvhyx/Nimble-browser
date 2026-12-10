@@ -1,0 +1,857 @@
+//! Cross-platform floating-window geometry, non-Linux chrome/content Z-order &
+//! surface state machine, Find-in-Page JS bridge, and Windows/macOS native WebView
+//! lifecycle hooks (WebView2 on Windows, WKWebView/AppKit on macOS).
+
+use crate::ShellSnapshot;
+use crate::layout::{
+    INITIAL_WINDOW_HEIGHT, INITIAL_WINDOW_WIDTH, LogicalRect, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
+
+/// Compact top-strip height on Windows when ONLY the floating toolbar is open over
+/// a web page (tab strip 48px + toolbar 66..112px + shadow padding), keeping the
+/// webpage below 100% live, visible, and clickable.
+pub const WINDOWS_TOOLBAR_STRIP_HEIGHT: f64 = 136.0;
+
+/// Expanded top-strip height on Windows when address-bar suggestions are open over
+/// a web page, showing all up-to-6 suggestion rows while keeping the lower webpage live.
+pub const WINDOWS_SUGGESTIONS_STRIP_HEIGHT: f64 = 520.0;
+
+/// Compact top-strip height on Windows when ONLY Find-in-Page is open over a web page
+/// (tab strip 48px + 10px gap + 46px bar + 12px shadow), keeping highlighted page
+/// matches visible and scrollable below.
+pub const WINDOWS_FIND_BAR_STRIP_HEIGHT: f64 = 116.0;
+
+/// Initial floating desktop window logical size for Windows and macOS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatingWindowSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Computes a comfortable floating window size clamped to the monitor's logical work area.
+///
+/// Prevents a fresh window from overflowing common 125% / 150% DPI scaled laptop screens
+/// (for example 1920x1080 @ 150% = 1280x720 logical, where an unclamped 800px height
+/// would clip below the taskbar).
+pub fn compute_floating_window_size(
+    monitor_logical_w: f64,
+    monitor_logical_h: f64,
+) -> FloatingWindowSize {
+    if !monitor_logical_w.is_finite()
+        || !monitor_logical_h.is_finite()
+        || monitor_logical_w < MIN_WINDOW_WIDTH
+        || monitor_logical_h < MIN_WINDOW_HEIGHT
+    {
+        return FloatingWindowSize {
+            width: INITIAL_WINDOW_WIDTH,
+            height: INITIAL_WINDOW_HEIGHT,
+        };
+    }
+
+    let max_w = (monitor_logical_w * 0.88).floor().max(MIN_WINDOW_WIDTH);
+    let max_h = (monitor_logical_h * 0.86).floor().max(MIN_WINDOW_HEIGHT);
+
+    FloatingWindowSize {
+        width: INITIAL_WINDOW_WIDTH.min(max_w).min(monitor_logical_w),
+        height: INITIAL_WINDOW_HEIGHT.min(max_h).min(monitor_logical_h),
+    }
+}
+
+/// Z-order and sizing policy for `shell-topbar` relative to `content-*` WebViews on
+/// Windows (WebView2 child `HWND`s) and macOS (`WKWebView` child `NSView`s).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NonLinuxChromeMode {
+    /// Full-viewport `shell-topbar` sits *below* active `content-*` WebView(s).
+    /// Active content WebView(s) occupy `tab_bounds(id)` (`y >= PAGE_TOP`,
+    /// `x >= rail_width` when vertical tabs are enabled, and side-by-side panes in
+    /// split view), leaving the tab strip, vertical rail, and split divider completely
+    /// unobstructed with zero click/press conflicts.
+    BelowContent,
+    /// `shell-topbar` shrinks to a compact top strip and rises *above* `content-*`
+    /// WebView(s) (Windows only, for floating toolbar / Find-in-Page without full-height
+    /// overlays so the webpage underneath stays live and directly clickable).
+    AboveTopStrip { height: f64 },
+    /// Full-viewport `shell-topbar` rises *above* `content-*` WebView(s) (used for
+    /// internal pages, BetterMarks, modals, sidebar, toolbar popups, and macOS
+    /// translucent overlays where `WKWebView` composites alpha cleanly over content).
+    AboveFullViewport,
+}
+
+/// Pure state-machine decision for non-Linux chrome layering.
+///
+/// Keyed on immediate semantic state (`tools_visible`, `sidebar_open`, `active_popup`,
+/// `active_overlay`, `tab_ui`, `qr_dialog`, `find_in_page.visible`, prompts) rather than
+/// CSS exit-animation linger flags so dismissing overlays or navigating returns clicks to
+/// the webpage immediately with zero lag or stuck-overlay risk.
+pub fn compute_non_linux_chrome_mode(
+    snapshot: &ShellSnapshot,
+    suggestions_open: bool,
+    is_windows: bool,
+) -> NonLinuxChromeMode {
+    let vh = snapshot.viewport.height.round().max(1.0);
+    let active_unloaded = snapshot
+        .tabs
+        .iter()
+        .any(|tab| tab.id == snapshot.active_tab && tab.is_unloaded);
+    let has_split = snapshot.visible_split().is_some();
+
+    if (snapshot.active_page.is_internal() || active_unloaded) && !has_split {
+        return NonLinuxChromeMode::AboveFullViewport;
+    }
+
+    let has_full_overlay = snapshot.sidebar_open
+        || snapshot.active_popup.is_some()
+        || snapshot.active_overlay.is_some()
+        || snapshot.qr_dialog.is_some()
+        || snapshot.tab_ui.is_some()
+        || snapshot.permission_prompt.is_some()
+        || snapshot.save_password_prompt.is_some();
+
+    if has_full_overlay {
+        return NonLinuxChromeMode::AboveFullViewport;
+    }
+
+    if snapshot.tools_visible {
+        if is_windows && !snapshot.preferences.vertical_tabs {
+            let strip_h = if suggestions_open {
+                WINDOWS_SUGGESTIONS_STRIP_HEIGHT
+            } else {
+                WINDOWS_TOOLBAR_STRIP_HEIGHT
+            };
+            return NonLinuxChromeMode::AboveTopStrip {
+                height: strip_h.min(vh).max(1.0),
+            };
+        }
+        return NonLinuxChromeMode::AboveFullViewport;
+    }
+
+    if snapshot.find_in_page.visible {
+        if is_windows && !snapshot.preferences.vertical_tabs {
+            return NonLinuxChromeMode::AboveTopStrip {
+                height: WINDOWS_FIND_BAR_STRIP_HEIGHT.min(vh).max(1.0),
+            };
+        }
+        return NonLinuxChromeMode::AboveFullViewport;
+    }
+
+    NonLinuxChromeMode::BelowContent
+}
+
+/// Computes the exact `shell-topbar` logical bounds for Windows and macOS.
+pub fn non_linux_chrome_bounds(
+    snapshot: &ShellSnapshot,
+    suggestions_open: bool,
+    is_windows: bool,
+) -> LogicalRect {
+    let vw = snapshot.viewport.width.round().max(1.0);
+    let vh = snapshot.viewport.height.round().max(1.0);
+    match compute_non_linux_chrome_mode(snapshot, suggestions_open, is_windows) {
+        NonLinuxChromeMode::AboveTopStrip { height } => LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: vw,
+            height: height.round().clamp(1.0, vh),
+        },
+        NonLinuxChromeMode::BelowContent | NonLinuxChromeMode::AboveFullViewport => LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: vw,
+            height: vh,
+        },
+    }
+}
+
+/// Maps a Win32 Virtual-Key code (`VK_*`) to the canonical key name consumed by
+/// `preferences::matches_shortcut_combo` (matching GDK/Web key naming).
+pub fn windows_vk_to_key_name(vk: u32) -> Option<&'static str> {
+    match vk {
+        0x41 => Some("a"),
+        0x42 => Some("b"),
+        0x43 => Some("c"),
+        0x44 => Some("d"),
+        0x45 => Some("e"),
+        0x46 => Some("f"),
+        0x47 => Some("g"),
+        0x48 => Some("h"),
+        0x49 => Some("i"),
+        0x4A => Some("j"),
+        0x4B => Some("k"),
+        0x4C => Some("l"),
+        0x4D => Some("m"),
+        0x4E => Some("n"),
+        0x4F => Some("o"),
+        0x50 => Some("p"),
+        0x51 => Some("q"),
+        0x52 => Some("r"),
+        0x53 => Some("s"),
+        0x54 => Some("t"),
+        0x55 => Some("u"),
+        0x56 => Some("v"),
+        0x57 => Some("w"),
+        0x58 => Some("x"),
+        0x59 => Some("y"),
+        0x5A => Some("z"),
+        0x30 => Some("0"),
+        0x31 => Some("1"),
+        0x32 => Some("2"),
+        0x33 => Some("3"),
+        0x34 => Some("4"),
+        0x35 => Some("5"),
+        0x36 => Some("6"),
+        0x37 => Some("7"),
+        0x38 => Some("8"),
+        0x39 => Some("9"),
+        0x70 => Some("F1"),
+        0x71 => Some("F2"),
+        0x72 => Some("F3"),
+        0x73 => Some("F4"),
+        0x74 => Some("F5"),
+        0x75 => Some("F6"),
+        0x76 => Some("F7"),
+        0x77 => Some("F8"),
+        0x78 => Some("F9"),
+        0x79 => Some("F10"),
+        0x7A => Some("F11"),
+        0x7B => Some("F12"),
+        0x1B => Some("Escape"),
+        0x09 => Some("Tab"),
+        0x08 => Some("BackSpace"),
+        0x2E => Some("Delete"),
+        0x25 => Some("Left"),
+        0x27 => Some("Right"),
+        0x26 => Some("Up"),
+        0x28 => Some("Down"),
+        0xBC => Some("comma"),
+        0xBE => Some("period"),
+        0xBF => Some("slash"),
+        0xBB | 0x6B => Some("equal"),
+        0xBD | 0x6D => Some("minus"),
+        0xDB => Some("bracketleft"),
+        0xDD => Some("bracketright"),
+        _ => None,
+    }
+}
+
+/// Maps a macOS `NSEvent` keyCode + `charactersIgnoringModifiers` to the canonical key name
+/// consumed by `preferences::matches_shortcut_combo`.
+pub fn macos_key_to_key_name(key_code: u16, chars: Option<&str>) -> Option<String> {
+    let special = match key_code {
+        53 => Some("Escape"),
+        48 => Some("Tab"),
+        51 => Some("BackSpace"),
+        117 => Some("Delete"),
+        123 => Some("Left"),
+        124 => Some("Right"),
+        125 => Some("Down"),
+        126 => Some("Up"),
+        122 => Some("F1"),
+        120 => Some("F2"),
+        99 => Some("F3"),
+        118 => Some("F4"),
+        96 => Some("F5"),
+        97 => Some("F6"),
+        98 => Some("F7"),
+        100 => Some("F8"),
+        101 => Some("F9"),
+        109 => Some("F10"),
+        103 => Some("F11"),
+        111 => Some("F12"),
+        _ => None,
+    };
+    if let Some(name) = special {
+        return Some(name.to_string());
+    }
+    let ch = chars?.chars().next()?;
+    let mapped = match ch {
+        ',' => "comma".to_string(),
+        '.' => "period".to_string(),
+        '/' => "slash".to_string(),
+        '=' | '+' => "equal".to_string(),
+        '-' => "minus".to_string(),
+        '[' => "bracketleft".to_string(),
+        ']' => "bracketright".to_string(),
+        c if c.is_ascii_alphanumeric() => c.to_ascii_lowercase().to_string(),
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// Builds a self-contained JS snippet that highlights, counts, and navigates Find-in-Page
+/// matches inside non-Linux content WebViews (WebView2 / WKWebView) without leaking
+/// privileged APIs or mutating page scripts.
+pub fn build_find_in_page_js(command: &str, query: Option<&str>) -> String {
+    let query_json = serde_json::to_string(query.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let cmd_json = serde_json::to_string(command).unwrap_or_else(|_| "\"close\"".into());
+    format!(
+        r#"(function(cmd, q) {{
+  var STATE_KEY = '__nimbleFindState';
+  var ATTR = 'data-nimble-find-mark';
+  var ACTIVE_ATTR = 'data-nimble-find-active';
+  function clearMarks() {{
+    var marks = document.querySelectorAll('mark[' + ATTR + ']');
+    for (var i = 0; i < marks.length; i++) {{
+      var m = marks[i];
+      var parent = m.parentNode;
+      if (!parent) continue;
+      parent.replaceChild(document.createTextNode(m.textContent || ''), m);
+      parent.normalize();
+    }}
+    window[STATE_KEY] = {{ marks: [], idx: -1, query: '' }};
+  }}
+  function ensureStyle() {{
+    if (document.getElementById('__nimble-find-style')) return;
+    var s = document.createElement('style');
+    s.id = '__nimble-find-style';
+    s.textContent = 'mark[' + ATTR + ']{{background:#facc15 !important;color:#111 !important;border-radius:2px;padding:0 1px;}}mark[' + ACTIVE_ATTR + '="1"]{{background:#fb923c !important;color:#111 !important;outline:2px solid #fb923c;}}';
+    (document.head || document.documentElement).appendChild(s);
+  }}
+  function activate(state, nextIdx) {{
+    if (!state.marks.length) return;
+    for (var i = 0; i < state.marks.length; i++) {{
+      state.marks[i].removeAttribute(ACTIVE_ATTR);
+    }}
+    var wrapped = ((nextIdx % state.marks.length) + state.marks.length) % state.marks.length;
+    state.idx = wrapped;
+    var el = state.marks[wrapped];
+    el.setAttribute(ACTIVE_ATTR, '1');
+    try {{ el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'smooth' }}); }} catch (_) {{ el.scrollIntoView(); }}
+  }}
+  if (cmd === 'close') {{
+    clearMarks();
+    return;
+  }}
+  if (cmd === 'search') {{
+    clearMarks();
+    if (!q) return;
+    ensureStyle();
+    var needle = q.toLowerCase();
+    var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
+    var nodes = [];
+    var n;
+    while ((n = walker.nextNode())) {{
+      var p = n.parentElement;
+      if (!p) continue;
+      var tag = p.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEXTAREA' || tag === 'INPUT') continue;
+      if (n.nodeValue && n.nodeValue.toLowerCase().indexOf(needle) !== -1) nodes.push(n);
+      if (nodes.length >= 400) break;
+    }}
+    var marks = [];
+    for (var j = 0; j < nodes.length && marks.length < 500; j++) {{
+      var textNode = nodes[j];
+      var text = textNode.nodeValue || '';
+      var lower = text.toLowerCase();
+      var start = 0;
+      var pos = lower.indexOf(needle, start);
+      if (pos === -1) continue;
+      var frag = document.createDocumentFragment();
+      while (pos !== -1 && marks.length < 500) {{
+        if (pos > start) frag.appendChild(document.createTextNode(text.slice(start, pos)));
+        var mark = document.createElement('mark');
+        mark.setAttribute(ATTR, '1');
+        mark.textContent = text.slice(pos, pos + q.length);
+        frag.appendChild(mark);
+        marks.push(mark);
+        start = pos + q.length;
+        pos = lower.indexOf(needle, start);
+      }}
+      if (start < text.length) frag.appendChild(document.createTextNode(text.slice(start)));
+      if (textNode.parentNode) textNode.parentNode.replaceChild(frag, textNode);
+    }}
+    var st = {{ marks: marks, idx: -1, query: q }};
+    window[STATE_KEY] = st;
+    if (marks.length) activate(st, 0);
+    return;
+  }}
+  var cur = window[STATE_KEY];
+  if (!cur || !cur.marks || !cur.marks.length) return;
+  if (cmd === 'next') activate(cur, cur.idx + 1);
+  else if (cmd === 'prev') activate(cur, cur.idx - 1);
+}})({cmd_json}, {query_json});"#
+    )
+}
+
+/// Builds a JS snippet to mute or unmute all `<audio>`/`<video>` elements on a page
+/// (used on macOS WKWebView and as fallback where engine-level tab mute is unavailable).
+pub fn build_media_mute_js(muted: bool) -> String {
+    let flag = if muted { "true" } else { "false" };
+    format!(
+        "(function(m){{window.__nimbleTabMuted=m;document.querySelectorAll('audio,video').forEach(function(el){{try{{el.muted=m;}}catch(_){{}}}});if(!window.__nimbleMuteObs){{window.__nimbleMuteObs=new MutationObserver(function(){{if(window.__nimbleTabMuted){{document.querySelectorAll('audio,video').forEach(function(el){{try{{el.muted=true;}}catch(_){{}}}});}}}});if(document.documentElement)window.__nimbleMuteObs.observe(document.documentElement,{{childList:true,subtree:true}});}}}})({flag});"
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub mod windows {
+    use super::windows_vk_to_key_name;
+    use tauri::{AppHandle, Webview};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, ICoreWebView2_8,
+    };
+    use webview2_com::{AcceleratorKeyPressedEventHandler, FocusChangedEventHandler};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    use windows_core::{BOOL, Interface};
+
+    pub fn raise_webview_to_top(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let mut hwnd = HWND::default();
+            if platform.controller().ParentWindow(&mut hwnd).is_ok() && !hwnd.0.is_null() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        });
+    }
+
+    pub fn lower_webview_to_bottom(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let mut hwnd = HWND::default();
+            if platform.controller().ParentWindow(&mut hwnd).is_ok() && !hwnd.0.is_null() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        });
+    }
+
+    pub fn navigate_back(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                let _ = core.GoBack();
+            }
+        });
+    }
+
+    pub fn navigate_forward(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                let _ = core.GoForward();
+            }
+        });
+    }
+
+    pub fn stop_loading(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                let _ = core.Stop();
+            }
+        });
+    }
+
+    pub fn set_muted(webview: &Webview, muted: bool) {
+        let _ = webview.with_webview(move |platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2()
+                && let Ok(core8) = core.cast::<ICoreWebView2_8>()
+            {
+                let _ = core8.SetIsMuted(muted);
+            }
+        });
+    }
+
+    pub fn sync_back_forward_state(app: &AppHandle, win: &str, tab_id: u64, webview: &Webview) {
+        let app_h = app.clone();
+        let win_l = win.to_string();
+        let _ = webview.with_webview(move |platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                let mut can_back = BOOL::default();
+                let mut can_fwd = BOOL::default();
+                let _ = core.CanGoBack(&mut can_back);
+                let _ = core.CanGoForward(&mut can_fwd);
+                let back = can_back.as_bool();
+                let fwd = can_fwd.as_bool();
+                tauri::async_runtime::spawn(async move {
+                    crate::update_non_linux_back_forward(&app_h, &win_l, tab_id, back, fwd);
+                });
+            }
+        });
+    }
+
+    /// Attaches native Win32 WebView2 focus and accelerator hooks to a content WebView:
+    /// - Clicking/focusing the webpage automatically dismisses any open floating toolbar.
+    /// - Browser shortcuts (`Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+R`, `Ctrl+F`, `F11`,
+    ///   `F12`, `Alt+Left/Right`, `Escape`, BetterMarks, etc.) are intercepted natively
+    ///   and dispatched asynchronously (never re-entrantly blocking WebView2).
+    pub fn attach_content_hooks(app: &AppHandle, win: &str, webview: &Webview) {
+        let app_focus = app.clone();
+        let win_focus = win.to_string();
+        let app_keys = app.clone();
+        let win_keys = win.to_string();
+        let _ = webview.with_webview(move |platform| unsafe {
+            let controller = platform.controller();
+
+            let mut focus_token: i64 = 0;
+            let focus_handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                let app_h = app_focus.clone();
+                let win_l = win_focus.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::dismiss_tools_when_content_focused(&app_h, &win_l);
+                });
+                Ok(())
+            }));
+            let _ = controller.add_GotFocus(&focus_handler, &mut focus_token);
+
+            let mut accel_token: i64 = 0;
+            let accel_handler =
+                AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    if args.KeyEventKind(&mut kind).is_err() {
+                        return Ok(());
+                    }
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    let mut vk: u32 = 0;
+                    if args.VirtualKey(&mut vk).is_err() {
+                        return Ok(());
+                    }
+                    let Some(key_name) = windows_vk_to_key_name(vk) else {
+                        return Ok(());
+                    };
+                    let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                    let shift = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                    let alt = (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
+                    let super_held = (GetKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000) != 0
+                        || (GetKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0;
+
+                    if crate::dispatch_non_linux_content_shortcut(
+                        &app_keys, &win_keys, ctrl, shift, alt, super_held, key_name,
+                    ) {
+                        let _ = args.SetHandled(true);
+                    }
+                    Ok(())
+                }));
+            let _ = controller.add_AcceleratorKeyPressed(&accel_handler, &mut accel_token);
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod macos {
+    use super::{build_media_mute_js, macos_key_to_key_name};
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindowOrderingMode};
+    use objc2_web_kit::WKWebView;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::{AppHandle, Manager, Webview};
+
+    static SHORTCUT_MONITOR_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    pub fn raise_webview_to_top(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let ptr = platform.inner().cast::<NSView>();
+            if let Some(view) = ptr.as_ref()
+                && let Some(superview) = view.superview()
+            {
+                superview.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, None);
+            }
+        });
+    }
+
+    pub fn lower_webview_to_bottom(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let ptr = platform.inner().cast::<NSView>();
+            if let Some(view) = ptr.as_ref()
+                && let Some(superview) = view.superview()
+            {
+                superview.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Below, None);
+            }
+        });
+    }
+
+    pub fn navigate_back(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let ptr = platform.inner().cast::<WKWebView>();
+            if let Some(wk) = ptr.as_ref()
+                && wk.canGoBack()
+            {
+                let _ = wk.goBack();
+            }
+        });
+    }
+
+    pub fn navigate_forward(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let ptr = platform.inner().cast::<WKWebView>();
+            if let Some(wk) = ptr.as_ref()
+                && wk.canGoForward()
+            {
+                let _ = wk.goForward();
+            }
+        });
+    }
+
+    pub fn stop_loading(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let ptr = platform.inner().cast::<WKWebView>();
+            if let Some(wk) = ptr.as_ref() {
+                wk.stopLoading();
+            }
+        });
+    }
+
+    pub fn reload_from_origin(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let ptr = platform.inner().cast::<WKWebView>();
+            if let Some(wk) = ptr.as_ref() {
+                let _ = wk.reloadFromOrigin();
+            }
+        });
+    }
+
+    pub fn set_muted(webview: &Webview, muted: bool) {
+        let _ = webview.eval(build_media_mute_js(muted));
+    }
+
+    pub fn sync_back_forward_state(app: &AppHandle, win: &str, tab_id: u64, webview: &Webview) {
+        let app_h = app.clone();
+        let win_l = win.to_string();
+        let _ = webview.with_webview(move |platform| unsafe {
+            let ptr = platform.inner().cast::<WKWebView>();
+            if let Some(wk) = ptr.as_ref() {
+                let back = wk.canGoBack();
+                let fwd = wk.canGoForward();
+                tauri::async_runtime::spawn(async move {
+                    crate::update_non_linux_back_forward(&app_h, &win_l, tab_id, back, fwd);
+                });
+            }
+        });
+    }
+
+    /// Installs a single process-wide AppKit local `KeyDown` monitor so browser shortcuts
+    /// (`Cmd+L`, `Cmd+T`, `Cmd+W`, `Cmd+R`, `Cmd+F`, `Cmd+Shift+B/S/A`, `Escape`, etc.)
+    /// work identically across both content `WKWebView`s and the shell.
+    pub fn ensure_shortcut_monitor(app: &AppHandle) {
+        if SHORTCUT_MONITOR_INSTALLED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let app_h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+                let event = unsafe { event_ptr.as_ref() };
+                if event.isARepeat() {
+                    return event_ptr.as_ptr();
+                }
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return event_ptr.as_ptr();
+                };
+                let Some(ns_win) = event.window(mtm) else {
+                    return event_ptr.as_ptr();
+                };
+                let target_ptr =
+                    (&*ns_win as *const objc2_app_kit::NSWindow).cast::<std::ffi::c_void>();
+                let mut matched_win: Option<String> = None;
+                for (label, window) in app_h.windows() {
+                    if let Ok(raw) = window.ns_window()
+                        && raw == target_ptr
+                    {
+                        matched_win = Some(label);
+                        break;
+                    }
+                }
+                let Some(win_label) = matched_win else {
+                    return event_ptr.as_ptr();
+                };
+                let flags = event.modifierFlags();
+                let cmd = flags.contains(NSEventModifierFlags::Command);
+                let ctrl = flags.contains(NSEventModifierFlags::Control);
+                let shift = flags.contains(NSEventModifierFlags::Shift);
+                let alt = flags.contains(NSEventModifierFlags::Option);
+                let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
+                let Some(key_name) = macos_key_to_key_name(event.keyCode(), chars.as_deref())
+                else {
+                    return event_ptr.as_ptr();
+                };
+
+                // Map macOS Command (`⌘`) onto Nimble's primary modifier slot (`ctrl_held`)
+                // without hijacking macOS Ctrl+A/E/K text-editing combos.
+                if crate::dispatch_non_linux_content_shortcut(
+                    &app_h,
+                    &win_label,
+                    cmd && !ctrl,
+                    shift,
+                    alt,
+                    false,
+                    &key_name,
+                ) {
+                    return std::ptr::null_mut();
+                }
+                event_ptr.as_ptr()
+            });
+            unsafe {
+                let monitor = NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::KeyDown,
+                    &block,
+                );
+                // Keep the process-wide monitor alive for the lifetime of the application.
+                std::mem::forget(monitor);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{ActiveOverlay, ViewportMetrics, compute_content_rect};
+    use crate::tab_layout::{SplitView, TabUi};
+    use crate::{ShellPage, TabSummary};
+
+    fn base_web_snapshot() -> ShellSnapshot {
+        let mut snap = crate::tests::sample_shell_snapshot_for_platform_tests();
+        snap.is_new_tab = false;
+        snap.active_page = ShellPage::Web;
+        snap.viewport = ViewportMetrics {
+            width: 1280.0,
+            height: 800.0,
+            scale_factor: 1.0,
+        };
+        snap.content_rect = compute_content_rect(1280.0, 800.0);
+        snap.tabs = vec![TabSummary {
+            pinned: false,
+            muted: false,
+            site_muted: false,
+            committed_url: Some("https://example.com".into()),
+            id: 1,
+            title: "Example".into(),
+            url: "https://example.com".into(),
+            page_kind: "web".into(),
+            favicon_data_url: None,
+            is_loading: false,
+            is_unloaded: false,
+        }];
+        snap.active_tab = 1;
+        snap
+    }
+
+    #[test]
+    fn floating_window_size_clamps_for_hidpi_laptops() {
+        // 1920x1080 @ 150% DPI = 1280x720 logical: must fit cleanly inside screen
+        let laptop = compute_floating_window_size(1280.0, 720.0);
+        assert!(laptop.width <= 1280.0 && laptop.width >= MIN_WINDOW_WIDTH);
+        assert!(laptop.height < 720.0 && laptop.height >= MIN_WINDOW_HEIGHT);
+
+        // Large 2560x1440 monitor keeps comfortable default 1280x800 floating window
+        let desktop = compute_floating_window_size(2560.0, 1440.0);
+        assert_eq!(desktop.width, INITIAL_WINDOW_WIDTH);
+        assert_eq!(desktop.height, INITIAL_WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn non_linux_chrome_mode_eliminates_click_conflicts_on_windows_and_macos() {
+        let mut snap = base_web_snapshot();
+
+        // Normal web browsing: chrome sits BELOW content so clicks go straight to webpage & tab bar
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::BelowContent
+        );
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, false),
+            NonLinuxChromeMode::BelowContent
+        );
+
+        // Windows toolbar only -> compact top strip keeping lower webpage live & clickable
+        snap.tools_visible = true;
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::AboveTopStrip {
+                height: WINDOWS_TOOLBAR_STRIP_HEIGHT
+            }
+        );
+        // Windows toolbar + suggestions -> taller strip still leaving bottom live
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, true, true),
+            NonLinuxChromeMode::AboveTopStrip {
+                height: WINDOWS_SUGGESTIONS_STRIP_HEIGHT
+            }
+        );
+        // macOS translucent toolbar -> full viewport above content (live page shines through)
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, false),
+            NonLinuxChromeMode::AboveFullViewport
+        );
+
+        // Opening BetterMarks or any popup -> full viewport above content on both OSes
+        snap.tools_visible = false;
+        snap.tab_ui = Some(TabUi::Extension);
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::AboveFullViewport
+        );
+        snap.tab_ui = None;
+        snap.active_overlay = Some(ActiveOverlay::Menu);
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::AboveFullViewport
+        );
+
+        // Find-in-page only on Windows -> compact 116px strip so matches remain visible
+        snap.active_overlay = None;
+        snap.find_in_page.visible = true;
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::AboveTopStrip {
+                height: WINDOWS_FIND_BAR_STRIP_HEIGHT
+            }
+        );
+
+        // Split view with one web tab and one new-tab stays BelowContent when no overlay open
+        snap.find_in_page.visible = false;
+        snap.active_page = ShellPage::NewTab;
+        snap.split_view = Some(SplitView {
+            left: 1,
+            right: 2,
+            ratio: 0.5,
+        });
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::BelowContent
+        );
+    }
+
+    #[test]
+    fn key_mappers_translate_common_shortcuts() {
+        assert_eq!(windows_vk_to_key_name(0x4C), Some("l"));
+        assert_eq!(windows_vk_to_key_name(0x1B), Some("Escape"));
+        assert_eq!(windows_vk_to_key_name(0x7B), Some("F12"));
+        assert_eq!(windows_vk_to_key_name(0xBF), Some("slash"));
+        assert_eq!(macos_key_to_key_name(53, None).as_deref(), Some("Escape"));
+        assert_eq!(macos_key_to_key_name(37, Some("l")).as_deref(), Some("l"));
+        assert_eq!(
+            macos_key_to_key_name(44, Some("/")).as_deref(),
+            Some("slash")
+        );
+    }
+
+    #[test]
+    fn find_in_page_js_safely_escapes_special_characters() {
+        let js = build_find_in_page_js("search", Some("a\"b'c\n</script>"));
+        assert!(js.contains("\"search\""));
+        assert!(js.contains("\\\"b'c\\n</script>"));
+    }
+}
