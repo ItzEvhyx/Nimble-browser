@@ -1437,10 +1437,10 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
         && snapshot.visible_split().is_none();
 
     for tab in &snapshot.tabs {
-        if hide_all_content || !visible_ids.contains(&tab.id) {
-            if let Some(view) = app.get_webview(&content_label(tab.id)) {
-                let _ = view.hide();
-            }
+        if (hide_all_content || !visible_ids.contains(&tab.id))
+            && let Some(view) = app.get_webview(&content_label(tab.id))
+        {
+            let _ = view.hide();
         }
     }
 
