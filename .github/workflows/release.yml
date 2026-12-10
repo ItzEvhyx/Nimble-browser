@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag label (defaults to Cargo.toml version)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Nimble (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform: linux
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            platform: linux
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform: macos
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            platform: macos
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform: windows
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Node dependencies and run frontend tests
+        run: |
+          npm ci
+          npm test
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            echo "version=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=v$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Nimble binary (Linux & Windows)
+        if: matrix.platform != 'macos'
+        run: npm run tauri -- build --no-bundle --target ${{ matrix.target }}
+
+      - name: Build Nimble app bundle (macOS)
+        if: matrix.platform == 'macos'
+        run: npm run tauri -- build --bundles app --target ${{ matrix.target }}
+
+      - name: Package Linux archive
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          mkdir -p dist-release stage/icons
+          cp "src-tauri/target/${{ matrix.target }}/release/nimble" stage/nimble
+          chmod +x stage/nimble
+          cp src-tauri/icons/32x32.png stage/icons/32x32.png
+          cp src-tauri/icons/64x64.png stage/icons/64x64.png
+          cp src-tauri/icons/128x128.png stage/icons/128x128.png
+          cp src-tauri/icons/128x128@2x.png stage/icons/256x256.png
+          cp src-tauri/icons/icon.png stage/icons/512x512.png
+          cp src/assets/brand/nimble-app-icon.svg stage/icons/nimble.svg
+          cp packaging/nimble.desktop stage/nimble.desktop
+          ARCHIVE="nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+          tar czf "dist-release/${ARCHIVE}" -C stage .
+          (cd dist-release && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          cat "dist-release/${ARCHIVE}.sha256"
+
+      - name: Package macOS archive
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          ARCHIVE="nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+          tar czf "dist-release/${ARCHIVE}" -C "${APP_DIR}" Nimble.app
+          (cd dist-release && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          cat "dist-release/${ARCHIVE}.sha256"
+
+      - name: Package Windows archive
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist-release -Force | Out-Null
+          $Bin = "src-tauri/target/${{ matrix.target }}/release/nimble.exe"
+          $Archive = "dist-release/nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path $Bin -DestinationPath $Archive -Force
+          $Hash = (Get-FileHash -Path $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Hash  $(Split-Path -Leaf $Archive)" | Out-File -FilePath "$Archive.sha256" -Encoding ascii
+          Get-Content "$Archive.sha256"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist-release/*
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Detect prerelease status
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          git tag -l --format='%(contents)' "${TAG}" > release-body.md
+          ls -lhR artifacts/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Nimble ${{ github.ref_name }}"
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          body_path: release-body.md
+          generate_release_notes: true
+          files: |
+            artifacts/*
