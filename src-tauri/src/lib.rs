@@ -8035,6 +8035,7 @@ fn create_content_with_session(
         let active_dl_map: std::sync::Arc<Mutex<HashMap<String, (u64, PathBuf)>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
 
+        #[allow(unused_mut)]
         let mut builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
             .data_directory(profile.to_path_buf())
             .incognito(private_mode)
@@ -8189,7 +8190,9 @@ fn create_content_with_session(
                             store.start_download(filename, url_str.clone(), Some(dest_str), None)
                         })
                     };
-                    if let Ok(mut map) = active_dl_map.lock() {
+                    if let Some(dl_id) = dl_id
+                        && let Ok(mut map) = active_dl_map.lock()
+                    {
                         map.insert(url_str, (dl_id, candidate));
                     }
                     let app_h = app_dl.clone();
@@ -8802,44 +8805,13 @@ fn attach_browser_window_chrome(
     let topbar_label = topbar_label_for_window(win);
     #[cfg(not(target_os = "linux"))]
     let topbar_builder = {
-        let app_drop = app.clone();
-        let win_drop = win.to_string();
-        let topbar_target = topbar_label.clone();
         let profile_dir = app.state::<ShellState>().profile_dir.clone();
+        #[allow(unused_mut)]
         let mut builder = WebviewBuilder::new(&topbar_label, WebviewUrl::App("index.html".into()))
             .data_directory(profile_dir)
             .transparent(true)
             .zoom_hotkeys_enabled(false)
-            .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)))
-            .on_drag_drop_event(move |_wv, event| match event {
-                tauri::DragDropEvent::Enter { .. } => {
-                    let _ = app_drop.emit_to(
-                        &topbar_target,
-                        "shell:file-drop-preview",
-                        tab_drag::FileDropPreviewEvent { active: true },
-                    );
-                }
-                tauri::DragDropEvent::Leave => {
-                    let _ = app_drop.emit_to(
-                        &topbar_target,
-                        "shell:file-drop-preview",
-                        tab_drag::FileDropPreviewEvent { active: false },
-                    );
-                }
-                tauri::DragDropEvent::Drop { paths, .. } => {
-                    let _ = app_drop.emit_to(
-                        &topbar_target,
-                        "shell:file-drop-preview",
-                        tab_drag::FileDropPreviewEvent { active: false },
-                    );
-                    let app_h = app_drop.clone();
-                    let win_l = win_drop.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let _ = open_dropped_local_files(&app_h, &win_l, paths);
-                    });
-                }
-                _ => {}
-            });
+            .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)));
         #[cfg(target_os = "macos")]
         {
             builder = builder.accept_first_mouse(true);
@@ -8871,6 +8843,47 @@ fn attach_browser_window_chrome(
             LogicalSize::new(chrome_surface.width, chrome_surface.height),
         )
         .map_err(|err| format!("failed to attach shell webview `{topbar_label}`: {err}"))?;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let app_drop = app.clone();
+        let win_drop = win.to_string();
+        let topbar_target = topbar_label.clone();
+        topbar.on_webview_event(move |event| {
+            if let tauri::WebviewEvent::DragDrop(drag_event) = event {
+                match drag_event {
+                    tauri::DragDropEvent::Enter { .. } => {
+                        let _ = app_drop.emit_to(
+                            &topbar_target,
+                            "shell:file-drop-preview",
+                            tab_drag::FileDropPreviewEvent { active: true },
+                        );
+                    }
+                    tauri::DragDropEvent::Leave => {
+                        let _ = app_drop.emit_to(
+                            &topbar_target,
+                            "shell:file-drop-preview",
+                            tab_drag::FileDropPreviewEvent { active: false },
+                        );
+                    }
+                    tauri::DragDropEvent::Drop { paths, .. } => {
+                        let _ = app_drop.emit_to(
+                            &topbar_target,
+                            "shell:file-drop-preview",
+                            tab_drag::FileDropPreviewEvent { active: false },
+                        );
+                        let app_h = app_drop.clone();
+                        let win_l = win_drop.clone();
+                        let dropped = paths.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = open_dropped_local_files(&app_h, &win_l, dropped);
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
 
     #[cfg(target_os = "linux")]
     {

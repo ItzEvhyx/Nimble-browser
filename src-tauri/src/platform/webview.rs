@@ -667,7 +667,7 @@ pub mod macos {
                 let mut matched_win: Option<String> = None;
                 for (label, window) in app_h.windows() {
                     if let Ok(raw) = window.ns_window()
-                        && raw == target_ptr
+                        && raw.cast_const() == target_ptr
                     {
                         matched_win = Some(label);
                         break;
