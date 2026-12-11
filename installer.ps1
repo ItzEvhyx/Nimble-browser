@@ -11,6 +11,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    # Ignore when SecurityProtocol is managed by the runtime.
+}
 
 $Repo = "ItzEvhyx/Nimble-browser"
 $FallbackVersion = "v0.1.0-beta.2"
@@ -74,20 +80,82 @@ function Get-TargetRelease {
     return $null
 }
 
-function Verify-DownloadSha256 {
-    param([string]$FilePath, [string]$ShaUrl)
-    if (-not $ShaUrl) { return }
+function Get-ExpectedSha256 {
+    param([string]$ShaUrl)
+    if (-not $ShaUrl) { return "" }
+    $Client = $null
     try {
-        $ShaText = (Invoke-RestMethod -Uri $ShaUrl -Headers @{ "User-Agent" = "nimble-installer" }).ToString().Trim()
-        $Expected = ($ShaText -split '\s+')[0].ToLowerInvariant()
-        $Actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($Expected -and ($Expected -ne $Actual)) {
-            throw "Checksum mismatch! Expected $Expected, got $Actual."
+        $Client = New-Object System.Net.WebClient
+        $Client.Headers.Add("User-Agent", "nimble-installer")
+        $ShaText = $Client.DownloadString($ShaUrl)
+        if ($ShaText) {
+            $Candidate = ($ShaText.Trim() -split '\s+')[0].ToLowerInvariant()
+            if ($Candidate -match '^[0-9a-f]{64}$') {
+                return $Candidate
+            }
         }
     } catch {
-        if ($_.Exception.Message -like "Checksum mismatch*") {
-            throw
+        # Best-effort checksum lookup; fall back to Invoke-WebRequest below.
+    } finally {
+        if ($Client) { $Client.Dispose() }
+    }
+    try {
+        $Resp = Invoke-WebRequest -Uri $ShaUrl -Headers @{ "User-Agent" = "nimble-installer" } -UseBasicParsing
+        $Content = $Resp.Content
+        if ($Content -is [byte[]]) {
+            $Content = [System.Text.Encoding]::UTF8.GetString($Content)
         }
+        if ($Content) {
+            $Candidate = ($Content.ToString().Trim() -split '\s+')[0].ToLowerInvariant()
+            if ($Candidate -match '^[0-9a-f]{64}$') {
+                return $Candidate
+            }
+        }
+    } catch {
+        # Ignore if checksum asset is unavailable.
+    }
+    return ""
+}
+
+function Test-ZipHeader {
+    param([string]$FilePath)
+    if (-not (Test-Path $FilePath)) { return $false }
+    $Stream = $null
+    try {
+        $Stream = [System.IO.File]::OpenRead($FilePath)
+        if ($Stream.Length -lt 4) { return $false }
+        $Buf = New-Object byte[] 2
+        $Read = $Stream.Read($Buf, 0, 2)
+        return ($Read -eq 2 -and $Buf[0] -eq 0x50 -and $Buf[1] -eq 0x4B)
+    } catch {
+        return $false
+    } finally {
+        if ($Stream) { $Stream.Dispose() }
+    }
+}
+
+function Download-FileReliable {
+    param([string]$Url, [string]$OutFile)
+    if (Test-Path $OutFile) {
+        Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+    }
+    $CurlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    if ($CurlCmd) {
+        & $CurlCmd.Source -fsSL --retry 3 --retry-delay 2 -A "nimble-installer" -o $OutFile $Url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $OutFile)) {
+            return
+        }
+        if (Test-Path $OutFile) {
+            Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $Client = $null
+    try {
+        $Client = New-Object System.Net.WebClient
+        $Client.Headers.Add("User-Agent", "nimble-installer")
+        $Client.DownloadFile($Url, $OutFile)
+    } finally {
+        if ($Client) { $Client.Dispose() }
     }
 }
 
@@ -150,9 +218,13 @@ $Tag = if ($Version) { $Version } elseif ($Release -and $Release.tag_name) { $Re
 
 $AssetUrl = ""
 $ShaUrl = ""
+$ExpectedSize = 0
 if ($Release -and $Release.assets) {
     $ArchiveAsset = $Release.assets | Where-Object { $_.name -like "nimble-*$AssetTarget.zip" -and $_.name -notlike "*.sha256" } | Select-Object -First 1
-    if ($ArchiveAsset) { $AssetUrl = $ArchiveAsset.browser_download_url }
+    if ($ArchiveAsset) {
+        $AssetUrl = $ArchiveAsset.browser_download_url
+        if ($ArchiveAsset.size) { $ExpectedSize = [int64]$ArchiveAsset.size }
+    }
     $ShaAsset = $Release.assets | Where-Object { $_.name -like "nimble-*$AssetTarget.zip.sha256" } | Select-Object -First 1
     if ($ShaAsset) { $ShaUrl = $ShaAsset.browser_download_url }
 }
@@ -167,9 +239,42 @@ New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
 try {
     $ZipPath = Join-Path $TmpDir "nimble.zip"
+    $ExpectedSha = Get-ExpectedSha256 -ShaUrl $ShaUrl
+    $MaxAttempts = 3
+    $DownloadVerified = $false
+    $LastError = ""
+
     Write-Host "Downloading Nimble $Tag ($AssetTarget)..."
-    Invoke-WebRequest -Uri $AssetUrl -OutFile $ZipPath -UseBasicParsing
-    Verify-DownloadSha256 -FilePath $ZipPath -ShaUrl $ShaUrl
+    for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+        try {
+            Download-FileReliable -Url $AssetUrl -OutFile $ZipPath
+            $ActualSize = if (Test-Path $ZipPath) { (Get-Item -Path $ZipPath).Length } else { 0 }
+            if ($ExpectedSize -gt 0 -and $ActualSize -ne $ExpectedSize) {
+                $LastError = "Downloaded archive size mismatch (expected $ExpectedSize bytes, got $ActualSize bytes)."
+            } elseif (-not (Test-ZipHeader -FilePath $ZipPath)) {
+                $LastError = "Downloaded file is not a valid ZIP archive ($ActualSize bytes)."
+            } else {
+                $ActualSha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ExpectedSha -and ($ExpectedSha -ne $ActualSha)) {
+                    $LastError = "Checksum mismatch! Expected $ExpectedSha, got $ActualSha ($ActualSize bytes)."
+                } else {
+                    $DownloadVerified = $true
+                    break
+                }
+            }
+        } catch {
+            $LastError = $_.Exception.Message
+        }
+
+        if ($Attempt -lt $MaxAttempts) {
+            Write-Host "Download attempt $Attempt failed ($LastError) Retrying..." -ForegroundColor Yellow
+            Start-Sleep -Seconds ($Attempt * 2)
+        }
+    }
+
+    if (-not $DownloadVerified) {
+        throw $LastError
+    }
 
     $ExtractDir = Join-Path $TmpDir "extract"
     Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
