@@ -5,6 +5,7 @@ import {
   buildFloatingModeCheatSheet,
   formatShortcutDisplay,
   getEffectiveShortcut,
+  getFloatingControlsShortcutDisplay,
 } from "./shortcuts";
 import type {
   DefaultBrowserStatus,
@@ -45,6 +46,10 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
   const closeSetupGuideBtn = document.getElementById("btn-close-setup-guide") as HTMLButtonElement;
   const guideDoneBtn = document.getElementById("btn-guide-done") as HTMLButtonElement;
   const guideKbdAddressEl = document.getElementById("guide-kbd-address") as HTMLElement;
+  const guideKbdFloatingEl = document.getElementById("guide-kbd-floating") as HTMLElement | null;
+  const guideKbdFloatingInlineEl = document.getElementById(
+    "guide-kbd-floating-inline",
+  ) as HTMLElement | null;
   const guideShortcutsGrid = document.getElementById("setup-guide-shortcuts-grid") as HTMLElement;
   const guideDefaultCard = document.getElementById("setup-guide-default-card") as HTMLElement;
   const guideDefaultDesc = document.getElementById("setup-guide-default-desc") as HTMLElement;
@@ -309,10 +314,17 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
   function renderSetupGuideContent(): void {
     const os = options.platform().os;
     const customShortcuts = options.state()?.preferences.customShortcuts;
+    const floatingCombo = getFloatingControlsShortcutDisplay(os);
     guideKbdAddressEl.textContent = formatShortcutDisplay(
-      getEffectiveShortcut(customShortcuts, "focus-address-bar"),
+      getEffectiveShortcut(customShortcuts, "focus-address-bar", os),
       os,
     );
+    if (guideKbdFloatingEl) {
+      guideKbdFloatingEl.textContent = floatingCombo;
+    }
+    if (guideKbdFloatingInlineEl) {
+      guideKbdFloatingInlineEl.textContent = floatingCombo;
+    }
 
     const groups = buildFloatingModeCheatSheet(customShortcuts, os);
     guideShortcutsGrid.replaceChildren();

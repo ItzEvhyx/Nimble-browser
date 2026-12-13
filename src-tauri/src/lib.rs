@@ -416,7 +416,6 @@ fn handle_ctrl_scroll_zoom(
 
 #[cfg(target_os = "linux")]
 const SUPER_DOUBLE_TAP: Duration = Duration::from_millis(400);
-const SLASH_DOUBLE_TAP: Duration = Duration::from_millis(350);
 
 #[cfg(target_os = "linux")]
 struct ResponsiveStage {
@@ -772,8 +771,6 @@ struct ShellInner {
     pending_save_password_prompt: Option<PendingSavePasswordPrompt>,
     pending_close_prompt: Option<CloseWindowPrompt>,
     close_confirmed: bool,
-    #[allow(dead_code)]
-    last_slash_tap: Option<Instant>,
     #[allow(dead_code)]
     chrome_scale: f64,
     banner_height: f64,
@@ -1658,13 +1655,34 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     }
 }
 
-/// Handles a verified `//` double-slash trigger from any content webpage (Windows WebView2,
-/// macOS WKWebView, or Linux WebKit2GTK) across all 6 layouts:
+/// Returns `true` when the key combination matches Nimble's floating browser controls shortcut:
+/// - Windows & Linux: `Alt+S`
+/// - macOS: `Cmd+S` (passed via `ctrl_held` because AppKit maps `⌘` onto the primary modifier slot)
+pub(crate) fn is_floating_controls_shortcut_for_os(
+    is_macos: bool,
+    ctrl_held: bool,
+    shift_held: bool,
+    alt_held: bool,
+    super_held: bool,
+    key_str: &str,
+) -> bool {
+    if !key_str.eq_ignore_ascii_case("s") || shift_held || super_held {
+        return false;
+    }
+    if is_macos {
+        ctrl_held && !alt_held
+    } else {
+        alt_held && !ctrl_held
+    }
+}
+
+/// Handles the floating browser controls shortcut (`Alt+S` on Windows/Linux, `Cmd+S` on macOS)
+/// across all 6 layouts:
 /// - In Nimble Floating (or fullscreen/app mode): reveals floating browser controls & focuses
 ///   the address bar (or dismisses floating tools if already open).
 /// - In docked layouts (Compact, Utility, Workspace, Centered, Classic): focuses & selects the
 ///   address bar, matching `src/main.ts` 1:1.
-pub(crate) fn trigger_content_double_slash(app: &AppHandle, win: &str) {
+pub(crate) fn trigger_floating_controls_shortcut(app: &AppHandle, win: &str) {
     let state = app.state::<ShellState>();
     let action = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
@@ -1725,15 +1743,7 @@ pub(crate) fn dismiss_tools_when_content_focused(app: &AppHandle, win: &str) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn reset_non_linux_slash_tap(app: &AppHandle, win: &str) {
-    let state = app.state::<ShellState>();
-    let mut browser = state.browser.lock().expect("shell state lock poisoned");
-    if let Some(inner) = browser.windows.get_mut(win) {
-        inner.last_slash_tap = None;
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_non_linux_content_shortcut(
     app: &AppHandle,
     win: &str,
@@ -1742,6 +1752,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
     alt_held: bool,
     super_held: bool,
     key_str: &str,
+    is_repeat: bool,
 ) -> bool {
     let state = app.state::<ShellState>();
     let (
@@ -1844,52 +1855,24 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         return false;
     }
 
-    // Fallback double-tap `/` handler (primary detection runs in the DocumentStart capture script
-    // with full DOM input awareness & single-`/` site search deferral).
-    if !ctrl_held
-        && !shift_held
-        && !alt_held
-        && !super_held
-        && key_str == "slash"
-        && !(cfg!(target_os = "macos") && active_is_internal)
-    {
-        let should_focus = {
-            let mut browser = state.browser.lock().expect("shell state lock poisoned");
-            if let Some(inner) = browser.windows.get_mut(win) {
-                if !has_dismissable_floating_tools(&inner.snapshot) {
-                    if inner
-                        .last_slash_tap
-                        .take()
-                        .is_some_and(|tap| tap.elapsed() <= SLASH_DOUBLE_TAP)
-                    {
-                        true
-                    } else {
-                        inner.last_slash_tap = Some(Instant::now());
-                        false
-                    }
-                } else {
-                    inner.last_slash_tap = None;
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if should_focus {
+    // Floating browser controls shortcut (`Alt+S` on Windows, `Cmd+S` on macOS).
+    // Checked before `save-page-as` so macOS `Cmd+S` reliably toggles floating controls.
+    if is_floating_controls_shortcut_for_os(
+        cfg!(target_os = "macos"),
+        ctrl_held,
+        shift_held,
+        alt_held,
+        super_held,
+        key_str,
+    ) {
+        if !is_repeat {
             let app_h = app.clone();
             let w = win.to_string();
             tauri::async_runtime::spawn(async move {
-                trigger_content_double_slash(&app_h, &w);
+                trigger_floating_controls_shortcut(&app_h, &w);
             });
-            return true;
         }
-        return false;
-    }
-    {
-        let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        if let Some(inner) = browser.windows.get_mut(win) {
-            inner.last_slash_tap = None;
-        }
+        return true;
     }
 
     // Back / Forward navigation (Alt+Left/Right on Windows, Cmd+[/] on macOS)
@@ -5833,54 +5816,6 @@ fn nimble_auth_user_script() -> webkit2gtk::UserScript {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_slash_nonce() -> &'static str {
-    static NONCE: OnceLock<String> = OnceLock::new();
-    NONCE.get_or_init(platform::webview::generate_content_slash_nonce)
-}
-
-#[cfg(target_os = "linux")]
-fn nimble_slash_user_script() -> webkit2gtk::UserScript {
-    let source = platform::webview::build_double_slash_content_script(
-        linux_slash_nonce(),
-        platform::webview::SlashTransport::WebKitMessageHandler,
-    );
-    webkit2gtk::UserScript::new(
-        &source,
-        webkit2gtk::UserContentInjectedFrames::AllFrames,
-        webkit2gtk::UserScriptInjectionTime::Start,
-        &[],
-        &[],
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn attach_slash_handler_to_manager(
-    app: &AppHandle,
-    win: &str,
-    manager: &webkit2gtk::UserContentManager,
-) {
-    use webkit2gtk::UserContentManagerExt;
-
-    if manager.register_script_message_handler("nimbleSlash") {
-        manager.add_script(&nimble_slash_user_script());
-        let app_slash = app.clone();
-        let win_slash = win.to_string();
-        manager.connect_script_message_received(Some("nimbleSlash"), move |_mgr, js_result| {
-            let Some(val) = js_result.js_value() else {
-                return;
-            };
-            if val.to_string() == linux_slash_nonce() {
-                let app_h = app_slash.clone();
-                let win_l = win_slash.clone();
-                glib::idle_add_local_once(move || {
-                    trigger_content_double_slash(&app_h, &win_l);
-                });
-            }
-        });
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn create_tab_user_content_manager(
     app: &AppHandle,
     win: &str,
@@ -5903,7 +5838,6 @@ fn create_tab_user_content_manager(
     };
 
     attach_spellcheck_handler_to_manager(app, win, id, &manager, &prefs);
-    attach_slash_handler_to_manager(app, win, &manager);
 
     if !is_private_win && manager.register_script_message_handler("nimbleAuth") {
         let auth_script = nimble_auth_user_script();
@@ -6064,7 +5998,6 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
             prefs.spellcheck_enabled,
             &prefs.default_font_family,
         ));
-        manager.add_script(&nimble_slash_user_script());
     }
 }
 
@@ -6733,7 +6666,6 @@ fn attach_webkit_policy_and_new_window(
                 &config,
             );
         }
-        attach_slash_handler_to_manager(&app_for_create, &win_for_create, &child_ucm);
         let child_wv = webkit2gtk::WebView::builder()
             .related_view(opener_wv)
             .user_content_manager(&child_ucm)
@@ -8727,15 +8659,6 @@ fn create_content_with_session(
         let active_dl_map: std::sync::Arc<Mutex<HashMap<String, (u64, PathBuf)>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
 
-        let slash_nonce = platform::webview::generate_content_slash_nonce();
-        let slash_transport = if cfg!(target_os = "windows") {
-            platform::webview::SlashTransport::WindowsWebMessage
-        } else {
-            platform::webview::SlashTransport::WebKitMessageHandler
-        };
-        let slash_init_script =
-            platform::webview::build_double_slash_content_script(&slash_nonce, slash_transport);
-
         #[allow(unused_mut)]
         let mut builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
             .data_directory(profile.to_path_buf())
@@ -8743,7 +8666,6 @@ fn create_content_with_session(
             .devtools(true)
             .zoom_hotkeys_enabled(false)
             .focused(false)
-            .initialization_script_for_all_frames(slash_init_script)
             .on_navigation(is_allowed_content_navigation)
             .on_page_load(move |webview, payload| {
                 let page_url = payload.url().clone();
@@ -8975,9 +8897,7 @@ fn create_content_with_session(
             .map_err(|error| format!("failed to create tab: {error}"))?;
 
         #[cfg(target_os = "windows")]
-        platform::webview::windows::attach_content_hooks(app, win, &view, slash_nonce);
-        #[cfg(target_os = "macos")]
-        platform::webview::macos::attach_content_hooks(app, win, &view, slash_nonce);
+        platform::webview::windows::attach_content_hooks(app, win, &view);
 
         tab_actions::apply_tab_mute(app, win, id, Some(url.as_str()));
 
@@ -10345,7 +10265,6 @@ fn open_browser_window(
             pending_save_password_prompt: None,
             pending_close_prompt: None,
             close_confirmed: false,
-            last_slash_tap: None,
             chrome_scale: 1.0,
             banner_height: 0.0,
         };
@@ -13449,7 +13368,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
     };
     let last_super_tap = Rc::new(Cell::new(None::<Instant>));
     let super_pressed = Rc::new(Cell::new(false));
-    let last_slash_tap = Rc::new(Cell::new(None::<Instant>));
+    let floating_shortcut_held = Rc::new(Cell::new(false));
     let controller = gtk::EventControllerKey::new(&gtk_window);
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let app_handle = app.clone();
@@ -13458,7 +13377,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
     controller.connect_key_pressed({
         let last_super_tap = Rc::clone(&last_super_tap);
         let super_pressed = Rc::clone(&super_pressed);
-        let last_slash_tap = Rc::clone(&last_slash_tap);
+        let floating_shortcut_held = Rc::clone(&floating_shortcut_held);
         let w = win_label.clone();
         let gtk_window = gtk_window_for_keys;
         move |_, keyval, _keycode, state| {
@@ -13468,7 +13387,6 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 if mods.is_empty() {
                     super_pressed.set(true);
                 }
-                last_slash_tap.set(None);
                 return false;
             }
             super_pressed.set(false);
@@ -13625,43 +13543,16 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             }
 
             let inspector_focused = is_inspector_focused(&gtk_window, &w);
-            if mods.is_empty() && key == keys::slash && !inspector_focused {
-                // Normal web pages handle `//` inside the DocumentStart capture-phase script
-                // (with full DOM input awareness & single-`/` site search-bar deferral), and
-                // internal shell pages handle `//` in `src/main.ts`. Only use GTK capture as
-                // a fallback when Shields has disabled JavaScript on the focused web tab.
-                let needs_gtk_slash_fallback = !is_shell_focused(&gtk_window, &w) && {
-                    let state = app_handle.state::<ShellState>();
-                    let browser = state.browser.lock().expect("shell state lock poisoned");
-                    browser.windows.get(&w).is_some_and(|inner| {
-                        matches!(inner.snapshot.active_page, ShellPage::Web) && {
-                            let host = host_from_url(&inner.snapshot.navigation.url);
-                            browser
-                                .shields
-                                .effective_for_host(host.as_deref())
-                                .block_scripts
-                        }
-                    })
-                };
-                if needs_gtk_slash_fallback {
-                    if last_slash_tap
-                        .take()
-                        .is_some_and(|tap| tap.elapsed() <= SLASH_DOUBLE_TAP)
-                    {
-                        let app_for_focus = app_handle.clone();
-                        let w_for_focus = w.clone();
-                        glib::idle_add_local_once(move || {
-                            trigger_content_double_slash(&app_for_focus, &w_for_focus);
-                        });
-                        return true;
-                    }
-                    last_slash_tap.set(Some(Instant::now()));
-                } else {
-                    last_slash_tap.set(None);
+            if !inspector_focused
+                && is_floating_controls_shortcut_for_os(
+                    false, ctrl_held, shift_held, alt_held, super_held, key_str,
+                )
+            {
+                if !floating_shortcut_held.replace(true) {
+                    trigger_floating_controls_shortcut(&app_handle, &w);
                 }
-                return false;
+                return true;
             }
-            last_slash_tap.set(None);
 
             if matches_action("focus-address-bar") {
                 focus_address_bar(&app_handle, &w);
@@ -13868,11 +13759,14 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
     controller.connect_key_released({
         let last_super_tap = Rc::clone(&last_super_tap);
         let super_pressed = Rc::clone(&super_pressed);
+        let floating_shortcut_held = Rc::clone(&floating_shortcut_held);
         let w = win_label;
         move |_, keyval, _keycode, _| {
-            if matches!(Key::from(keyval), keys::Super_L | keys::Super_R)
-                && super_pressed.replace(false)
-            {
+            let released = Key::from(keyval);
+            if matches!(released, keys::s | keys::S | keys::Alt_L | keys::Alt_R) {
+                floating_shortcut_held.set(false);
+            }
+            if matches!(released, keys::Super_L | keys::Super_R) && super_pressed.replace(false) {
                 if last_super_tap
                     .take()
                     .is_some_and(|tap| tap.elapsed() <= SUPER_DOUBLE_TAP)
@@ -13887,7 +13781,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
     gtk_window.connect_focus_out_event(move |_, _| {
         super_pressed.set(false);
         last_super_tap.set(None);
-        last_slash_tap.set(None);
+        floating_shortcut_held.set(false);
         glib::Propagation::Proceed
     });
     gtk_window.connect_destroy(move |_| controller.reset());
@@ -19797,7 +19691,6 @@ pub fn run() {
                     pending_save_password_prompt: None,
             pending_close_prompt: None,
             close_confirmed: false,
-            last_slash_tap: None,
             chrome_scale: 1.0,
             banner_height: 0.0,
                 },
@@ -20235,7 +20128,6 @@ mod tests {
             pending_save_password_prompt: None,
             pending_close_prompt: None,
             close_confirmed: false,
-            last_slash_tap: None,
             chrome_scale: 1.0,
             banner_height: 0.0,
         }
@@ -21664,5 +21556,51 @@ mod tests {
         );
         assert_eq!(inner.snapshot.site_permissions.len(), 1);
         assert!(inner.snapshot.history.is_empty());
+    }
+
+    #[test]
+    fn floating_controls_shortcut_matches_alt_s_on_windows_linux_and_cmd_s_on_macos() {
+        // Windows / Linux: Alt+S only
+        assert!(is_floating_controls_shortcut_for_os(
+            false, false, false, true, false, "s"
+        ));
+        assert!(is_floating_controls_shortcut_for_os(
+            false, false, false, true, false, "S"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            false, true, false, false, false, "s"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            false, true, false, true, false, "s"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            false, false, true, true, false, "s"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            false, false, false, true, true, "s"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            false, false, false, false, false, "slash"
+        ));
+
+        // macOS: Cmd+S only (mapped to ctrl_held by AppKit monitor)
+        assert!(is_floating_controls_shortcut_for_os(
+            true, true, false, false, false, "s"
+        ));
+        assert!(is_floating_controls_shortcut_for_os(
+            true, true, false, false, false, "S"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            true, false, false, true, false, "s"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            true, true, false, true, false, "s"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            true, true, true, false, false, "s"
+        ));
+        assert!(!is_floating_controls_shortcut_for_os(
+            true, false, false, false, false, "s"
+        ));
     }
 }

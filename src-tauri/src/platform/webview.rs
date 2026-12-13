@@ -492,240 +492,9 @@ pub fn compute_content_corner_mask(snapshot: &ShellSnapshot, tab_id: u64) -> Con
     }
 }
 
-/// Native host message channel used by the DocumentStart `//` double-slash capture script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlashTransport {
-    /// Windows WebView2: posts JSON object `{ "__nimbleSlash": nonce }` (never a raw string, so
-    /// wry's `TryGetWebMessageAsString` exits early with zero Tauri IPC noise or `console.error`).
-    WindowsWebMessage,
-    /// Linux WebKit2GTK & macOS WKWebView: posts `nonce` to `window.webkit.messageHandlers.nimbleSlash`.
-    WebKitMessageHandler,
-}
-
-/// Generates a per-webview 128-bit cryptographic nonce so untrusted page JS cannot spoof `//`.
-pub fn generate_content_slash_nonce() -> String {
-    let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-/// Extracts and validates the `__nimbleSlash` nonce from a Windows WebView2 `WebMessageAsJson` payload.
-pub fn parse_windows_slash_message_nonce(json_payload: &str, expected_nonce: &str) -> bool {
-    if expected_nonce.is_empty() || !json_payload.contains("__nimbleSlash") {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Value>(json_payload)
-        .ok()
-        .and_then(|v| {
-            v.get("__nimbleSlash")
-                .and_then(|s| s.as_str())
-                .map(|s| s == expected_nonce)
-        })
-        .unwrap_or(false)
-}
-
-/// Builds a lightweight DocumentStart capture-phase content script that detects `//` identically
-/// across Linux, Windows, and macOS (including cross-origin iframes) while preventing single-`/`
-/// page search-bar shortcuts (YouTube, GitHub, Google, Reddit, etc.) from hijacking the first `/`:
-/// - When typing inside any editable element (`<input>`, `<textarea>`, `contentEditable`, ARIA
-///   textbox/searchbox/combobox, Shadow DOM inputs, or IME composition), `/` passes through
-///   immediately with zero delay or interference.
-/// - Outside editable elements, the first unmodified `/` is held briefly (300ms) and suppressed
-///   from page listeners. A second `/` within 350ms immediately triggers Nimble's floating
-///   controls / address bar without the website ever seeing either `/`.
-/// - If the user only intended a single `/` (pauses > 300ms or types a following character), a
-///   synthetic `/` `keydown`/`keyup` is replayed so site search shortcuts still work.
-pub fn build_double_slash_content_script(nonce: &str, transport: SlashTransport) -> String {
-    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into());
-    let (capture_expr, send_expr) = match transport {
-        SlashTransport::WindowsWebMessage => (
-            "var _post = (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') ? window.chrome.webview.postMessage.bind(window.chrome.webview) : null;",
-            "var fn = _post || (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function' ? window.chrome.webview.postMessage.bind(window.chrome.webview) : null); if (fn) fn({ __nimbleSlash: NONCE });",
-        ),
-        SlashTransport::WebKitMessageHandler => (
-            "var _post = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleSlash && typeof window.webkit.messageHandlers.nimbleSlash.postMessage === 'function') ? window.webkit.messageHandlers.nimbleSlash.postMessage.bind(window.webkit.messageHandlers.nimbleSlash) : null;",
-            "var fn = _post || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleSlash && typeof window.webkit.messageHandlers.nimbleSlash.postMessage === 'function' ? window.webkit.messageHandlers.nimbleSlash.postMessage.bind(window.webkit.messageHandlers.nimbleSlash) : null); if (fn) fn(NONCE);",
-        ),
-    };
-
-    format!(
-        r#"(function(NONCE) {{
-  if (window.__nimbleSlashHookInstalled) return;
-  try {{ Object.defineProperty(window, '__nimbleSlashHookInstalled', {{ value: true, configurable: false, enumerable: false, writable: false }}); }} catch (_) {{ window.__nimbleSlashHookInstalled = true; }}
-  {capture_expr}
-  var DOUBLE_TAP_MS = 350;
-  var HOLD_MS = 300;
-  var pending = null;
-  var suppressKeyup = 0;
-  var replaying = false;
-
-  function notifyHost() {{
-    try {{
-      if (window !== window.top && window.top) {{
-        window.top.postMessage({{ __nimbleSlashFwd: NONCE }}, '*');
-        return;
-      }}
-      {send_expr}
-    }} catch (_) {{}}
-  }}
-
-  if (window === window.top) {{
-    window.addEventListener('message', function(ev) {{
-      var d = ev && ev.data;
-      if (d && typeof d === 'object' && d.__nimbleSlashFwd === NONCE) {{
-        ev.stopImmediatePropagation();
-        notifyHost();
-      }}
-    }}, true);
-  }}
-
-  function isEditableEl(el) {{
-    if (!el || el.nodeType !== 1) return false;
-    if (el.isContentEditable) return true;
-    var tag = el.tagName;
-    if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled;
-    if (tag === 'INPUT') {{
-      var t = (el.type || 'text').toLowerCase();
-      if (
-        t === 'button' || t === 'submit' || t === 'reset' ||
-        t === 'checkbox' || t === 'radio' || t === 'file' ||
-        t === 'image' || t === 'range' || t === 'color' || t === 'hidden'
-      ) return false;
-      return !el.readOnly && !el.disabled;
-    }}
-    if (typeof el.getAttribute === 'function') {{
-      var role = el.getAttribute('role');
-      if (role === 'textbox' || role === 'searchbox' || role === 'combobox') return true;
-    }}
-    return false;
-  }}
-
-  function isEditableEvent(e) {{
-    if (document.designMode === 'on') return true;
-    if (typeof e.composedPath === 'function') {{
-      var path = e.composedPath();
-      for (var i = 0; i < path.length; i++) {{
-        if (isEditableEl(path[i])) return true;
-      }}
-    }}
-    var active = document.activeElement;
-    var depth = 0;
-    while (active && depth < 12) {{
-      if (isEditableEl(active)) return true;
-      active = active.shadowRoot ? active.shadowRoot.activeElement : null;
-      depth++;
-    }}
-    return false;
-  }}
-
-  function clearPending() {{
-    if (pending) {{
-      clearTimeout(pending.timer);
-      pending = null;
-    }}
-  }}
-
-  function flushPending() {{
-    if (!pending) return;
-    var p = pending;
-    clearPending();
-    var target = (p.target && p.target.isConnected)
-      ? p.target
-      : (document.activeElement || document.body || document.documentElement);
-    if (!target || isEditableEl(target)) return;
-    replaying = true;
-    try {{
-      var init = {{
-        key: '/',
-        code: p.code || 'Slash',
-        keyCode: 191,
-        which: 191,
-        charCode: 47,
-        bubbles: true,
-        cancelable: true,
-        composed: true
-      }};
-      target.dispatchEvent(new KeyboardEvent('keydown', init));
-      target.dispatchEvent(new KeyboardEvent('keyup', init));
-    }} catch (_) {{}} finally {{
-      replaying = false;
-    }}
-  }}
-
-  window.addEventListener('keydown', function(e) {{
-    if (replaying || !e) return;
-    var isSlash = !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && e.key === '/';
-    if (isSlash) {{
-      if (e.repeat) {{
-        if (pending) {{
-          e.preventDefault();
-          e.stopImmediatePropagation();
-        }}
-        return;
-      }}
-      if (isEditableEvent(e)) {{
-        clearPending();
-        return;
-      }}
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      var now = performance.now();
-      if (pending && (now - pending.ts) <= DOUBLE_TAP_MS) {{
-        clearPending();
-        suppressKeyup = 2;
-        notifyHost();
-        return;
-      }}
-      clearPending();
-      suppressKeyup = 1;
-      pending = {{
-        ts: now,
-        target: e.target || document.activeElement || document.body || document.documentElement,
-        code: e.code || 'Slash',
-        timer: setTimeout(flushPending, HOLD_MS)
-      }};
-      return;
-    }}
-    if (pending) {{
-      var k = e.key;
-      if (k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta') return;
-      if (k === 'Escape' || k === 'Tab' || k === 'Enter') {{
-        clearPending();
-        return;
-      }}
-      if (k && k.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {{
-        flushPending();
-      }} else {{
-        clearPending();
-      }}
-    }}
-  }}, true);
-
-  window.addEventListener('keyup', function(e) {{
-    if (replaying || !e) return;
-    if (e.key === '/' && suppressKeyup > 0) {{
-      suppressKeyup--;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-    }}
-  }}, true);
-
-  window.addEventListener('blur', function() {{
-    clearPending();
-    suppressKeyup = 0;
-  }});
-}})({nonce_json});"#
-    )
-}
-
 #[cfg(target_os = "windows")]
 pub mod windows {
-    use super::{parse_windows_slash_message_nonce, windows_vk_to_key_name};
+    use super::windows_vk_to_key_name;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use tauri::{AppHandle, Webview};
@@ -734,10 +503,7 @@ pub mod windows {
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         ICoreWebView2_8,
     };
-    use webview2_com::{
-        AcceleratorKeyPressedEventHandler, FocusChangedEventHandler,
-        WebMessageReceivedEventHandler, take_pwstr,
-    };
+    use webview2_com::{AcceleratorKeyPressedEventHandler, FocusChangedEventHandler};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_OR, SetWindowRgn,
@@ -748,7 +514,7 @@ pub mod windows {
     use windows::Win32::UI::WindowsAndMessaging::{
         HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     };
-    use windows_core::{BOOL, Interface, PWSTR};
+    use windows_core::{BOOL, Interface};
 
     type CornerClipKey = (i32, i32, i32, bool, bool);
 
@@ -933,27 +699,16 @@ pub mod windows {
         });
     }
 
-    /// Attaches native Win32 WebView2 focus, `//` web-message, and accelerator hooks to a content
-    /// WebView:
+    /// Attaches native Win32 WebView2 focus and accelerator hooks to a content WebView:
     /// - Clicking/focusing the webpage automatically dismisses any open floating toolbar.
-    /// - Double-slash `//` from any focused webpage (including child iframes) arrives via
-    ///   `WebMessageReceived` (since WebView2 `AcceleratorKeyPressed` never fires for bare `/`),
-    ///   authenticated by the per-webview `slash_nonce`.
-    /// - Browser shortcuts (`Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+R`, `Ctrl+F`, `F11`,
-    ///   `F12`, `Alt+Left/Right`, `Escape`, BetterMarks, etc.) are intercepted natively
-    ///   and dispatched asynchronously (never re-entrantly blocking WebView2).
-    pub fn attach_content_hooks(
-        app: &AppHandle,
-        win: &str,
-        webview: &Webview,
-        slash_nonce: String,
-    ) {
+    /// - Browser shortcuts (`Alt+S` for floating browser controls, `Ctrl+L`, `Ctrl+T`, `Ctrl+W`,
+    ///   `Ctrl+R`, `Ctrl+F`, `F11`, `F12`, `Alt+Left/Right`, `Escape`, BetterMarks, etc.) are
+    ///   intercepted natively and dispatched asynchronously (never re-entrantly blocking WebView2).
+    pub fn attach_content_hooks(app: &AppHandle, win: &str, webview: &Webview) {
         let app_focus = app.clone();
         let win_focus = win.to_string();
         let app_keys = app.clone();
         let win_keys = win.to_string();
-        let app_slash = app.clone();
-        let win_slash = win.to_string();
         let _ = webview.with_webview(move |platform| unsafe {
             let controller = platform.controller();
 
@@ -967,29 +722,6 @@ pub mod windows {
                 Ok(())
             }));
             let _ = controller.add_GotFocus(&focus_handler, &mut focus_token);
-
-            if let Ok(core) = controller.CoreWebView2() {
-                let mut msg_token: i64 = 0;
-                let msg_handler =
-                    WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-                        let Some(args) = args else {
-                            return Ok(());
-                        };
-                        let mut raw = PWSTR::null();
-                        if args.WebMessageAsJson(&mut raw).is_ok() && !raw.is_null() {
-                            let json = take_pwstr(raw);
-                            if parse_windows_slash_message_nonce(&json, &slash_nonce) {
-                                let app_h = app_slash.clone();
-                                let win_l = win_slash.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    crate::trigger_content_double_slash(&app_h, &win_l);
-                                });
-                            }
-                        }
-                        Ok(())
-                    }));
-                let _ = core.add_WebMessageReceived(&msg_handler, &mut msg_token);
-            }
 
             let mut accel_token: i64 = 0;
             let accel_handler =
@@ -1011,15 +743,11 @@ pub mod windows {
                         return Ok(());
                     }
                     let Some(key_name) = windows_vk_to_key_name(vk) else {
-                        crate::reset_non_linux_slash_tap(&app_keys, &win_keys);
                         return Ok(());
                     };
-                    if key_name == "slash" {
-                        let mut phys = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                        if args.PhysicalKeyStatus(&mut phys).is_ok() && phys.WasKeyDown.as_bool() {
-                            return Ok(());
-                        }
-                    }
+                    let mut phys = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    let is_repeat =
+                        args.PhysicalKeyStatus(&mut phys).is_ok() && phys.WasKeyDown.as_bool();
                     let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
                     let shift = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
                     let alt = (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
@@ -1027,7 +755,7 @@ pub mod windows {
                         || (GetKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0;
 
                     if crate::dispatch_non_linux_content_shortcut(
-                        &app_keys, &win_keys, ctrl, shift, alt, super_held, key_name,
+                        &app_keys, &win_keys, ctrl, shift, alt, super_held, key_name, is_repeat,
                     ) {
                         let _ = args.SetHandled(true);
                     }
@@ -1042,15 +770,10 @@ pub mod windows {
 pub mod macos {
     use super::{build_media_mute_js, macos_key_to_key_name};
     use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::{NSObject, ProtocolObject};
-    use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2::MainThreadMarker;
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindowOrderingMode};
-    use objc2_foundation::{NSObjectProtocol, NSString};
     use objc2_quartz_core::CACornerMask;
-    use objc2_web_kit::{
-        WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView,
-    };
+    use objc2_web_kit::WKWebView;
     use std::collections::HashMap;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1070,78 +793,6 @@ pub mod macos {
         if let Ok(mut map) = corner_clip_cache().lock() {
             map.remove(label);
         }
-    }
-
-    struct NimbleSlashHandlerIvars {
-        app: AppHandle,
-        win: String,
-        nonce: String,
-    }
-
-    define_class!(
-        #[unsafe(super(NSObject))]
-        #[thread_kind = MainThreadOnly]
-        #[ivars = NimbleSlashHandlerIvars]
-        struct NimbleSlashHandler;
-
-        unsafe impl NSObjectProtocol for NimbleSlashHandler {}
-
-        unsafe impl WKScriptMessageHandler for NimbleSlashHandler {
-            #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-            fn did_receive(
-                &self,
-                _controller: &WKUserContentController,
-                message: &WKScriptMessage,
-            ) {
-                let body = unsafe { message.body() };
-                if let Ok(text) = body.downcast::<NSString>()
-                    && text.to_string() == self.ivars().nonce
-                {
-                    let app_h = self.ivars().app.clone();
-                    let win_l = self.ivars().win.clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::trigger_content_double_slash(&app_h, &win_l);
-                    });
-                }
-            }
-        }
-    );
-
-    impl NimbleSlashHandler {
-        fn new(
-            mtm: MainThreadMarker,
-            app: AppHandle,
-            win: String,
-            nonce: String,
-        ) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(NimbleSlashHandlerIvars { app, win, nonce });
-            unsafe { msg_send![super(this), init] }
-        }
-    }
-
-    /// Registers a per-webview `WKScriptMessageHandler` (`nimbleSlash`) so the DocumentStart
-    /// capture-phase `//` script works identically to Linux & Windows with full DOM input awareness.
-    pub fn attach_content_hooks(
-        app: &AppHandle,
-        win: &str,
-        webview: &Webview,
-        slash_nonce: String,
-    ) {
-        let app_h = app.clone();
-        let win_l = win.to_string();
-        let _ = webview.with_webview(move |platform| unsafe {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let ptr = platform.inner().cast::<WKWebView>();
-            if let Some(wk) = ptr.as_ref() {
-                let controller = wk.configuration().userContentController();
-                let name = NSString::from_str("nimbleSlash");
-                let handler = NimbleSlashHandler::new(mtm, app_h, win_l, slash_nonce);
-                let proto = ProtocolObject::from_ref(&*handler);
-                controller.addScriptMessageHandler_name(proto, &name);
-            }
-        });
     }
 
     /// Applies Core Animation GPU-accelerated rounded top corners to a `WKWebView` matching
@@ -1276,8 +927,9 @@ pub mod macos {
     }
 
     /// Installs a single process-wide AppKit local `KeyDown` monitor so browser shortcuts
-    /// (`Cmd+L`, `Cmd+T`, `Cmd+W`, `Cmd+R`, `Cmd+F`, `Cmd+Shift+B/S/A`, `Escape`, etc.)
-    /// work identically across both content `WKWebView`s and the shell.
+    /// (`Cmd+S` for floating browser controls, `Cmd+L`, `Cmd+T`, `Cmd+W`, `Cmd+R`, `Cmd+F`,
+    /// `Cmd+Shift+B/S/A`, `Escape`, etc.) work identically across both content `WKWebView`s
+    /// and the shell.
     pub fn ensure_shortcut_monitor(app: &AppHandle) {
         if SHORTCUT_MONITOR_INSTALLED.swap(true, Ordering::SeqCst) {
             return;
@@ -1286,9 +938,7 @@ pub mod macos {
         let _ = app.run_on_main_thread(move || {
             let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
                 let event = unsafe { event_ptr.as_ref() };
-                if event.isARepeat() {
-                    return event_ptr.as_ptr();
-                }
+                let is_repeat = event.isARepeat();
                 let Some(mtm) = MainThreadMarker::new() else {
                     return event_ptr.as_ptr();
                 };
@@ -1320,10 +970,16 @@ pub mod macos {
                     return event_ptr.as_ptr();
                 };
 
-                // Let unmodified `/` flow to the DocumentStart capture script (content tabs) and
-                // shell keydown listener (internal pages) so DOM input checks and single-`/` site
-                // search-bar deferral work identically across macOS, Windows, and Linux.
-                if !cmd && !ctrl && !alt && key_name == "slash" {
+                if is_repeat
+                    && !crate::is_floating_controls_shortcut_for_os(
+                        true,
+                        cmd && !ctrl,
+                        shift,
+                        alt,
+                        false,
+                        &key_name,
+                    )
+                {
                     return event_ptr.as_ptr();
                 }
 
@@ -1337,6 +993,7 @@ pub mod macos {
                     alt,
                     false,
                     &key_name,
+                    is_repeat,
                 ) {
                     return std::ptr::null_mut();
                 }
@@ -1536,11 +1193,13 @@ mod tests {
     #[test]
     fn key_mappers_translate_common_shortcuts() {
         assert_eq!(windows_vk_to_key_name(0x4C), Some("l"));
+        assert_eq!(windows_vk_to_key_name(0x53), Some("s"));
         assert_eq!(windows_vk_to_key_name(0x1B), Some("Escape"));
         assert_eq!(windows_vk_to_key_name(0x7B), Some("F12"));
         assert_eq!(windows_vk_to_key_name(0xBF), Some("slash"));
         assert_eq!(macos_key_to_key_name(53, None).as_deref(), Some("Escape"));
         assert_eq!(macos_key_to_key_name(37, Some("l")).as_deref(), Some("l"));
+        assert_eq!(macos_key_to_key_name(1, Some("s")).as_deref(), Some("s"));
         assert_eq!(
             macos_key_to_key_name(44, Some("/")).as_deref(),
             Some("slash")
@@ -1589,39 +1248,5 @@ mod tests {
         assert_eq!(fs_mask.radius_logical, 0.0);
         assert!(!fs_mask.round_top_left);
         assert!(!fs_mask.round_top_right);
-    }
-
-    #[test]
-    fn double_slash_script_and_nonce_validation_work_for_both_transports() {
-        let nonce_a = generate_content_slash_nonce();
-        let nonce_b = generate_content_slash_nonce();
-        assert_eq!(nonce_a.len(), 32);
-        assert_ne!(nonce_a, nonce_b);
-
-        assert!(parse_windows_slash_message_nonce(
-            &format!(r#"{{"__nimbleSlash":"{nonce_a}"}}"#),
-            &nonce_a
-        ));
-        assert!(!parse_windows_slash_message_nonce(
-            &format!(r#"{{"__nimbleSlash":"{nonce_b}"}}"#),
-            &nonce_a
-        ));
-        assert!(!parse_windows_slash_message_nonce("not json", &nonce_a));
-        assert!(!parse_windows_slash_message_nonce(
-            r#"{"__nimbleSlash":""}"#,
-            ""
-        ));
-
-        let win_js = build_double_slash_content_script(&nonce_a, SlashTransport::WindowsWebMessage);
-        assert!(win_js.contains(&nonce_a));
-        assert!(win_js.contains("window.chrome.webview"));
-        assert!(win_js.contains("__nimbleSlashFwd"));
-        assert!(win_js.contains("stopImmediatePropagation"));
-
-        let wk_js =
-            build_double_slash_content_script(&nonce_b, SlashTransport::WebKitMessageHandler);
-        assert!(wk_js.contains(&nonce_b));
-        assert!(wk_js.contains("messageHandlers.nimbleSlash"));
-        assert!(wk_js.contains("__nimbleSlashFwd"));
     }
 }

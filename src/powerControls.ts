@@ -9,6 +9,7 @@ import {
   captureShortcutFromEvent,
   findShortcutConflict,
   formatShortcutDisplay,
+  getDefaultShortcut,
   getEffectiveShortcut,
   isShortcutCustomized,
 } from "./shortcuts";
@@ -417,7 +418,7 @@ export function createPowerControls(options: PowerControlsOptions) {
     for (const el of document.querySelectorAll<HTMLElement>("[data-shortcut-action]")) {
       const action = el.dataset.shortcutAction as BrowserShortcutActionId | undefined;
       if (!action) continue;
-      const combo = getEffectiveShortcut(customShortcuts, action);
+      const combo = getEffectiveShortcut(customShortcuts, action, os);
       if (combo) {
         el.textContent = formatShortcutDisplay(combo, os);
       }
@@ -428,7 +429,7 @@ export function createPowerControls(options: PowerControlsOptions) {
     const os = currentOs();
     const map = customShortcuts ?? {};
     const customCount = BROWSER_SHORTCUT_DEFS.filter((def) =>
-      isShortcutCustomized(map, def.id),
+      isShortcutCustomized(map, def.id, os),
     ).length;
     resetAllShortcutsBtn.hidden = customCount === 0;
 
@@ -469,8 +470,8 @@ export function createPowerControls(options: PowerControlsOptions) {
           controls.className = "settings-shortcut-controls";
 
           const isRecording = recordingShortcutId === def.id;
-          const customized = isShortcutCustomized(map, def.id);
-          const effective = getEffectiveShortcut(map, def.id);
+          const customized = isShortcutCustomized(map, def.id, os);
+          const effective = getEffectiveShortcut(map, def.id, os);
 
           const keyBtn = document.createElement("button");
           keyBtn.type = "button";
@@ -508,7 +509,7 @@ export function createPowerControls(options: PowerControlsOptions) {
             resetBtn.type = "button";
             resetBtn.className = "settings-dir-btn is-subtle shortcut-row-reset-btn";
             resetBtn.textContent = "Reset";
-            resetBtn.title = `Reset ${def.label} to ${formatShortcutDisplay(def.defaultCombo, os)}`;
+            resetBtn.title = `Reset ${def.label} to ${formatShortcutDisplay(getDefaultShortcut(def.id, os), os)}`;
             resetBtn.addEventListener("click", async () => {
               if (recordingShortcutId === def.id) stopRecordingShortcut();
               const nextMap = { ...(options.state()?.preferences.customShortcuts ?? {}) };
@@ -2122,7 +2123,7 @@ export function createPowerControls(options: PowerControlsOptions) {
 
       const targetId = recordingShortcutId;
       const currentMap = options.state()?.preferences.customShortcuts ?? {};
-      const conflict = findShortcutConflict(currentMap, targetId, combo);
+      const conflict = findShortcutConflict(currentMap, targetId, combo, currentOs());
       if (conflict) {
         showShortcutStatus(
           `${formatShortcutDisplay(combo, currentOs())} is already assigned to "${conflict.label}". Pick a different combination or reset "${conflict.label}" first.`,

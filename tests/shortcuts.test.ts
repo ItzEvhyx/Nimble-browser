@@ -5,7 +5,9 @@ import {
   findShortcutConflict,
   formatShortcutDisplay,
   getEffectiveShortcut,
+  getFloatingControlsShortcutDisplay,
   matchesBrowserShortcut,
+  matchesFloatingControlsShortcut,
 } from "../src/shortcuts.ts";
 
 test("captures valid custom keyboard shortcuts and rejects bare letters", () => {
@@ -75,4 +77,53 @@ test("resolves overrides and detects shortcut conflicts", () => {
   assert.equal(getEffectiveShortcut(custom, "close-tab"), "Ctrl+W");
   assert.equal(findShortcutConflict(custom, "open-settings", "Alt+T")?.id, "new-tab");
   assert.equal(findShortcutConflict(custom, "open-settings", "Ctrl+Shift+,"), null);
+});
+
+test("matches floating controls shortcut: Alt+S on Windows/Linux and Cmd+S on macOS", () => {
+  assert.equal(getFloatingControlsShortcutDisplay("windows"), "Alt+S");
+  assert.equal(getFloatingControlsShortcutDisplay("linux"), "Alt+S");
+  assert.equal(getFloatingControlsShortcutDisplay("macos"), "Cmd+S");
+
+  assert.equal(
+    matchesFloatingControlsShortcut(
+      { key: "s", code: "KeyS", ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
+      "windows",
+    ),
+    true,
+  );
+  assert.equal(
+    matchesFloatingControlsShortcut(
+      { key: "S", code: "KeyS", ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
+      "linux",
+    ),
+    true,
+  );
+  assert.equal(
+    matchesFloatingControlsShortcut(
+      { key: "s", code: "KeyS", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false },
+      "windows",
+    ),
+    false,
+  );
+  assert.equal(
+    matchesFloatingControlsShortcut(
+      { key: "s", code: "KeyS", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true },
+      "macos",
+    ),
+    true,
+  );
+  assert.equal(
+    matchesFloatingControlsShortcut(
+      { key: "s", code: "KeyS", ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
+      "macos",
+    ),
+    false,
+  );
+  // macOS save-page-as defaults to Cmd+Alt+S so it does not collide with Cmd+S floating controls.
+  assert.equal(getEffectiveShortcut(undefined, "save-page-as", "windows"), "Ctrl+S");
+  assert.equal(getEffectiveShortcut(undefined, "save-page-as", "macos"), "Ctrl+Alt+S");
+  assert.equal(
+    formatShortcutDisplay(getEffectiveShortcut(undefined, "save-page-as", "macos"), "macos"),
+    "Cmd+Alt+S",
+  );
 });

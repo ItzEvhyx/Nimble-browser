@@ -199,22 +199,50 @@ const SHIFTED_SYMBOL_MAP: Record<string, string> = {
   "~": "`",
 };
 
+export function getDefaultShortcut(actionId: BrowserShortcutActionId, os?: string): string {
+  if (os === "macos" && actionId === "save-page-as") {
+    return "Ctrl+Alt+S";
+  }
+  return SHORTCUT_DEF_MAP[actionId]?.defaultCombo ?? "";
+}
+
 export function getEffectiveShortcut(
   customShortcuts: Record<string, string> | undefined,
   actionId: BrowserShortcutActionId,
+  os?: string,
 ): string {
   const custom = customShortcuts?.[actionId]?.trim();
   if (custom) return custom;
-  return SHORTCUT_DEF_MAP[actionId]?.defaultCombo ?? "";
+  return getDefaultShortcut(actionId, os);
 }
 
 export function isShortcutCustomized(
   customShortcuts: Record<string, string> | undefined,
   actionId: BrowserShortcutActionId,
+  os?: string,
 ): boolean {
-  const def = SHORTCUT_DEF_MAP[actionId];
+  const defaultCombo = getDefaultShortcut(actionId, os);
   const custom = customShortcuts?.[actionId]?.trim();
-  return Boolean(custom && def && custom.toLowerCase() !== def.defaultCombo.toLowerCase());
+  return Boolean(custom && defaultCombo && custom.toLowerCase() !== defaultCombo.toLowerCase());
+}
+
+export function getFloatingControlsShortcutDisplay(os: string): string {
+  return os === "macos" ? "Cmd+S" : "Alt+S";
+}
+
+export function matchesFloatingControlsShortcut(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey"> & {
+    code?: string;
+  },
+  os: string,
+): boolean {
+  if (event.shiftKey) return false;
+  const isS = event.key.toLowerCase() === "s" || event.code === "KeyS";
+  if (!isS) return false;
+  if (os === "macos") {
+    return event.metaKey && !event.ctrlKey && !event.altKey;
+  }
+  return event.altKey && !event.ctrlKey && !event.metaKey;
 }
 
 export function formatShortcutDisplay(combo: string, os: string): string {
@@ -376,11 +404,12 @@ export function findShortcutConflict(
   customShortcuts: Record<string, string> | undefined,
   actionId: BrowserShortcutActionId,
   candidateCombo: string,
+  os?: string,
 ): BrowserShortcutDef | null {
   const target = candidateCombo.trim().toLowerCase();
   for (const def of BROWSER_SHORTCUT_DEFS) {
     if (def.id === actionId) continue;
-    const active = getEffectiveShortcut(customShortcuts, def.id).toLowerCase();
+    const active = getEffectiveShortcut(customShortcuts, def.id, os).toLowerCase();
     if (active === target) {
       return def;
     }
@@ -403,13 +432,16 @@ export function buildFloatingModeCheatSheet(
   os: string,
 ): CheatSheetGroup[] {
   const fmt = (actionId: BrowserShortcutActionId) =>
-    formatShortcutDisplay(getEffectiveShortcut(customShortcuts, actionId), os);
+    formatShortcutDisplay(getEffectiveShortcut(customShortcuts, actionId, os), os);
 
   return [
     {
       title: "Floating Controls & Navigation",
       items: [
-        { label: "Reveal controls & address bar", combo: `${fmt("focus-address-bar")} or //` },
+        {
+          label: "Reveal controls & address bar",
+          combo: `${getFloatingControlsShortcutDisplay(os)} or ${fmt("focus-address-bar")}`,
+        },
         { label: "Hide floating controls", combo: "Esc" },
         { label: "Reload page", combo: fmt("reload") },
         { label: "Find in page", combo: fmt("find-in-page") },

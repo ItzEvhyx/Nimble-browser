@@ -36,7 +36,7 @@
 
 ![Nimble Browser new tab over a custom wallpaper with floating Clear Glass command bar](.github/assets/readme/nimble-home-dark.jpg)
 
-Start on a quiet, ad-free canvas with custom wallpapers. Double-tap `/` or `Super` (or press `Ctrl+L`) to summon the floating Clear Glass command bar, jump to a site, search with Google, Brave, DuckDuckGo, or Bing, or open a `localhost` port directly.
+Start on a quiet, ad-free canvas with custom wallpapers. Press `Alt+S` (`Cmd+S` on macOS) or `Ctrl+L` to summon the floating Clear Glass command bar, jump to a site, search with Google, Brave, DuckDuckGo, or Bing, or open a `localhost` port directly.
 
 ### Workspaces, Quick Sites, and visual bookmarks
 

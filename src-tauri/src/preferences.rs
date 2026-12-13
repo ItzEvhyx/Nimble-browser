@@ -268,6 +268,9 @@ pub fn default_browser_shortcut(action: &str) -> Option<&'static str> {
         "reload" => Some("Ctrl+R"),
         "hard-reload" => Some("Ctrl+Shift+R"),
         "find-in-page" => Some("Ctrl+F"),
+        #[cfg(target_os = "macos")]
+        "save-page-as" => Some("Ctrl+Alt+S"),
+        #[cfg(not(target_os = "macos"))]
         "save-page-as" => Some("Ctrl+S"),
         "zoom-in" => Some("Ctrl++"),
         "zoom-out" => Some("Ctrl+-"),

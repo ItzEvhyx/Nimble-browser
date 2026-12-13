@@ -21,6 +21,7 @@ import {
   getEffectiveShortcut,
   isShortcutCustomized,
   matchesBrowserShortcut,
+  matchesFloatingControlsShortcut,
 } from "./shortcuts";
 import { createQrDialog } from "./qrDialog";
 import { createTabLayout } from "./tabLayout";
@@ -503,7 +504,6 @@ const inspectorControls = createInspectorControls({
   },
   focusPage: () => { void invoke("focus_content").catch(() => {}); },
 });
-let lastShellSlashTapMs = 0;
 
 // Tab drag & animation state
 let isTabDragging = false;
@@ -4607,7 +4607,7 @@ async function init(): Promise<void> {
   }
   const tabBrandMark = document.querySelector<HTMLElement>(".tab-brand-mark");
   if (tabBrandMark) {
-    tabBrandMark.title = "Toggle toolbar (Ctrl+L or //)";
+    tabBrandMark.title = "Toggle toolbar (Alt+S or Ctrl+L)";
     tabBrandMark.addEventListener("click", () => {
       if (!latestSnapshot) return;
       if (latestSnapshot.toolsVisible || latestSnapshot.activeOverlay !== null) {
@@ -5754,7 +5754,38 @@ async function init(): Promise<void> {
     const customShortcuts = latestSnapshot?.preferences.customShortcuts;
     const os = platformInfo.os;
     const matchesAction = (action: BrowserShortcutActionId): boolean =>
-      matchesBrowserShortcut(event, getEffectiveShortcut(customShortcuts, action), os);
+      matchesBrowserShortcut(event, getEffectiveShortcut(customShortcuts, action, os), os);
+
+    // Floating browser controls shortcut (Alt+S on Windows/Linux, Cmd+S on macOS).
+    // Checked before save-page-as so Cmd+S on macOS reliably toggles floating controls.
+    if (matchesFloatingControlsShortcut(event, os)) {
+      event.preventDefault();
+      if (event.repeat) return;
+      if (
+        wallpaperControls.isOpen() ||
+        qrDialog.isOpen() ||
+        webappDialog.open ||
+        closeConfirmDialog.open ||
+        privacyControls.isDeleteDataOpen() ||
+        powerControls.isTaskManagerOpen() ||
+        powerControls.isTranslateOpen() ||
+        appLifecycle.isSetupGuideOpen() ||
+        appLifecycle.isUninstallModalOpen() ||
+        tabLayout.surface()
+      ) {
+        return;
+      }
+      const isDockedActive =
+        document.documentElement.dataset.dockedChrome === "true" &&
+        !latestSnapshot?.fullscreen;
+      if (latestSnapshot?.toolsVisible && !isDockedActive) {
+        const next = await invoke<ShellSnapshot>("dismiss_tools_outside");
+        render(next);
+      } else {
+        await runTabAction({ kind: "focus-address" });
+      }
+      return;
+    }
 
     if (matchesAction("task-manager")) {
       event.preventDefault();
@@ -5763,7 +5794,7 @@ async function init(): Promise<void> {
     }
     if (
       matchesAction("toggle-fullscreen") ||
-      (!isShortcutCustomized(customShortcuts, "toggle-fullscreen") &&
+      (!isShortcutCustomized(customShortcuts, "toggle-fullscreen", os) &&
         event.altKey &&
         !event.ctrlKey &&
         !event.shiftKey &&
@@ -5796,45 +5827,6 @@ async function init(): Promise<void> {
     ) {
       return;
     }
-    const activeEl = document.activeElement as HTMLElement | null;
-    const activeTag = activeEl?.tagName;
-    const isTypingInInput = Boolean(
-      activeEl &&
-      (activeEl.isContentEditable ||
-        activeTag === "TEXTAREA" ||
-        (activeTag === "INPUT" &&
-          !["button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden"].includes(
-            ((activeEl as HTMLInputElement).type || "text").toLowerCase(),
-          ))),
-    );
-
-    if (
-      !isTypingInInput &&
-      event.key === "/" &&
-      !event.ctrlKey &&
-      !event.altKey &&
-      !event.metaKey &&
-      !event.repeat
-    ) {
-      const now = performance.now();
-      if (now - lastShellSlashTapMs <= 350) {
-        lastShellSlashTapMs = 0;
-        event.preventDefault();
-        const isDockedActive =
-          document.documentElement.dataset.dockedChrome === "true" &&
-          !latestSnapshot?.fullscreen;
-        if (latestSnapshot?.toolsVisible && !isDockedActive) {
-          const next = await invoke<ShellSnapshot>("dismiss_tools_outside");
-          render(next);
-        } else {
-          await runTabAction({ kind: "focus-address" });
-        }
-        return;
-      }
-      lastShellSlashTapMs = now;
-      return;
-    }
-    lastShellSlashTapMs = 0;
 
     // On Windows & macOS, dispatch default BetterMarks shortcuts when the shell has focus.
     if (os !== "linux" && primaryMod && event.shiftKey && !event.altKey) {
@@ -6113,7 +6105,7 @@ async function init(): Promise<void> {
     document.documentElement.dataset.os = platformInfo.os;
     if (platformInfo.os === "macos") {
       if (tabBrandMark) {
-        tabBrandMark.title = "Toggle toolbar (⌘L or //)";
+        tabBrandMark.title = "Toggle toolbar (⌘S or ⌘L)";
       }
       document.querySelectorAll<HTMLElement>(".menu-shortcut, .shortcut-hint").forEach((el) => {
         if (el.textContent?.includes("Ctrl+")) {
