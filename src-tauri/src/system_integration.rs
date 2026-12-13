@@ -1,6 +1,10 @@
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::env;
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -22,6 +26,7 @@ pub struct SpellcheckStatus {
     pub available_languages: Vec<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 const BUNDLED_DESKTOP_TEMPLATE: &str = include_str!("../../packaging/nimble.desktop");
 
 static SPELLCHECK_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
@@ -114,7 +119,6 @@ pub fn detect_spellcheck_status() -> SpellcheckStatus {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (BTreeSet::<String>::new(), PathBuf::new(), Path::new(""), fs::metadata, env::var);
         SpellcheckStatus {
             available: true,
             available_languages: vec!["en_US".to_string()],

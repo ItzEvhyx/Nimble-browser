@@ -9943,8 +9943,7 @@ fn open_browser_window(
         win_builder = win_builder
             .decorations(true)
             .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true)
-            .traffic_light_position(LogicalPosition::new(14.0, 19.0));
+            .hidden_title(true);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -18756,10 +18755,7 @@ async fn uninstall_app(app: AppHandle, keep_data: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_onboarding_window(
-    app: &AppHandle,
-    appearance: AppearanceMode,
-) -> Result<(), String> {
+fn spawn_onboarding_window(app: &AppHandle, appearance: AppearanceMode) -> Result<(), String> {
     let bg = match appearance {
         AppearanceMode::Dark => tauri::window::Color(20, 20, 24, 255),
         AppearanceMode::Light => tauri::window::Color(246, 246, 249, 255),
@@ -18789,7 +18785,10 @@ fn spawn_onboarding_window(
 
     let app_for_close = app.clone();
     ob_win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) {
             let completed = app_for_close
                 .try_state::<ShellState>()
                 .map(|s| {
@@ -19414,8 +19413,7 @@ pub fn run() {
                 main_win_builder = main_win_builder
                     .decorations(true)
                     .title_bar_style(tauri::TitleBarStyle::Overlay)
-                    .hidden_title(true)
-                    .traffic_light_position(LogicalPosition::new(14.0, 19.0));
+                    .hidden_title(true);
             }
             #[cfg(not(target_os = "macos"))]
             {

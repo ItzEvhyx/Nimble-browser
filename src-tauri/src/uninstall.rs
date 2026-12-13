@@ -184,11 +184,7 @@ pub fn remove_dir_from_windows_path_str(current_path: &str, dir_to_remove: &str)
             kept.push(trimmed);
         }
     }
-    if removed {
-        Some(kept.join(";"))
-    } else {
-        None
-    }
+    if removed { Some(kept.join(";")) } else { None }
 }
 
 #[cfg(any(windows, test))]
@@ -666,7 +662,10 @@ pub(crate) fn register_windows_browser_associations(exe: &Path) -> Result<(), St
     let icon = format!("\"{}\",0", exe.display());
     let open_url = format!("\"{}\" \"%1\"", exe.display());
 
-    create_hkcu_key_and_set(r"Software\Clients\StartMenuInternet\Nimble", &[("", "Nimble")])?;
+    create_hkcu_key_and_set(
+        r"Software\Clients\StartMenuInternet\Nimble",
+        &[("", "Nimble")],
+    )?;
     create_hkcu_key_and_set(
         r"Software\Clients\StartMenuInternet\Nimble\DefaultIcon",
         &[("", &icon)],
@@ -705,9 +704,15 @@ pub(crate) fn register_windows_browser_associations(exe: &Path) -> Result<(), St
     )?;
     create_hkcu_key_and_set(
         r"Software\RegisteredApplications",
-        &[("Nimble", r"Software\Clients\StartMenuInternet\Nimble\Capabilities")],
+        &[(
+            "Nimble",
+            r"Software\Clients\StartMenuInternet\Nimble\Capabilities",
+        )],
     )?;
-    create_hkcu_key_and_set(r"Software\Classes\NimbleHTML", &[("", "Nimble HTML Document")])?;
+    create_hkcu_key_and_set(
+        r"Software\Classes\NimbleHTML",
+        &[("", "Nimble HTML Document")],
+    )?;
     create_hkcu_key_and_set(r"Software\Classes\NimbleHTML\DefaultIcon", &[("", &icon)])?;
     create_hkcu_key_and_set(
         r"Software\Classes\NimbleHTML\shell\open\command",
@@ -741,8 +746,7 @@ fn cleanup_stale_local_uninstall_key() {
     else {
         return;
     };
-    let still_exists =
-        parse_uninstall_executable_path(&uninstall_str).is_some_and(|p| p.is_file());
+    let still_exists = parse_uninstall_executable_path(&uninstall_str).is_some_and(|p| p.is_file());
     if !still_exists {
         let subkey_w = wide_null(LOCAL_UNINSTALL_SUBKEY);
         unsafe {
@@ -798,8 +802,8 @@ fn find_windows_msi_product_code() -> Option<String> {
                     continue;
                 }
                 let full_subkey = format!("{WINDOWS_UNINSTALL_ROOT}\\{child}");
-                let is_nimble = read_reg_string(hive, &full_subkey, "DisplayName")
-                    .is_some_and(|(name, _)| {
+                let is_nimble =
+                    read_reg_string(hive, &full_subkey, "DisplayName").is_some_and(|(name, _)| {
                         name.eq_ignore_ascii_case("Nimble")
                             || name.eq_ignore_ascii_case("Nimble Browser")
                     });
@@ -1235,7 +1239,9 @@ mod tests {
         assert!(!is_dev_build_path(Path::new(
             "/Applications/Nimble.app/Contents/MacOS/nimble"
         )));
-        assert!(!is_dev_build_path(Path::new("/home/user/.local/bin/nimble")));
+        assert!(!is_dev_build_path(Path::new(
+            "/home/user/.local/bin/nimble"
+        )));
         assert!(!is_dev_build_path(Path::new("/usr/bin/nimble")));
     }
 
