@@ -10191,6 +10191,10 @@ body[data-fullscreen="true"] .canvas-rim {
  * Shared Docked Chrome Foundation (Compact, Utility, Workspace, Centered, Classic)
  * ============================================================================ */
 
+:root[data-docked-chrome="true"] body:not([data-fullscreen="true"]) {
+  --floating-panel-top: calc(var(--chrome-page-top) + 8px);
+}
+
 :root[data-docked-chrome="true"] body:not([data-fullscreen="true"]) .chrome-tray {
   inset: 0 0 auto 0;
   height: var(--chrome-page-top);

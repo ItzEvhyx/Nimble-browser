@@ -164,7 +164,7 @@ pub fn compute_non_linux_chrome_mode(
         return NonLinuxChromeMode::AboveFullViewport;
     }
 
-    if snapshot.browser_layout.is_docked() && !snapshot.app_mode {
+    if snapshot.browser_layout.is_docked() && !snapshot.app_mode && !snapshot.fullscreen {
         if suggestions_open {
             if is_windows && !snapshot.preferences.vertical_tabs {
                 return NonLinuxChromeMode::AboveTopStrip {
@@ -941,6 +941,36 @@ mod tests {
         });
         assert_eq!(
             compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::BelowContent
+        );
+
+        // Docked layout in normal mode stays BelowContent even though tools_visible is true,
+        // while docked layout in fullscreen rises above content when the floating toolbar opens.
+        let mut docked = base_web_snapshot();
+        docked.browser_layout = crate::preferences::BrowserLayout::Classic;
+        docked.tools_visible = true;
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, true),
+            NonLinuxChromeMode::BelowContent
+        );
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, false),
+            NonLinuxChromeMode::BelowContent
+        );
+        docked.fullscreen = true;
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, true),
+            NonLinuxChromeMode::AboveTopStrip {
+                height: WINDOWS_TOOLBAR_STRIP_HEIGHT
+            }
+        );
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, false),
+            NonLinuxChromeMode::AboveFullViewport
+        );
+        docked.tools_visible = false;
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, true),
             NonLinuxChromeMode::BelowContent
         );
     }

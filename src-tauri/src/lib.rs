@@ -137,7 +137,6 @@ const SHELL_STATE_EVENT: &str = "shell:state";
 const SHELL_FOCUS_EVENT: &str = "shell:focus";
 const SHELL_TRANSLATE_SELECTION_EVENT: &str = "shell:translate-selection";
 const SHELL_TOAST_EVENT: &str = "shell:toast";
-#[cfg(target_os = "linux")]
 const SHELL_PDF_ZOOM_EVENT: &str = "shell:pdf-zoom";
 
 #[derive(Clone, Debug, Serialize)]
@@ -146,16 +145,17 @@ struct ShellToastEvent {
     message: String,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum PdfZoomEvent {
+    #[cfg(target_os = "linux")]
     Pinch {
         phase: &'static str,
         scale: f64,
         x: f64,
         y: f64,
     },
+    #[cfg(target_os = "linux")]
     Wheel {
         #[serde(rename = "deltaY")]
         delta_y: f64,
@@ -1119,7 +1119,6 @@ fn emit_shell_state(app: &AppHandle, win: &str, snapshot: &ShellSnapshot) {
     let _ = app.emit_to(&topbar_label, SHELL_STATE_EVENT, snapshot);
 }
 
-#[cfg(target_os = "linux")]
 fn window_has_active_pdf(state: &ShellState, win: &str) -> bool {
     let browser = state.browser.lock().expect("shell state lock poisoned");
     browser
@@ -1128,7 +1127,6 @@ fn window_has_active_pdf(state: &ShellState, win: &str) -> bool {
         .is_some_and(|inner| matches!(inner.snapshot.active_page, ShellPage::PdfViewer { .. }))
 }
 
-#[cfg(target_os = "linux")]
 fn emit_pdf_zoom_event(app: &AppHandle, win: &str, event: PdfZoomEvent) {
     let topbar_label = topbar_label_for_window(win);
     let _ = app.emit_to(&topbar_label, SHELL_PDF_ZOOM_EVENT, event);
@@ -1539,12 +1537,19 @@ pub(crate) fn update_non_linux_back_forward(
     });
 }
 
+/// Returns true when the floating toolbar is open and can actually be dismissed
+/// (i.e. not permanently docked in one of the five docked browser layouts).
+fn has_dismissable_floating_tools(snapshot: &ShellSnapshot) -> bool {
+    snapshot.tools_visible
+        && (!snapshot.browser_layout.is_docked() || snapshot.app_mode || snapshot.fullscreen)
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn dismiss_tools_when_content_focused(app: &AppHandle, win: &str) {
     let state = app.state::<ShellState>();
     let should_dismiss = state
         .snapshot_for(win)
-        .is_some_and(|s| s.tools_visible || s.active_overlay.is_some());
+        .is_some_and(|s| has_dismissable_floating_tools(&s) || s.active_overlay.is_some());
     if should_dismiss {
         let _ = dismiss_tools_and_overlays(app, &state, win);
     }
@@ -1577,7 +1582,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         qr_open,
         find_visible,
         active_overlay,
-        tools_visible,
+        dismissable_tools,
         active_tab,
         active_is_internal,
         bm_shortcuts,
@@ -1594,7 +1599,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
             inner.snapshot.qr_dialog.is_some(),
             inner.snapshot.find_in_page.visible,
             inner.snapshot.active_overlay,
-            inner.snapshot.tools_visible,
+            has_dismissable_floating_tools(&inner.snapshot),
             inner.snapshot.active_tab,
             inner.snapshot.active_page.is_internal(),
             browser.bettermarks.shortcuts(),
@@ -1672,7 +1677,14 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
 
     // Double-tap `/` without modifiers reveals floating browser controls & focuses the address bar
     // from any focused content webpage (matching Linux GTK's `//` shortcut behavior).
-    if !ctrl_held && !shift_held && !alt_held && !super_held && key_str == "slash" {
+    // On macOS, let the shell webview's own `!isTypingInInput` guard handle `//` on internal pages.
+    if !ctrl_held
+        && !shift_held
+        && !alt_held
+        && !super_held
+        && key_str == "slash"
+        && !(cfg!(target_os = "macos") && active_is_internal)
+    {
         let should_focus = {
             let mut browser = state.browser.lock().expect("shell state lock poisoned");
             if let Some(inner) = browser.windows.get_mut(win) {
@@ -1940,7 +1952,19 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         let w = win.to_string();
         tauri::async_runtime::spawn(async move {
             let shell_state = app_h.state::<ShellState>();
-            let _ = apply_tab_zoom(&app_h, &shell_state, &w, ZoomAction::In);
+            if window_has_active_pdf(&shell_state, &w) {
+                emit_pdf_zoom_event(
+                    &app_h,
+                    &w,
+                    PdfZoomEvent::Step {
+                        action: ZoomAction::In,
+                        x: None,
+                        y: None,
+                    },
+                );
+            } else {
+                let _ = apply_tab_zoom(&app_h, &shell_state, &w, ZoomAction::In);
+            }
         });
         return true;
     }
@@ -1950,7 +1974,19 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         let w = win.to_string();
         tauri::async_runtime::spawn(async move {
             let shell_state = app_h.state::<ShellState>();
-            let _ = apply_tab_zoom(&app_h, &shell_state, &w, ZoomAction::Out);
+            if window_has_active_pdf(&shell_state, &w) {
+                emit_pdf_zoom_event(
+                    &app_h,
+                    &w,
+                    PdfZoomEvent::Step {
+                        action: ZoomAction::Out,
+                        x: None,
+                        y: None,
+                    },
+                );
+            } else {
+                let _ = apply_tab_zoom(&app_h, &shell_state, &w, ZoomAction::Out);
+            }
         });
         return true;
     }
@@ -1960,7 +1996,19 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         let w = win.to_string();
         tauri::async_runtime::spawn(async move {
             let shell_state = app_h.state::<ShellState>();
-            let _ = apply_tab_zoom(&app_h, &shell_state, &w, ZoomAction::Reset);
+            if window_has_active_pdf(&shell_state, &w) {
+                emit_pdf_zoom_event(
+                    &app_h,
+                    &w,
+                    PdfZoomEvent::Step {
+                        action: ZoomAction::Reset,
+                        x: None,
+                        y: None,
+                    },
+                );
+            } else {
+                let _ = apply_tab_zoom(&app_h, &shell_state, &w, ZoomAction::Reset);
+            }
         });
         return true;
     }
@@ -2007,14 +2055,24 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
     }
 
     if key_str == "Escape" && !ctrl_held && !alt_held && !shift_held && !super_held {
-        match decide_escape_action(
+        let shell_has_focus = cfg!(target_os = "macos") && suggestions_open;
+        let decision = decide_escape_action(
             qr_open,
             find_visible,
             active_overlay,
-            tools_visible,
+            dismissable_tools,
             suggestions_open,
-            false,
-        ) {
+            shell_has_focus,
+        );
+        if suggestions_open
+            && (!shell_has_focus || decision == EscapeAction::PropagateToFocusedWidget)
+        {
+            let mut browser = state.browser.lock().expect("shell state lock poisoned");
+            if let Some(inner) = browser.windows.get_mut(win) {
+                inner.suggestions_open = false;
+            }
+        }
+        match decision {
             EscapeAction::CloseQrDialog => {
                 let app_h = app.clone();
                 let w = win.to_string();
@@ -10289,9 +10347,12 @@ fn activate_tab_with_emit(
 
     #[cfg(not(target_os = "linux"))]
     {
+        if was_finding && let Some(prev_view) = app.get_webview(&content_label(previous)) {
+            let _ = prev_view.eval(platform::webview::build_find_in_page_js("close", None));
+        }
         sync_non_linux_layers(app, win);
         let focus_topbar = snapshot.active_page.is_internal()
-            || snapshot.tools_visible
+            || has_dismissable_floating_tools(&snapshot)
             || snapshot.active_overlay.is_some();
         if focus_topbar {
             let topbar_label = topbar_label_for_window(win);
@@ -12222,7 +12283,12 @@ async fn save_page_as(
     let url = url_opt.ok_or_else(|| "Current page URL is unavailable.".to_string())?;
 
     let slug = webapp::sanitize_webapp_slug(&title, &url);
-    let suggested = format!("{slug}.mhtml");
+    let default_ext = if cfg!(target_os = "linux") {
+        "mhtml"
+    } else {
+        "html"
+    };
+    let suggested = format!("{slug}.{default_ext}");
     let chosen = pick_save_page_path(&app, &win, suggested, initial_dir).await?;
     focus_trusted_shell(&app, &win);
 
@@ -12230,7 +12296,7 @@ async fn save_page_as(
         return Ok(None);
     };
     if dest_path.extension().is_none() {
-        dest_path.set_extension("mhtml");
+        dest_path.set_extension(default_ext);
     }
 
     #[cfg(target_os = "linux")]
@@ -12273,6 +12339,30 @@ async fn save_page_as(
         })?;
     }
 
+    #[cfg(not(target_os = "linux"))]
+    {
+        let dest_clone = dest_path.clone();
+        let page_url = url.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let bytes = if page_url.scheme() == "file" {
+                let local_path = page_url
+                    .to_file_path()
+                    .map_err(|_| "Current page path is unavailable.".to_string())?;
+                fs::read(&local_path).map_err(|err| format!("failed to read local page: {err}"))?
+            } else if is_http_or_https_url(&page_url) {
+                platform::http_get_bytes(page_url.as_str(), 25 * 1024 * 1024, 15)
+                    .map_err(|err| format!("failed to download page HTML: {err}"))?
+            } else {
+                return Err("This page scheme cannot be saved directly.".to_string());
+            };
+            write_file_atomic(&dest_clone, &bytes)
+                .map_err(|err| format!("failed to write HTML file: {err}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| format!("Save Page As task failed: {err}"))??;
+    }
+
     Ok(Some(dest_path.to_string_lossy().to_string()))
 }
 
@@ -12310,44 +12400,110 @@ fn create_webapp_shortcut(
         env::current_exe().map_err(|err| format!("failed to resolve Nimble binary: {err}"))?;
     let slug = webapp::sanitize_webapp_slug(&request.name, &url);
 
-    let mut icon_ref = "nimble".to_string();
-    if let Some(data_url) = favicon_data_url
-        && let Some(b64) = data_url.strip_prefix("data:image/png;base64,")
-        && let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
-        && let Some(apps) = webapp::applications_dir()
-        && let Some(data_home) = apps.parent()
+    #[cfg(target_os = "windows")]
     {
-        let icon_path = data_home
-            .join("icons/hicolor/64x64/apps")
-            .join(format!("nimble-webapp-{slug}.png"));
-        if write_file_atomic(&icon_path, &bytes).is_ok() {
-            icon_ref = icon_path.to_string_lossy().to_string();
+        let display_name = webapp::sanitize_shortcut_filename(&request.name, &slug);
+        let apps_dir = webapp::applications_dir()
+            .ok_or_else(|| "Could not locate Start Menu Programs directory.".to_string())?;
+        let filename = format!("{display_name}.lnk");
+        let start_menu_path = apps_dir.join(&filename);
+        webapp::create_windows_shortcut(
+            &start_menu_path,
+            &exe,
+            &url,
+            &display_name,
+            request.standalone_window,
+        )?;
+        if request.place_on_desktop
+            && let Some(desk_dir) = webapp::desktop_dir()
+        {
+            let desk_path = desk_dir.join(&filename);
+            webapp::create_windows_shortcut(
+                &desk_path,
+                &exe,
+                &url,
+                &display_name,
+                request.standalone_window,
+            )?;
+            return Ok(desk_path.to_string_lossy().to_string());
         }
+        Ok(start_menu_path.to_string_lossy().to_string())
     }
 
-    let desktop_contents = webapp::build_webapp_desktop_entry(
-        &request.name,
-        &url,
-        &exe,
-        &icon_ref,
-        request.standalone_window,
-    )?;
-
-    let apps_dir = webapp::applications_dir()
-        .ok_or_else(|| "Could not locate applications directory.".to_string())?;
-    let filename = format!("nimble-webapp-{slug}.desktop");
-    let app_desktop_path = apps_dir.join(&filename);
-    webapp::write_desktop_file(&app_desktop_path, &desktop_contents, false)?;
-
-    if request.place_on_desktop
-        && let Some(desk_dir) = webapp::desktop_dir()
+    #[cfg(target_os = "macos")]
     {
-        let desk_path = desk_dir.join(&filename);
-        webapp::write_desktop_file(&desk_path, &desktop_contents, true)?;
-        return Ok(desk_path.to_string_lossy().to_string());
+        let display_name = webapp::sanitize_shortcut_filename(&request.name, &slug);
+        let apps_dir = webapp::applications_dir()
+            .ok_or_else(|| "Could not locate Applications directory.".to_string())?;
+        let bundle_name = format!("{display_name}.app");
+        let app_bundle_path = apps_dir.join(&bundle_name);
+        webapp::create_macos_app_shortcut(
+            &app_bundle_path,
+            &exe,
+            &url,
+            &display_name,
+            &slug,
+            request.standalone_window,
+        )?;
+        if request.place_on_desktop
+            && let Some(desk_dir) = webapp::desktop_dir()
+        {
+            let desk_path = desk_dir.join(&bundle_name);
+            webapp::create_macos_app_shortcut(
+                &desk_path,
+                &exe,
+                &url,
+                &display_name,
+                &slug,
+                request.standalone_window,
+            )?;
+            return Ok(desk_path.to_string_lossy().to_string());
+        }
+        Ok(app_bundle_path.to_string_lossy().to_string())
     }
 
-    Ok(app_desktop_path.to_string_lossy().to_string())
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let mut icon_ref = "nimble".to_string();
+        if let Some(data_url) = favicon_data_url
+            && let Some(b64) = data_url.strip_prefix("data:image/png;base64,")
+            && let Ok(bytes) =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+            && let Some(apps) = webapp::applications_dir()
+            && let Some(data_home) = apps.parent()
+        {
+            let icon_path = data_home
+                .join("icons/hicolor/64x64/apps")
+                .join(format!("nimble-webapp-{slug}.png"));
+            if write_file_atomic(&icon_path, &bytes).is_ok() {
+                icon_ref = icon_path.to_string_lossy().to_string();
+            }
+        }
+
+        let desktop_contents = webapp::build_webapp_desktop_entry(
+            &request.name,
+            &url,
+            &exe,
+            &icon_ref,
+            request.standalone_window,
+        )?;
+
+        let apps_dir = webapp::applications_dir()
+            .ok_or_else(|| "Could not locate applications directory.".to_string())?;
+        let filename = format!("nimble-webapp-{slug}.desktop");
+        let app_desktop_path = apps_dir.join(&filename);
+        webapp::write_desktop_file(&app_desktop_path, &desktop_contents, false)?;
+
+        if request.place_on_desktop
+            && let Some(desk_dir) = webapp::desktop_dir()
+        {
+            let desk_path = desk_dir.join(&filename);
+            webapp::write_desktop_file(&desk_path, &desktop_contents, true)?;
+            return Ok(desk_path.to_string_lossy().to_string());
+        }
+
+        Ok(app_desktop_path.to_string_lossy().to_string())
+    }
 }
 
 #[tauri::command]
@@ -12364,13 +12520,15 @@ fn set_chrome_input_region(
     if rects.len() > 16 {
         return Err("invalid browser chrome input region".to_string());
     }
-    let (changed_bounds, opening_tab_ui) = {
+    let (changed_bounds, opening_tab_ui, non_linux_layer_changed) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         let inner = browser
             .windows
             .get_mut(&win)
             .ok_or("window is unavailable")?;
         let prev = chrome_surface_bounds(&inner.snapshot);
+        let prev_tab_ui = inner.snapshot.tab_ui;
+        let prev_suggestions_open = inner.suggestions_open;
         inner.chrome_rects = rects;
         if let Some(mut slots) = tab_drop_slots {
             slots.truncate(128);
@@ -12384,10 +12542,14 @@ fn set_chrome_input_region(
             inner.suggestions_open = open;
         }
         let next = chrome_surface_bounds(&inner.snapshot);
-        ((prev != next).then_some(next), opening)
+        let layer_changed = prev != next
+            || prev_tab_ui != inner.snapshot.tab_ui
+            || prev_suggestions_open != inner.suggestions_open;
+        ((prev != next).then_some(next), opening, layer_changed)
     };
     #[cfg(target_os = "linux")]
     {
+        let _ = non_linux_layer_changed;
         if let Some(bounds) = changed_bounds {
             apply_webview_bounds(&app, &topbar_label_for_window(&win), bounds)?;
         }
@@ -12396,7 +12558,9 @@ fn set_chrome_input_region(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = changed_bounds;
-        sync_non_linux_layers(&app, &win);
+        if non_linux_layer_changed {
+            sync_non_linux_layers(&app, &win);
+        }
     }
     if opening_tab_ui
         && app
@@ -13166,7 +13330,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                             inner.snapshot.qr_dialog.is_some(),
                             inner.snapshot.find_in_page.visible,
                             inner.snapshot.active_overlay,
-                            inner.snapshot.tools_visible,
+                            has_dismissable_floating_tools(&inner.snapshot),
                             inner.suggestions_open,
                             shell_has_focus,
                         );
@@ -13339,12 +13503,16 @@ fn sidebar_transition_finished(
     };
 
     if changed {
-        let chrome_surface = chrome_surface_bounds(&snapshot);
-        let topbar_label = topbar_label_for_window(&win);
-        let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
-        sync_chrome_input_from_state(&app, &win);
         #[cfg(target_os = "linux")]
-        backdrop::notify_state_changed(&app, &win);
+        {
+            let chrome_surface = chrome_surface_bounds(&snapshot);
+            let topbar_label = topbar_label_for_window(&win);
+            let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
+            sync_chrome_input_from_state(&app, &win);
+            backdrop::notify_state_changed(&app, &win);
+        }
+        #[cfg(not(target_os = "linux"))]
+        sync_non_linux_layers(&app, &win);
         emit_shell_state(&app, &win, &snapshot);
     }
 
@@ -13375,12 +13543,16 @@ fn popup_transition_finished(
     };
 
     if changed {
-        let chrome_surface = chrome_surface_bounds(&snapshot);
-        let topbar_label = topbar_label_for_window(&win);
-        let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
-        sync_chrome_input_from_state(&app, &win);
         #[cfg(target_os = "linux")]
-        backdrop::notify_state_changed(&app, &win);
+        {
+            let chrome_surface = chrome_surface_bounds(&snapshot);
+            let topbar_label = topbar_label_for_window(&win);
+            let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
+            sync_chrome_input_from_state(&app, &win);
+            backdrop::notify_state_changed(&app, &win);
+        }
+        #[cfg(not(target_os = "linux"))]
+        sync_non_linux_layers(&app, &win);
         emit_shell_state(&app, &win, &snapshot);
     }
 
@@ -13411,12 +13583,16 @@ fn tools_transition_finished(
     };
 
     if changed {
-        let chrome_surface = chrome_surface_bounds(&snapshot);
-        let topbar_label = topbar_label_for_window(&win);
-        let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
-        sync_chrome_input_from_state(&app, &win);
         #[cfg(target_os = "linux")]
-        backdrop::notify_state_changed(&app, &win);
+        {
+            let chrome_surface = chrome_surface_bounds(&snapshot);
+            let topbar_label = topbar_label_for_window(&win);
+            let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
+            sync_chrome_input_from_state(&app, &win);
+            backdrop::notify_state_changed(&app, &win);
+        }
+        #[cfg(not(target_os = "linux"))]
+        sync_non_linux_layers(&app, &win);
         emit_shell_state(&app, &win, &snapshot);
     }
 
@@ -15103,6 +15279,10 @@ fn flush_all_state_and_schedule_restart(app: &AppHandle, state: &ShellState) {
             let _ = fs::remove_file(external_open_socket_path());
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        tauri_plugin_single_instance::destroy(app);
+    }
 
     let app_for_restart = app.clone();
     std::thread::spawn(move || {
@@ -15353,7 +15533,15 @@ fn end_tab_process(
         })?;
     }
 
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(view) = app.get_webview(&content_label(tab_id)) {
+            let _ = view.close();
+        }
+    }
+
     sync_shell_after_mutation(&app, &state, &window_label, |inner| {
+        inner.navigated_tabs.remove(&tab_id);
         if let Some(url) = target_url {
             inner.pending_restore_urls.insert(tab_id, url);
         }
@@ -15667,7 +15855,14 @@ fn autofill_active_tab(
         Ok(rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false))
     }
     #[cfg(not(target_os = "linux"))]
-    Ok(false)
+    {
+        if let Some(view) = app.get_webview(&content_label(tab_id)) {
+            view.eval(&js)
+                .map_err(|err| format!("failed to autofill active tab: {err}"))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -20583,6 +20778,49 @@ mod tests {
                 inner.snapshot.content_rect.y,
                 layout::chrome_top_height(layout, true, 2, false, false)
             );
+        }
+    }
+
+    #[test]
+    fn dismissable_floating_tools_distinguishes_docked_vs_floating_and_fullscreen() {
+        let mut inner = test_shell_inner();
+        inner.snapshot.browser_layout = BrowserLayout::NimbleFloating;
+        inner.snapshot.tools_visible = false;
+        assert!(!has_dismissable_floating_tools(&inner.snapshot));
+        inner.snapshot.tools_visible = true;
+        assert!(has_dismissable_floating_tools(&inner.snapshot));
+
+        // Docked layouts keep tools_visible = true permanently, so Escape must propagate to pages.
+        for docked in [
+            BrowserLayout::Compact,
+            BrowserLayout::Utility,
+            BrowserLayout::Workspace,
+            BrowserLayout::Centered,
+            BrowserLayout::Classic,
+        ] {
+            inner.snapshot.browser_layout = docked;
+            inner.snapshot.fullscreen = false;
+            inner.snapshot.app_mode = false;
+            inner.snapshot.tools_visible = true;
+            assert!(!has_dismissable_floating_tools(&inner.snapshot));
+            assert_eq!(
+                decide_escape_action(
+                    false,
+                    false,
+                    None,
+                    has_dismissable_floating_tools(&inner.snapshot),
+                    false,
+                    false
+                ),
+                EscapeAction::PropagateToFocusedWidget
+            );
+
+            // In fullscreen or app_mode, floating tools become dismissable again.
+            inner.snapshot.fullscreen = true;
+            assert!(has_dismissable_floating_tools(&inner.snapshot));
+            inner.snapshot.fullscreen = false;
+            inner.snapshot.app_mode = true;
+            assert!(has_dismissable_floating_tools(&inner.snapshot));
         }
     }
 }

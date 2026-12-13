@@ -132,92 +132,120 @@ pub fn is_spellcheck_runtime_available() -> bool {
 }
 
 pub fn get_default_browser_status() -> DefaultBrowserStatus {
-    if let Ok(output) = Command::new("xdg-settings")
-        .args(["get", "default-web-browser"])
-        .output()
-        && output.status.success()
+    #[cfg(not(target_os = "linux"))]
     {
-        let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return DefaultBrowserStatus {
-            is_default: current == "nimble.desktop",
-            current_default: current,
-            supported: true,
-        };
+        DefaultBrowserStatus {
+            is_default: false,
+            current_default: String::new(),
+            supported: false,
+        }
     }
 
-    if let Ok(output) = Command::new("xdg-mime")
-        .args(["query", "default", "x-scheme-handler/https"])
-        .output()
-        && output.status.success()
+    #[cfg(target_os = "linux")]
     {
-        let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return DefaultBrowserStatus {
-            is_default: current == "nimble.desktop",
-            current_default: current,
-            supported: true,
-        };
-    }
+        if let Ok(output) = Command::new("xdg-settings")
+            .args(["get", "default-web-browser"])
+            .output()
+            && output.status.success()
+        {
+            let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return DefaultBrowserStatus {
+                is_default: current == "nimble.desktop",
+                current_default: current,
+                supported: true,
+            };
+        }
 
-    DefaultBrowserStatus {
-        is_default: false,
-        current_default: String::new(),
-        supported: false,
+        if let Ok(output) = Command::new("xdg-mime")
+            .args(["query", "default", "x-scheme-handler/https"])
+            .output()
+            && output.status.success()
+        {
+            let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return DefaultBrowserStatus {
+                is_default: current == "nimble.desktop",
+                current_default: current,
+                supported: true,
+            };
+        }
+
+        DefaultBrowserStatus {
+            is_default: false,
+            current_default: String::new(),
+            supported: false,
+        }
     }
 }
 
 pub fn set_nimble_as_default_browser() -> Result<DefaultBrowserStatus, String> {
-    if let Some(apps_dir) = crate::webapp::applications_dir() {
-        let desktop_path = apps_dir.join("nimble.desktop");
-        let needs_write = match fs::read_to_string(&desktop_path) {
-            Ok(existing) => {
-                !existing.contains("MimeType=")
-                    || !existing.contains("application/pdf")
-                    || existing.contains("__NIMBLE_BIN__")
+    #[cfg(target_os = "windows")]
+    {
+        Err("Set Nimble as default in Windows Settings → Apps → Default apps.".to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Err(
+            "Set Nimble as default in System Settings → Desktop & Dock → Default web browser."
+                .to_string(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(apps_dir) = crate::webapp::applications_dir() {
+            let desktop_path = apps_dir.join("nimble.desktop");
+            let needs_write = match fs::read_to_string(&desktop_path) {
+                Ok(existing) => {
+                    !existing.contains("MimeType=")
+                        || !existing.contains("application/pdf")
+                        || existing.contains("__NIMBLE_BIN__")
+                }
+                Err(_) => true,
+            };
+            if needs_write {
+                let exe = env::current_exe()
+                    .map_err(|err| format!("failed to resolve Nimble executable path: {err}"))?;
+                let content =
+                    BUNDLED_DESKTOP_TEMPLATE.replace("__NIMBLE_BIN__", &exe.to_string_lossy());
+                fs::create_dir_all(&apps_dir)
+                    .map_err(|err| format!("failed to create applications dir: {err}"))?;
+                fs::write(&desktop_path, content.as_bytes())
+                    .map_err(|err| format!("failed to write nimble.desktop: {err}"))?;
+                let _ = Command::new("update-desktop-database")
+                    .arg(&apps_dir)
+                    .output();
             }
-            Err(_) => true,
-        };
-        if needs_write {
-            let exe = env::current_exe()
-                .map_err(|err| format!("failed to resolve Nimble executable path: {err}"))?;
-            let content =
-                BUNDLED_DESKTOP_TEMPLATE.replace("__NIMBLE_BIN__", &exe.to_string_lossy());
-            fs::create_dir_all(&apps_dir)
-                .map_err(|err| format!("failed to create applications dir: {err}"))?;
-            fs::write(&desktop_path, content.as_bytes())
-                .map_err(|err| format!("failed to write nimble.desktop: {err}"))?;
-            let _ = Command::new("update-desktop-database")
-                .arg(&apps_dir)
-                .output();
         }
-    }
 
-    let xdg_settings_ok = Command::new("xdg-settings")
-        .args(["set", "default-web-browser", "nimble.desktop"])
-        .output()
-        .is_ok_and(|out| out.status.success());
-
-    if !xdg_settings_ok {
-        let mime_out = Command::new("xdg-mime")
-            .args([
-                "default",
-                "nimble.desktop",
-                "x-scheme-handler/http",
-                "x-scheme-handler/https",
-                "text/html",
-            ])
+        let xdg_settings_ok = Command::new("xdg-settings")
+            .args(["set", "default-web-browser", "nimble.desktop"])
             .output()
-            .map_err(|err| format!("failed to run xdg-mime: {err}"))?;
-        if !mime_out.status.success() {
-            let stderr = String::from_utf8_lossy(&mime_out.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                "Could not register nimble.desktop as default browser".to_string()
-            } else {
-                stderr
-            });
-        }
-    }
+            .is_ok_and(|out| out.status.success());
 
-    Ok(get_default_browser_status())
+        if !xdg_settings_ok {
+            let mime_out = Command::new("xdg-mime")
+                .args([
+                    "default",
+                    "nimble.desktop",
+                    "x-scheme-handler/http",
+                    "x-scheme-handler/https",
+                    "text/html",
+                ])
+                .output()
+                .map_err(|err| format!("failed to run xdg-mime: {err}"))?;
+            if !mime_out.status.success() {
+                let stderr = String::from_utf8_lossy(&mime_out.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    "Could not register nimble.desktop as default browser".to_string()
+                } else {
+                    stderr
+                });
+            }
+        }
+
+        Ok(get_default_browser_status())
+    }
 }
 
 #[cfg(test)]

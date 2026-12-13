@@ -5673,7 +5673,10 @@ async function init(): Promise<void> {
       if (now - lastShellSlashTapMs <= 350) {
         lastShellSlashTapMs = 0;
         event.preventDefault();
-        if (latestSnapshot?.toolsVisible) {
+        const isDockedActive =
+          document.documentElement.dataset.dockedChrome === "true" &&
+          !latestSnapshot?.fullscreen;
+        if (latestSnapshot?.toolsVisible && !isDockedActive) {
           const next = await invoke<ShellSnapshot>("dismiss_tools_outside");
           render(next);
         } else {

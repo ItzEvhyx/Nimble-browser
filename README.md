@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest stable release: v1.0.0</strong>
+  <strong>Latest stable release: v1.0.1</strong>
 </p>
 
 <p align="center">
@@ -173,7 +173,7 @@ Re-run the same terminal command used to install Nimble. The installer replaces 
 To install or pin a specific version tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.1
 ```
 
 ## Uninstalling

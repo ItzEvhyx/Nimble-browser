@@ -556,7 +556,13 @@ export function createPowerControls(options: PowerControlsOptions) {
     try {
       const status = await invoke<DefaultBrowserStatus>("get_default_browser_status");
       if (!status.supported) {
-        defaultBrowserStatusEl.textContent = "xdg-settings is unavailable on this system.";
+        const os = currentOs();
+        defaultBrowserStatusEl.textContent =
+          os === "windows"
+            ? "Set Nimble as default in Windows Settings → Apps → Default apps."
+            : os === "macos"
+              ? "Set Nimble as default in System Settings → Desktop & Dock → Default web browser."
+              : "xdg-settings is unavailable on this system.";
         setDefaultBrowserBtn.disabled = true;
       } else if (status.isDefault) {
         defaultBrowserStatusEl.textContent = "Nimble is your default browser.";
