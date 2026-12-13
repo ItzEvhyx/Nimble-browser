@@ -4,13 +4,13 @@
 #
 # Usage:
 #   Install / Update: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash
-#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.2
+#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.3
 #   Uninstall:        curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --uninstall
 
 set -euo pipefail
 
 REPO="ItzEvhyx/Nimble-browser"
-FALLBACK_VERSION="v1.0.2"
+FALLBACK_VERSION="v1.0.3"
 PREFIX="${NIMBLE_PREFIX:-${HOME}/.local}"
 BIN_DIR="${PREFIX}/bin"
 BIN_PATH="${BIN_DIR}/nimble"
@@ -48,7 +48,7 @@ Usage:
   installer.sh [options]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g. v1.0.2)
+  --version <tag>   Install a specific release tag (e.g. v1.0.3)
   --no-launch       Do not automatically launch Nimble after installing
   --uninstall       Remove the Nimble binary, desktop launcher, and icons
   --purge           With --uninstall, also delete local Nimble profile data

@@ -1,6 +1,6 @@
 [package]
 name = "nimble"
-version = "1.0.2"
+version = "1.0.3"
 description = "Nimble personal desktop browser"
 authors = ["Yhvhan"]
 edition = "2024"
@@ -50,6 +50,7 @@ webview2-com = "0.39"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Registry",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
@@ -63,6 +64,15 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSObject",
+    "NSString",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CALayer",
+] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSApplication",
@@ -71,10 +81,15 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSResponder",
     "NSView",
     "NSWindow",
+    "objc2-quartz-core",
 ] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
+    "WKUserContentController",
     "WKWebView",
+    "WKWebViewConfiguration",
 ] }
 
 

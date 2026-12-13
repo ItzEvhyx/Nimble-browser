@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1445,8 +1445,82 @@ fn resolve_windows_chrome_scale(window: &tauri::Window) -> f64 {
     }
 }
 
-/// Synchronizes `shell-topbar` bounds, content WebView visibility/bounds (including split
-/// view), and exact native Win32/AppKit Z-order on Windows and macOS.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct NonLinuxLayerCache {
+    topbar_bounds: Option<LogicalRect>,
+    mode: Option<platform::webview::NonLinuxChromeMode>,
+    visible_bounds: HashMap<u64, LogicalRect>,
+    visible_order: Vec<u64>,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn non_linux_layer_caches() -> &'static Mutex<HashMap<String, NonLinuxLayerCache>> {
+    static CACHES: OnceLock<Mutex<HashMap<String, NonLinuxLayerCache>>> = OnceLock::new();
+    CACHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clear_non_linux_window_layer_cache(win: &str) {
+    if let Ok(mut map) = non_linux_layer_caches().lock() {
+        map.remove(win);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clear_non_linux_content_caches(label: &str) {
+    #[cfg(target_os = "windows")]
+    platform::webview::windows::clear_content_corner_cache(label);
+    #[cfg(target_os = "macos")]
+    platform::webview::macos::clear_content_corner_cache(label);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_non_linux_content_corners(
+    view: &Webview,
+    label: &str,
+    snapshot: &ShellSnapshot,
+    tab_id: u64,
+    scaled_rect: LogicalRect,
+    chrome_scale: f64,
+    window_scale: f64,
+) {
+    let mask = platform::webview::compute_content_corner_mask(snapshot, tab_id);
+    #[cfg(target_os = "windows")]
+    {
+        let phys_w = (scaled_rect.width * window_scale).round() as i32;
+        let phys_h = (scaled_rect.height * window_scale).round() as i32;
+        let radius_phys = if mask.radius_logical > 0.0 {
+            (mask.radius_logical * chrome_scale * window_scale).round() as i32
+        } else {
+            0
+        };
+        platform::webview::windows::apply_content_corner_clip(
+            view,
+            label,
+            phys_w,
+            phys_h,
+            radius_phys,
+            mask.round_top_left,
+            mask.round_top_right,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (scaled_rect, chrome_scale, window_scale);
+        platform::webview::macos::apply_content_corner_clip(
+            view,
+            label,
+            mask.radius_logical,
+            mask.round_top_left,
+            mask.round_top_right,
+        );
+    }
+}
+
+/// Synchronizes `shell-topbar` bounds, content WebView visibility/bounds/rounded-corners
+/// (including split view), and exact native Win32/AppKit Z-order on Windows and macOS.
+/// Caches last-applied geometry & Z-order per window to avoid redundant OS redraws.
 #[cfg(not(target_os = "linux"))]
 fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     let state = app.state::<ShellState>();
@@ -1461,6 +1535,12 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
             inner.chrome_scale,
         )
     };
+
+    let window_scale = app
+        .get_window(win)
+        .and_then(|w| w.scale_factor().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(snapshot.viewport.scale_factor.max(1.0));
 
     let mode = platform::webview::compute_non_linux_chrome_mode(
         &snapshot,
@@ -1477,8 +1557,6 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     );
 
     let topbar_label = topbar_label_for_window(win);
-    let _ = apply_webview_bounds(app, &topbar_label, chrome_rect);
-
     let visible_web = snapshot.visible_web_tabs();
     let visible_ids: HashSet<u64> = visible_web.iter().map(|(id, _)| *id).collect();
     let active_unloaded = snapshot
@@ -1488,8 +1566,43 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     let hide_all_content = (snapshot.active_page.is_internal() || active_unloaded)
         && snapshot.visible_split().is_none();
 
+    let next_visible_order: Vec<u64> = if hide_all_content {
+        Vec::new()
+    } else {
+        visible_web.iter().map(|(id, _)| *id).collect()
+    };
+
+    let (topbar_changed, mode_or_order_changed, prev_visible_bounds) = {
+        let mut caches = non_linux_layer_caches()
+            .lock()
+            .expect("layer cache lock poisoned");
+        let entry = caches.entry(win.to_string()).or_default();
+        let topbar_changed = entry.topbar_bounds != Some(chrome_rect);
+        let mode_or_order_changed =
+            entry.mode != Some(mode) || entry.visible_order != next_visible_order;
+        let prev_visible = entry.visible_bounds.clone();
+        entry.topbar_bounds = Some(chrome_rect);
+        entry.mode = Some(mode);
+        entry.visible_order = next_visible_order;
+        entry.visible_bounds.clear();
+        if !hide_all_content {
+            for (tab_id, rect) in &visible_web {
+                entry.visible_bounds.insert(
+                    *tab_id,
+                    platform::webview::scale_rect_for_window(*rect, chrome_scale),
+                );
+            }
+        }
+        (topbar_changed, mode_or_order_changed, prev_visible)
+    };
+
+    if topbar_changed {
+        let _ = apply_webview_bounds(app, &topbar_label, chrome_rect);
+    }
+
     for tab in &snapshot.tabs {
         if (hide_all_content || !visible_ids.contains(&tab.id))
+            && (prev_visible_bounds.contains_key(&tab.id) || mode_or_order_changed)
             && let Some(view) = app.get_webview(&content_label(tab.id))
         {
             let _ = view.hide();
@@ -1501,31 +1614,81 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
             let label = content_label(*tab_id);
             if let Some(view) = app.get_webview(&label) {
                 let scaled = platform::webview::scale_rect_for_window(*rect, chrome_scale);
-                let _ = apply_webview_bounds(app, &label, scaled);
-                let _ = view.show();
+                let bounds_changed = prev_visible_bounds.get(tab_id) != Some(&scaled);
+                if bounds_changed {
+                    let _ = apply_webview_bounds(app, &label, scaled);
+                }
+                apply_non_linux_content_corners(
+                    &view,
+                    &label,
+                    &snapshot,
+                    *tab_id,
+                    scaled,
+                    chrome_scale,
+                    window_scale,
+                );
+                if !prev_visible_bounds.contains_key(tab_id) {
+                    let _ = view.show();
+                }
             }
         }
     }
 
-    match mode {
-        platform::webview::NonLinuxChromeMode::BelowContent => {
-            if let Some(topbar) = app.get_webview(&topbar_label) {
-                lower_non_linux_webview(&topbar);
-            }
-            if !hide_all_content {
-                for (tab_id, _) in &visible_web {
-                    if let Some(view) = app.get_webview(&content_label(*tab_id)) {
-                        raise_non_linux_webview(&view);
+    if mode_or_order_changed {
+        match mode {
+            platform::webview::NonLinuxChromeMode::BelowContent => {
+                if let Some(topbar) = app.get_webview(&topbar_label) {
+                    lower_non_linux_webview(&topbar);
+                }
+                if !hide_all_content {
+                    for (tab_id, _) in &visible_web {
+                        if let Some(view) = app.get_webview(&content_label(*tab_id)) {
+                            raise_non_linux_webview(&view);
+                        }
                     }
                 }
             }
-        }
-        platform::webview::NonLinuxChromeMode::AboveTopStrip { .. }
-        | platform::webview::NonLinuxChromeMode::AboveFullViewport => {
-            if let Some(topbar) = app.get_webview(&topbar_label) {
-                raise_non_linux_webview(&topbar);
+            platform::webview::NonLinuxChromeMode::AboveTopStrip { .. }
+            | platform::webview::NonLinuxChromeMode::AboveFullViewport => {
+                if let Some(topbar) = app.get_webview(&topbar_label) {
+                    raise_non_linux_webview(&topbar);
+                }
             }
         }
+    }
+}
+
+/// Handles a verified `//` double-slash trigger from any content webpage (Windows WebView2,
+/// macOS WKWebView, or Linux WebKit2GTK) across all 6 layouts:
+/// - In Nimble Floating (or fullscreen/app mode): reveals floating browser controls & focuses
+///   the address bar (or dismisses floating tools if already open).
+/// - In docked layouts (Compact, Utility, Workspace, Centered, Classic): focuses & selects the
+///   address bar, matching `src/main.ts` 1:1.
+pub(crate) fn trigger_content_double_slash(app: &AppHandle, win: &str) {
+    let state = app.state::<ShellState>();
+    let action = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        if browser.shortcut_recording {
+            return;
+        }
+        let Some(inner) = browser.windows.get(win) else {
+            return;
+        };
+        if inner.snapshot.tab_ui.is_some() {
+            return;
+        }
+        if has_dismissable_floating_tools(&inner.snapshot) {
+            Some(false)
+        } else {
+            Some(true)
+        }
+    };
+    match action {
+        Some(true) => focus_address_bar(app, win),
+        Some(false) => {
+            let _ = dismiss_tools_and_overlays(app, &state, win);
+        }
+        None => {}
     }
 }
 
@@ -1681,9 +1844,8 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         return false;
     }
 
-    // Double-tap `/` without modifiers reveals floating browser controls & focuses the address bar
-    // from any focused content webpage (matching Linux GTK's `//` shortcut behavior).
-    // On macOS, let the shell webview's own `!isTypingInInput` guard handle `//` on internal pages.
+    // Fallback double-tap `/` handler (primary detection runs in the DocumentStart capture script
+    // with full DOM input awareness & single-`/` site search deferral).
     if !ctrl_held
         && !shift_held
         && !alt_held
@@ -1694,7 +1856,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         let should_focus = {
             let mut browser = state.browser.lock().expect("shell state lock poisoned");
             if let Some(inner) = browser.windows.get_mut(win) {
-                if !inner.snapshot.tools_visible {
+                if !has_dismissable_floating_tools(&inner.snapshot) {
                     if inner
                         .last_slash_tap
                         .take()
@@ -1717,7 +1879,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
             let app_h = app.clone();
             let w = win.to_string();
             tauri::async_runtime::spawn(async move {
-                focus_address_bar(&app_h, &w);
+                trigger_content_double_slash(&app_h, &w);
             });
             return true;
         }
@@ -3738,7 +3900,13 @@ fn recompute_layout_and_visibility(
         .copied()
         .unwrap_or(DEFAULT_ZOOM_PERCENT);
     inner.snapshot.preferences = preferences.clone();
-    inner.snapshot.downloads = downloads.items();
+    let needs_downloads = matches!(inner.snapshot.active_page, ShellPage::Downloads)
+        || active_popup == Some(ActiveOverlay::Downloads);
+    if needs_downloads {
+        inner.snapshot.downloads = downloads.items();
+    } else {
+        inner.snapshot.downloads.clear();
+    }
     inner.snapshot.has_active_download = downloads.has_active();
     inner.snapshot.aggregate_download_progress = downloads.aggregate_progress();
     inner.snapshot.can_reopen_closed_tab = !inner.closed_tabs.is_empty();
@@ -3762,8 +3930,16 @@ fn recompute_layout_and_visibility(
         }
         inner.snapshot.workspaces = workspace_store.summaries();
         inner.snapshot.active_workspace_id = workspace_store.active_workspace_id.clone();
-        inner.snapshot.history = history.entries();
-        inner.snapshot.quick_sites = quick_sites_store.top_sites();
+        if matches!(inner.snapshot.active_page, ShellPage::History) {
+            inner.snapshot.history = history.entries();
+        } else {
+            inner.snapshot.history.clear();
+        }
+        if sidebar_open {
+            inner.snapshot.quick_sites = quick_sites_store.top_sites();
+        } else {
+            inner.snapshot.quick_sites.clear();
+        }
         inner.snapshot.pinned_projects = pinned_projects.list();
     } else {
         inner.snapshot.workspaces.clear();
@@ -3781,7 +3957,9 @@ fn recompute_layout_and_visibility(
     };
     let active_tab_stats = inner.tab_shields.get(&inner.snapshot.active_tab);
     inner.snapshot.shields = shields.snapshot_for(active_host.as_deref(), active_tab_stats);
-    inner.snapshot.site_permissions = if inner.private_session_id.is_none() {
+    inner.snapshot.site_permissions = if inner.private_session_id.is_none()
+        && matches!(inner.snapshot.active_page, ShellPage::Settings)
+    {
         site_permissions.entries()
     } else {
         Vec::new()
@@ -4639,11 +4817,34 @@ fn fetch_icon_url_bytes(url: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+type FaviconFetchCache = Mutex<HashMap<String, (Instant, Option<String>)>>;
+
+fn high_res_favicon_cache() -> &'static FaviconFetchCache {
+    static CACHE: OnceLock<FaviconFetchCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn fetch_high_res_site_icon_data_url(
     origin: &str,
     page_url: &str,
     dom_candidates: &[String],
 ) -> Option<String> {
+    const FAVICON_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+    const FAVICON_CACHE_MAX_ENTRIES: usize = 128;
+
+    let cache_key = if dom_candidates.is_empty() && !origin.is_empty() {
+        Some(origin.to_string())
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key
+        && let Ok(cache) = high_res_favicon_cache().lock()
+        && let Some((ts, cached)) = cache.get(key)
+        && ts.elapsed() < FAVICON_CACHE_TTL
+    {
+        return cached.clone();
+    }
+
     let mut candidates: Vec<String> = Vec::new();
     for c in dom_candidates {
         if !candidates.contains(c) {
@@ -4671,6 +4872,7 @@ fn fetch_high_res_site_icon_data_url(
     }
 
     let mut best: Option<(String, u32)> = None;
+    let mut resolved: Option<String> = None;
     for candidate in candidates.into_iter().take(6) {
         let Some(bytes) = fetch_icon_url_bytes(&candidate) else {
             continue;
@@ -4679,13 +4881,35 @@ fn fetch_high_res_site_icon_data_url(
             continue;
         };
         if px >= crate::quick_sites::HIGH_RES_ICON_MIN_PX {
-            return Some(data_url);
+            resolved = Some(data_url);
+            break;
         }
         if best.as_ref().is_none_or(|(_, best_px)| px > *best_px) {
             best = Some((data_url, px));
         }
     }
-    best.filter(|(_, px)| *px >= 32).map(|(url, _)| url)
+    if resolved.is_none() {
+        resolved = best.filter(|(_, px)| *px >= 32).map(|(url, _)| url);
+    }
+
+    if let Some(key) = cache_key
+        && let Ok(mut cache) = high_res_favicon_cache().lock()
+    {
+        if cache.len() >= FAVICON_CACHE_MAX_ENTRIES {
+            let now = Instant::now();
+            cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < FAVICON_CACHE_TTL);
+            if cache.len() >= FAVICON_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(key, (Instant::now(), resolved.clone()));
+    }
+    resolved
 }
 
 fn quick_site_upgrade_attempted_origins() -> &'static Mutex<HashSet<String>> {
@@ -5609,6 +5833,54 @@ fn nimble_auth_user_script() -> webkit2gtk::UserScript {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_slash_nonce() -> &'static str {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    NONCE.get_or_init(platform::webview::generate_content_slash_nonce)
+}
+
+#[cfg(target_os = "linux")]
+fn nimble_slash_user_script() -> webkit2gtk::UserScript {
+    let source = platform::webview::build_double_slash_content_script(
+        linux_slash_nonce(),
+        platform::webview::SlashTransport::WebKitMessageHandler,
+    );
+    webkit2gtk::UserScript::new(
+        &source,
+        webkit2gtk::UserContentInjectedFrames::AllFrames,
+        webkit2gtk::UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn attach_slash_handler_to_manager(
+    app: &AppHandle,
+    win: &str,
+    manager: &webkit2gtk::UserContentManager,
+) {
+    use webkit2gtk::UserContentManagerExt;
+
+    if manager.register_script_message_handler("nimbleSlash") {
+        manager.add_script(&nimble_slash_user_script());
+        let app_slash = app.clone();
+        let win_slash = win.to_string();
+        manager.connect_script_message_received(Some("nimbleSlash"), move |_mgr, js_result| {
+            let Some(val) = js_result.js_value() else {
+                return;
+            };
+            if val.to_string() == linux_slash_nonce() {
+                let app_h = app_slash.clone();
+                let win_l = win_slash.clone();
+                glib::idle_add_local_once(move || {
+                    trigger_content_double_slash(&app_h, &win_l);
+                });
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn create_tab_user_content_manager(
     app: &AppHandle,
     win: &str,
@@ -5631,6 +5903,7 @@ fn create_tab_user_content_manager(
     };
 
     attach_spellcheck_handler_to_manager(app, win, id, &manager, &prefs);
+    attach_slash_handler_to_manager(app, win, &manager);
 
     if !is_private_win && manager.register_script_message_handler("nimbleAuth") {
         let auth_script = nimble_auth_user_script();
@@ -5791,6 +6064,7 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
             prefs.spellcheck_enabled,
             &prefs.default_font_family,
         ));
+        manager.add_script(&nimble_slash_user_script());
     }
 }
 
@@ -6459,6 +6733,7 @@ fn attach_webkit_policy_and_new_window(
                 &config,
             );
         }
+        attach_slash_handler_to_manager(&app_for_create, &win_for_create, &child_ucm);
         let child_wv = webkit2gtk::WebView::builder()
             .related_view(opener_wv)
             .user_content_manager(&child_ucm)
@@ -8452,6 +8727,15 @@ fn create_content_with_session(
         let active_dl_map: std::sync::Arc<Mutex<HashMap<String, (u64, PathBuf)>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
 
+        let slash_nonce = platform::webview::generate_content_slash_nonce();
+        let slash_transport = if cfg!(target_os = "windows") {
+            platform::webview::SlashTransport::WindowsWebMessage
+        } else {
+            platform::webview::SlashTransport::WebKitMessageHandler
+        };
+        let slash_init_script =
+            platform::webview::build_double_slash_content_script(&slash_nonce, slash_transport);
+
         #[allow(unused_mut)]
         let mut builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
             .data_directory(profile.to_path_buf())
@@ -8459,6 +8743,7 @@ fn create_content_with_session(
             .devtools(true)
             .zoom_hotkeys_enabled(false)
             .focused(false)
+            .initialization_script_for_all_frames(slash_init_script)
             .on_navigation(is_allowed_content_navigation)
             .on_page_load(move |webview, payload| {
                 let page_url = payload.url().clone();
@@ -8690,10 +8975,13 @@ fn create_content_with_session(
             .map_err(|error| format!("failed to create tab: {error}"))?;
 
         #[cfg(target_os = "windows")]
-        platform::webview::windows::attach_content_hooks(app, win, &view);
+        platform::webview::windows::attach_content_hooks(app, win, &view, slash_nonce);
+        #[cfg(target_os = "macos")]
+        platform::webview::macos::attach_content_hooks(app, win, &view, slash_nonce);
 
         tab_actions::apply_tab_mute(app, win, id, Some(url.as_str()));
 
+        clear_non_linux_window_layer_cache(win);
         if !show_now {
             let _ = view.hide();
         } else {
@@ -8954,10 +9242,58 @@ fn schedule_tab_selection_save(app: &AppHandle) {
 
 #[cfg(not(target_os = "linux"))]
 fn schedule_tab_selection_save(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SAVE_PENDING: AtomicBool = AtomicBool::new(false);
+    if SAVE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let app_h = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(450));
+        SAVE_PENDING.store(false, Ordering::Release);
         let state = app_h.state::<ShellState>();
         persist_session_if_enabled(&state);
+    });
+}
+
+/// Debounces `history.json` writes onto a blocking worker thread so rapid page loads and
+/// dynamic SPA title updates never block the UI thread or thrash the disk.
+fn schedule_history_save(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HISTORY_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
+    if HISTORY_SAVE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app_h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(450));
+        HISTORY_SAVE_PENDING.store(false, Ordering::Release);
+        let state = app_h.state::<ShellState>();
+        let snapshot = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            browser.history.clone()
+        };
+        let _ = snapshot.save_to_path(&state.history_path);
+    });
+}
+
+/// Debounces `quick_sites.json` writes onto a blocking worker thread.
+fn schedule_quick_sites_save(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static QS_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
+    if QS_SAVE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app_h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(450));
+        QS_SAVE_PENDING.store(false, Ordering::Release);
+        let state = app_h.state::<ShellState>();
+        let snapshot = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            browser.quick_sites_store.clone()
+        };
+        let _ = snapshot.save_to_path(&state.quick_sites_path);
     });
 }
 
@@ -9129,6 +9465,98 @@ fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
+    let win_labels = state.open_window_labels();
+    for win in win_labels {
+        let candidates: Vec<(u64, Url)> = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            let prefs = browser.preferences_for(&win);
+            if prefs.tab_sleep_minutes == 0 {
+                continue;
+            }
+            let sleep_timeout = Duration::from_secs(u64::from(prefs.tab_sleep_minutes) * 60);
+            let exclusions = prefs.sleep_exclusions.clone();
+            let Some(inner) = browser.windows.get(&win) else {
+                continue;
+            };
+            let ids = collect_tabs_ready_to_sleep(
+                inner.snapshot.active_tab,
+                &inner.snapshot.tabs,
+                &inner.tab_pages,
+                &inner.navigated_tabs,
+                &inner.pending_restore_urls,
+                &inner.tab_last_active,
+                Instant::now(),
+                sleep_timeout,
+            );
+            ids.into_iter()
+                .filter(|id| {
+                    !inner
+                        .snapshot
+                        .visible_split()
+                        .is_some_and(|pair| pair.contains(*id))
+                        && !inner.inspector_state.is_some_and(|insp| insp.tab_id == *id)
+                })
+                .filter_map(|id| {
+                    let raw_url = inner
+                        .background_navigation
+                        .get(&id)
+                        .map(|nav| nav.url.as_str())?;
+                    let parsed = Url::parse(raw_url).ok()?;
+                    if !is_allowed_content_navigation(&parsed) {
+                        return None;
+                    }
+                    if let Some(host) = host_from_url(raw_url)
+                        && exclusions.iter().any(|ex| ex == &host)
+                    {
+                        return None;
+                    }
+                    Some((id, parsed))
+                })
+                .collect()
+        };
+
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let mut slept = Vec::new();
+        for (id, url) in candidates {
+            let label = content_label(id);
+            if let Some(view) = app.get_webview(&label) {
+                #[cfg(target_os = "windows")]
+                if platform::webview::windows::is_playing_audio(&view) {
+                    continue;
+                }
+                let _ = view.close();
+                clear_non_linux_content_caches(&label);
+            }
+            slept.push((id, url));
+        }
+
+        if slept.is_empty() {
+            continue;
+        }
+        clear_non_linux_window_layer_cache(&win);
+        sync_shell_after_mutation(app, state, &win, |inner| {
+            for (id, url) in slept {
+                if inner.snapshot.active_tab == id
+                    || !inner.snapshot.tabs.iter().any(|t| t.id == id)
+                {
+                    continue;
+                }
+                inner.navigated_tabs.remove(&id);
+                inner.pending_restore_urls.insert(id, url);
+                if let Some(nav) = inner.background_navigation.get_mut(&id) {
+                    nav.is_loading = false;
+                    nav.load_progress = 0.0;
+                }
+            }
+        });
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TearOutAction {
     /// Move the single remaining tab of a secondary window directly into an existing browser window.
@@ -9194,10 +9622,16 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
     }
 
     for id in tab_ids {
-        if let Some(view) = app.get_webview(&content_label(id)) {
+        let label = content_label(id);
+        if let Some(view) = app.get_webview(&label) {
             let _ = view.close();
         }
+        #[cfg(not(target_os = "linux"))]
+        clear_non_linux_content_caches(&label);
     }
+
+    #[cfg(not(target_os = "linux"))]
+    clear_non_linux_window_layer_cache(win);
 
     #[cfg(target_os = "linux")]
     {
@@ -9433,13 +9867,17 @@ fn attach_browser_window_chrome(
                 persist_session_if_enabled(&state);
                 #[cfg(target_os = "linux")]
                 storage::linux::flush_session_cookies_sync(&app_handle_for_events);
-                let shields = state
-                    .browser
-                    .lock()
-                    .expect("shell state lock poisoned")
-                    .shields
-                    .clone();
+                let (shields, history, quick_sites) = {
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    (
+                        browser.shields.clone(),
+                        browser.history.clone(),
+                        browser.quick_sites_store.clone(),
+                    )
+                };
                 let _ = shields.save_to_path(&state.shields_path);
+                let _ = history.save_to_path(&state.history_path);
+                let _ = quick_sites.save_to_path(&state.quick_sites_path);
             }
             return;
         }
@@ -10586,9 +11024,12 @@ fn close_tab_internal(
         activate_tab(app, state, win, replacement_id)?;
     }
 
-    if let Some(view) = app.get_webview(&content_label(id)) {
+    let close_label = content_label(id);
+    if let Some(view) = app.get_webview(&close_label) {
         view.close()
             .map_err(|error| format!("failed to close tab: {error}"))?;
+        #[cfg(not(target_os = "linux"))]
+        clear_non_linux_content_caches(&close_label);
         #[cfg(target_os = "linux")]
         {
             backdrop::detach(app, win, id);
@@ -11004,8 +11445,6 @@ fn update_tab_navigation(
 
         let mut quick_sites_changed = false;
         let mut history_changed = false;
-        let mut quick_sites_to_save = None;
-        let mut history_to_save = None;
         if regular
             && browser.workspace_store.active_workspace_id.is_some()
             && (url_changed || title_changed)
@@ -11017,19 +11456,23 @@ fn update_tab_navigation(
                 browser
                     .quick_sites_store
                     .record_visit(&nav_url, &nav_title, fav.clone(), now_ms);
-            if quick_sites_changed {
-                quick_sites_to_save = Some(browser.quick_sites_store.clone());
-            }
             history_changed = browser
                 .history
                 .record_visit(&nav_url, &nav_title, fav, now_ms);
-            if history_changed {
-                history_to_save = Some(browser.history.clone());
-            }
         }
 
         let target_wins: Vec<String> = if quick_sites_changed || history_changed {
-            browser.windows.keys().cloned().collect()
+            browser
+                .windows
+                .iter()
+                .filter(|(label, inner)| {
+                    label.as_str() == win
+                        || (quick_sites_changed && inner.snapshot.sidebar_open)
+                        || (history_changed
+                            && matches!(inner.snapshot.active_page, ShellPage::History))
+                })
+                .map(|(label, _)| label.clone())
+                .collect()
         } else {
             vec![win.to_string()]
         };
@@ -11051,15 +11494,15 @@ fn update_tab_navigation(
             regular && (title_changed || url_changed),
             is_active,
             active_title,
-            quick_sites_to_save,
-            history_to_save,
+            quick_sites_changed,
+            history_changed,
         )
     };
-    if let Some(qs) = quick_sites_to_save {
-        let _ = qs.save_to_path(&state.quick_sites_path);
+    if quick_sites_to_save {
+        schedule_quick_sites_save(app);
     }
-    if let Some(hist) = history_to_save {
-        let _ = hist.save_to_path(&state.history_path);
+    if history_to_save {
+        schedule_history_save(app);
     }
     for (w, snap, plan) in updates {
         execute_surface_plan(app, &w, &snap, plan);
@@ -11110,24 +11553,31 @@ fn update_tab_favicon(app: &AppHandle, win: &str, id: u64, favicon_data_url: Opt
         if !changed {
             return;
         }
-        let mut shared_changed = false;
-        let mut quick_sites_to_save = None;
-        let mut history_to_save = None;
+        let mut quick_sites_changed = false;
+        let mut history_changed = false;
         if regular
             && let Some(ref fav) = favicon_data_url
             && browser.workspace_store.active_workspace_id.is_some()
         {
             if browser.quick_sites_store.update_favicon(&tab_url, fav) {
-                quick_sites_to_save = Some(browser.quick_sites_store.clone());
-                shared_changed = true;
+                quick_sites_changed = true;
             }
             if browser.history.update_favicon(&tab_url, fav) {
-                history_to_save = Some(browser.history.clone());
-                shared_changed = true;
+                history_changed = true;
             }
         }
-        let target_wins: Vec<String> = if shared_changed {
-            browser.windows.keys().cloned().collect()
+        let target_wins: Vec<String> = if quick_sites_changed || history_changed {
+            browser
+                .windows
+                .iter()
+                .filter(|(label, inner)| {
+                    label.as_str() == win
+                        || (quick_sites_changed && inner.snapshot.sidebar_open)
+                        || (history_changed
+                            && matches!(inner.snapshot.active_page, ShellPage::History))
+                })
+                .map(|(label, _)| label.clone())
+                .collect()
         } else {
             vec![win.to_string()]
         };
@@ -11138,13 +11588,13 @@ fn update_tab_favicon(app: &AppHandle, win: &str, id: u64, favicon_data_url: Opt
                 out.push((w, snap));
             }
         }
-        (out, regular, quick_sites_to_save, history_to_save)
+        (out, regular, quick_sites_changed, history_changed)
     };
-    if let Some(qs) = quick_sites_to_save {
-        let _ = qs.save_to_path(&state.quick_sites_path);
+    if quick_sites_to_save {
+        schedule_quick_sites_save(app);
     }
-    if let Some(hist) = history_to_save {
-        let _ = hist.save_to_path(&state.history_path);
+    if history_to_save {
+        schedule_history_save(app);
     }
     for (w, snap) in updates {
         emit_shell_state(app, &w, &snap);
@@ -11173,13 +11623,16 @@ fn replace_all_tabs_with_session(
     };
 
     for old_id in old_tab_ids {
-        if let Some(view) = app.get_webview(&content_label(old_id)) {
+        let old_label = content_label(old_id);
+        if let Some(view) = app.get_webview(&old_label) {
             #[cfg(target_os = "linux")]
             {
                 backdrop::detach(app, win, old_id);
                 remove_linux_content_tab(app, win, old_id, false);
             }
             let _ = view.close();
+            #[cfg(not(target_os = "linux"))]
+            clear_non_linux_content_caches(&old_label);
         } else {
             #[cfg(target_os = "linux")]
             {
@@ -13173,11 +13626,24 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
 
             let inspector_focused = is_inspector_focused(&gtk_window, &w);
             if mods.is_empty() && key == keys::slash && !inspector_focused {
-                let tools_visible = app_handle
-                    .state::<ShellState>()
-                    .snapshot_for(&w)
-                    .is_some_and(|s| s.tools_visible);
-                if !tools_visible {
+                // Normal web pages handle `//` inside the DocumentStart capture-phase script
+                // (with full DOM input awareness & single-`/` site search-bar deferral), and
+                // internal shell pages handle `//` in `src/main.ts`. Only use GTK capture as
+                // a fallback when Shields has disabled JavaScript on the focused web tab.
+                let needs_gtk_slash_fallback = !is_shell_focused(&gtk_window, &w) && {
+                    let state = app_handle.state::<ShellState>();
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    browser.windows.get(&w).is_some_and(|inner| {
+                        matches!(inner.snapshot.active_page, ShellPage::Web) && {
+                            let host = host_from_url(&inner.snapshot.navigation.url);
+                            browser
+                                .shields
+                                .effective_for_host(host.as_deref())
+                                .block_scripts
+                        }
+                    })
+                };
+                if needs_gtk_slash_fallback {
                     if last_slash_tap
                         .take()
                         .is_some_and(|tap| tap.elapsed() <= SLASH_DOUBLE_TAP)
@@ -13185,7 +13651,7 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                         let app_for_focus = app_handle.clone();
                         let w_for_focus = w.clone();
                         glib::idle_add_local_once(move || {
-                            focus_address_bar(&app_for_focus, &w_for_focus);
+                            trigger_content_double_slash(&app_for_focus, &w_for_focus);
                         });
                         return true;
                     }
@@ -15592,9 +16058,12 @@ fn end_tab_process(
 
     #[cfg(not(target_os = "linux"))]
     {
-        if let Some(view) = app.get_webview(&content_label(tab_id)) {
+        let label = content_label(tab_id);
+        if let Some(view) = app.get_webview(&label) {
             let _ = view.close();
         }
+        clear_non_linux_content_caches(&label);
+        clear_non_linux_window_layer_cache(&window_label);
     }
 
     sync_shell_after_mutation(&app, &state, &window_label, |inner| {
@@ -19455,7 +19924,7 @@ pub fn run() {
                 let _ = window.set_focus();
             }
 
-            // Brave-style 15-minute tab sleep timer: checks every 60s on the GTK main loop
+            // Brave-style 15-minute tab sleep timer: checks every 60s across all platforms
             // and puts inactive background web tabs to sleep without closing them.
             #[cfg(target_os = "linux")]
             {
@@ -19468,6 +19937,19 @@ pub fn run() {
                 if persist_session {
                     start_external_open_listener(app.handle().clone());
                 }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let app_for_sleep = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("nimble-tab-sleep".into())
+                    .spawn(move || {
+                        loop {
+                            std::thread::sleep(Duration::from_secs(60));
+                            let state = app_for_sleep.state::<ShellState>();
+                            sleep_inactive_tabs(&app_for_sleep, &state);
+                        }
+                    });
             }
 
             // Automatically upgrade any existing low-res Quick Sites icons in the background.
@@ -20387,6 +20869,11 @@ mod tests {
         assert!(browser.can_access_document("window-2", document));
         assert!(!browser.can_access_document(MAIN_WINDOW_LABEL, document));
 
+        // Open Downloads popup on private window and History page on regular window to verify
+        // both lazy snapshot gating and strict private/regular data isolation.
+        if let Some(priv_inner) = browser.windows.get_mut("window-2") {
+            priv_inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+        }
         let (private, _) = recompute_window_in_browser(&mut browser, "window-2", url).unwrap();
         assert!(private.private_mode && private.block_third_party_cookies);
         assert!(private.history.is_empty() && private.quick_sites.is_empty());
@@ -20396,6 +20883,10 @@ mod tests {
         assert_eq!(private.downloads.len(), 1);
         assert!(private.preferences.vertical_tabs);
 
+        if let Some(reg_inner) = browser.windows.get_mut(MAIN_WINDOW_LABEL) {
+            let active_id = reg_inner.snapshot.active_tab;
+            reg_inner.tab_pages.insert(active_id, ShellPage::History);
+        }
         let (regular, _) =
             recompute_window_in_browser(&mut browser, MAIN_WINDOW_LABEL, url).unwrap();
         assert_eq!(regular.history.len(), 1);
@@ -21101,5 +21592,77 @@ mod tests {
             inner.snapshot.app_mode = true;
             assert!(has_dismissable_floating_tools(&inner.snapshot));
         }
+    }
+
+    #[test]
+    fn lazy_snapshot_collections_skip_unused_payloads_on_web_tabs() {
+        let mut inner = test_shell_inner();
+        let home = "http://127.0.0.1:41234/new-tab";
+        let mut ws = WorkspaceStore::default();
+        let mut qs = QuickSiteStore::default();
+        qs.record_visit("https://example.com", "Example", None, 1_000);
+        let pp = PinnedProjectStore::default();
+        let mut dl = DownloadStore::default();
+        dl.start_download(
+            "archive.zip".to_string(),
+            "https://example.com/archive.zip".to_string(),
+            None,
+            Some(1024),
+        );
+        let mut hist = HistoryStore::default();
+        hist.record_visit("https://example.com", "Example", None, 1_000);
+        let prefs = UserPreferences::default();
+        let wp = test_wallpaper_store();
+        let shields = ShieldsStore::default();
+        let mut perms = SitePermissionsStore::default();
+        perms.set_permission(
+            "https://example.com",
+            SitePermissionKind::Notifications,
+            PermissionState::Allow,
+            1_000,
+        );
+
+        // On an ordinary web tab with no popups/sidebar open, heavy collections stay empty
+        // while lightweight download badge scalars remain populated.
+        inner.tab_pages.insert(0, ShellPage::Web);
+        inner.navigated_tabs.insert(0);
+        inner.snapshot.active_overlay = None;
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert!(inner.snapshot.history.is_empty());
+        assert!(inner.snapshot.downloads.is_empty());
+        assert!(inner.snapshot.quick_sites.is_empty());
+        assert!(inner.snapshot.site_permissions.is_empty());
+        assert!(inner.snapshot.has_active_download);
+
+        // Opening each surface immediately populates only the corresponding collection.
+        inner.snapshot.active_overlay = Some(ActiveOverlay::Sidebar);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert_eq!(inner.snapshot.quick_sites.len(), 1);
+        assert!(inner.snapshot.history.is_empty());
+
+        inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert_eq!(inner.snapshot.downloads.len(), 1);
+        assert!(inner.snapshot.quick_sites.is_empty());
+
+        inner.snapshot.active_overlay = None;
+        inner.tab_pages.insert(0, ShellPage::History);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert_eq!(inner.snapshot.history.len(), 1);
+
+        inner.tab_pages.insert(0, ShellPage::Settings);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert_eq!(inner.snapshot.site_permissions.len(), 1);
+        assert!(inner.snapshot.history.is_empty());
     }
 }

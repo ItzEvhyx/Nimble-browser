@@ -661,8 +661,44 @@ function layoutRectOf(el: HTMLElement): LogicalRect | null {
   return { x, y, width, height };
 }
 
+function syncChromeBelowDataset(): void {
+  const state = latestSnapshot;
+  if (!state) return;
+  const effectiveBrowserLayout = normalizeBrowserLayout(
+    state.browserLayout ?? state.preferences.browserLayout,
+  );
+  const isDockedChrome = isDockedBrowserLayout(effectiveBrowserLayout, Boolean(state.appMode));
+  const isFullscreen = Boolean(state.fullscreen);
+  const nextInternal = isInternalPage(state.activePage);
+  const activeTabInfo = state.tabs.find((t) => t.id === state.activeTab);
+  const hasVisibleSplit = Boolean(
+    state.splitView &&
+    (state.splitView.left === state.activeTab || state.splitView.right === state.activeTab),
+  );
+  const hasBlockingChromeOverlay =
+    state.sidebarOpen ||
+    Boolean(state.activePopup) ||
+    Boolean(state.activeOverlay) ||
+    Boolean(state.qrDialog) ||
+    Boolean(state.permissionPrompt) ||
+    Boolean(state.savePasswordPrompt) ||
+    Boolean(state.closeWindowPrompt) ||
+    state.findInPage.visible ||
+    !addressSuggestions.hidden ||
+    Boolean(tabLayout.surface()) ||
+    tabSearch.isOpen() ||
+    extensionHost.isOpen();
+  const chromeSitsBelowContent =
+    document.documentElement.dataset.os !== "linux" &&
+    ((!nextInternal && !activeTabInfo?.isUnloaded) || hasVisibleSplit) &&
+    !hasBlockingChromeOverlay &&
+    (isDockedChrome && !isFullscreen ? true : !state.toolsVisible);
+  setDatasetIfChanged(document.body, "chromeBelow", String(chromeSitsBelowContent));
+}
+
 function syncChromeInput(force = false): void {
   if (!latestSnapshot) return;
+  syncChromeBelowDataset();
   const rects: LogicalRect[] = [];
   const suggestionsOpen = !addressSuggestions.hidden;
   const dockedNow =
@@ -1179,6 +1215,31 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
   });
 }
 
+interface TabItemRefs {
+  muted: HTMLElement | null;
+  select: HTMLButtonElement;
+  close: HTMLButtonElement;
+  spinner: HTMLElement | null;
+  favicon: HTMLImageElement;
+  icon: SVGSVGElement;
+  label: Element;
+}
+
+const tabItemRefs = new WeakMap<HTMLElement, TabItemRefs>();
+
+function setDatasetIfChanged(el: HTMLElement, key: string, value: string): void {
+  if (el.dataset[key] !== value) {
+    el.dataset[key] = value;
+  }
+}
+
+function setRootStyleVarIfChanged(name: string, value: string): void {
+  const style = document.documentElement.style;
+  if (style.getPropertyValue(name) !== value) {
+    style.setProperty(name, value);
+  }
+}
+
 function renderTabs(state: ShellSnapshot, animateChanges = false): void {
   const tabIds = new Set(state.tabs.map((tab) => tab.id));
   const pendingId = pendingTabSelection?.id;
@@ -1186,15 +1247,33 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
   const shouldAnimate = animateChanges && hasRenderedTabs && !isTabDragging && !reducedMotionQuery.matches;
   const vertical = state.preferences.verticalTabs;
 
-  // Capture pre-mutation positions for smooth FLIP sibling sliding on tab open/close/move.
-  const beforeRects = new Map<number, DOMRect>();
+  // Check in O(N) pure JS whether tab membership or order actually changed before calling
+  // getBoundingClientRect(), avoiding forced synchronous layout on every progress/title/hover tick.
   let hadRemovals = false;
-  if (shouldAnimate) {
+  let hadAdditionsOrReorder = state.tabs.length !== tabItems.size;
+  if (!hadAdditionsOrReorder) {
+    let idx = 0;
+    for (const id of tabItems.keys()) {
+      if (state.tabs[idx]?.id !== id) {
+        hadAdditionsOrReorder = true;
+        break;
+      }
+      idx++;
+    }
+  }
+  for (const id of tabItems.keys()) {
+    if (!tabIds.has(id)) {
+      hadRemovals = true;
+      break;
+    }
+  }
+
+  // Capture pre-mutation positions for smooth FLIP sibling sliding ONLY when tabs changed structure.
+  const beforeRects = new Map<number, DOMRect>();
+  if (shouldAnimate && (hadRemovals || hadAdditionsOrReorder)) {
     for (const [id, node] of tabItems) {
       if (tabIds.has(id)) {
         beforeRects.set(id, node.getBoundingClientRect());
-      } else {
-        hadRemovals = true;
       }
     }
   }
@@ -1213,7 +1292,18 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
     if (!item) {
       item = tabTemplate.content.firstElementChild!.cloneNode(true) as HTMLElement;
       item.dataset.tabId = String(tab.id);
-      item.querySelector(".tab-select")!.addEventListener("click", () => {
+      const tabButton = item.querySelector<HTMLButtonElement>(".tab-select")!;
+      const closeButton = item.querySelector<HTMLButtonElement>(".tab-close")!;
+      tabItemRefs.set(item, {
+        muted: item.querySelector<HTMLElement>(".tab-muted"),
+        select: tabButton,
+        close: closeButton,
+        spinner: item.querySelector<HTMLElement>(".tab-spinner"),
+        favicon: item.querySelector<HTMLImageElement>(".tab-favicon")!,
+        icon: item.querySelector<SVGSVGElement>(".tab-icon")!,
+        label: item.querySelector(".tab-title")!,
+      });
+      tabButton.addEventListener("click", () => {
         if (suppressClickTabId === tab.id) return;
         if (pointerSelectedTabId === tab.id) {
           pointerSelectedTabId = null;
@@ -1223,10 +1313,9 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
         if (currentDisplayed === tab.id) return;
         void runTabAction({ kind: "select", id: tab.id });
       });
-      item.querySelector(".tab-close")!.addEventListener("click", () => {
+      closeButton.addEventListener("click", () => {
         void runTabAction({ kind: "close", id: tab.id });
       });
-      const tabButton = item.querySelector<HTMLButtonElement>(".tab-select")!;
       tabButton.setAttribute("aria-haspopup", "menu");
       tabButton.setAttribute("aria-expanded", "false");
       item.addEventListener("contextmenu", (event) => {
@@ -1263,20 +1352,28 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
     item.classList.toggle("is-unloaded", tab.isUnloaded);
     item.classList.toggle("is-pinned", tab.pinned);
     item.classList.toggle("is-split-member", state.splitView?.left === tab.id || state.splitView?.right === tab.id);
-    item.querySelector(".tab-muted")?.toggleAttribute("hidden", !tab.muted && !tab.siteMuted);
-    const select = item.querySelector(".tab-select") as HTMLButtonElement;
-    const close = item.querySelector(".tab-close") as HTMLButtonElement;
-    const spinner = item.querySelector(".tab-spinner") as HTMLElement | null;
-    const favicon = item.querySelector(".tab-favicon") as HTMLImageElement;
-    const icon = item.querySelector(".tab-icon") as SVGSVGElement;
-    applyTabFaviconOrFallback(spinner, favicon, icon, tab, loading);
-    select.setAttribute("aria-current", active ? "page" : "false");
-    select.setAttribute("aria-label", [tab.title, tab.pinned && "Pinned", (tab.muted || tab.siteMuted) && "Muted"].filter(Boolean).join(", "));
-    select.title = tab.isUnloaded ? `${tab.title}\n(Sleeping — click to wake)` : tab.title;
-    close.setAttribute("aria-label", `Close ${tab.title}`);
-    close.title = `Close ${tab.title}`;
-    const label = item.querySelector(".tab-title")!;
-    if (label.textContent !== tab.title) label.textContent = tab.title;
+    const refs = tabItemRefs.get(item)!;
+    const hideMuted = !tab.muted && !tab.siteMuted;
+    if (refs.muted && refs.muted.hidden !== hideMuted) {
+      refs.muted.hidden = hideMuted;
+    }
+    applyTabFaviconOrFallback(refs.spinner, refs.favicon, refs.icon, tab, loading);
+    const nextAriaCurrent = active ? "page" : "false";
+    if (refs.select.getAttribute("aria-current") !== nextAriaCurrent) {
+      refs.select.setAttribute("aria-current", nextAriaCurrent);
+    }
+    const nextAriaLabel = [tab.title, tab.pinned && "Pinned", (tab.muted || tab.siteMuted) && "Muted"].filter(Boolean).join(", ");
+    if (refs.select.getAttribute("aria-label") !== nextAriaLabel) {
+      refs.select.setAttribute("aria-label", nextAriaLabel);
+    }
+    const nextSelectTitle = tab.isUnloaded ? `${tab.title}\n(Sleeping — click to wake)` : tab.title;
+    if (refs.select.title !== nextSelectTitle) refs.select.title = nextSelectTitle;
+    const nextCloseLabel = `Close ${tab.title}`;
+    if (refs.close.getAttribute("aria-label") !== nextCloseLabel) {
+      refs.close.setAttribute("aria-label", nextCloseLabel);
+    }
+    if (refs.close.title !== nextCloseLabel) refs.close.title = nextCloseLabel;
+    if (refs.label.textContent !== tab.title) refs.label.textContent = tab.title;
   }
 
   const scrollTabIntoView = (tabEl: HTMLElement, smooth = false) => {
@@ -4024,7 +4121,7 @@ function render(state: ShellSnapshot): void {
   const popupMoved = latestSnapshot?.popupRect.x !== state.popupRect.x;
   const sidebarMoved = latestSnapshot?.sidebarRect.x !== state.sidebarRect.x;
 
-  document.body.dataset.tabLayout = state.preferences.verticalTabs ? "vertical" : "horizontal";
+  setDatasetIfChanged(document.body, "tabLayout", state.preferences.verticalTabs ? "vertical" : "horizontal");
   const layoutChanged = latestSnapshot !== null && latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs;
   renderTabs(state, !changedWorkspace && !layoutChanged);
   if (state.sidebarOpen) {
@@ -4054,22 +4151,21 @@ function render(state: ShellSnapshot): void {
   const centeredShelfCollapsed =
     effectiveBrowserLayout === "centered" &&
     (state.preferences.verticalTabs || state.tabs.length <= 1);
-  document.documentElement.dataset.appearance = privateMode
-    ? "dark"
-    : state.preferences.appearance;
-  document.documentElement.dataset.browserLayout = effectiveBrowserLayout;
-  document.documentElement.dataset.dockedChrome = String(isDockedChrome);
-  document.documentElement.dataset.centeredShelf = centeredShelfCollapsed
-    ? "collapsed"
-    : "visible";
-  document.body.dataset.browserLayout = effectiveBrowserLayout;
-  document.body.dataset.dockedChrome = String(isDockedChrome);
-  document.body.dataset.centeredShelf = centeredShelfCollapsed ? "collapsed" : "visible";
-  document.body.dataset.private = String(privateMode);
-  document.body.dataset.appMode = String(Boolean(state.appMode));
+  const nextAppearance = privateMode ? "dark" : state.preferences.appearance;
+  const nextShelf = centeredShelfCollapsed ? "collapsed" : "visible";
+  const nextDockedStr = String(isDockedChrome);
+  setDatasetIfChanged(document.documentElement, "appearance", nextAppearance);
+  setDatasetIfChanged(document.documentElement, "browserLayout", effectiveBrowserLayout);
+  setDatasetIfChanged(document.documentElement, "dockedChrome", nextDockedStr);
+  setDatasetIfChanged(document.documentElement, "centeredShelf", nextShelf);
+  setDatasetIfChanged(document.body, "browserLayout", effectiveBrowserLayout);
+  setDatasetIfChanged(document.body, "dockedChrome", nextDockedStr);
+  setDatasetIfChanged(document.body, "centeredShelf", nextShelf);
+  setDatasetIfChanged(document.body, "private", String(privateMode));
+  setDatasetIfChanged(document.body, "appMode", String(Boolean(state.appMode)));
   const wasFullscreen = Boolean(previous?.fullscreen);
   const isFullscreen = Boolean(state.fullscreen);
-  document.body.dataset.fullscreen = String(isFullscreen);
+  setDatasetIfChanged(document.body, "fullscreen", String(isFullscreen));
   const baseChromeTopPx = computeChromeTopHeight(
     effectiveBrowserLayout,
     state.preferences.verticalTabs,
@@ -4079,9 +4175,9 @@ function render(state: ShellSnapshot): void {
   );
   const bannerHeightPx = isFullscreen ? 0 : Math.max(0, Math.round(state.bannerHeight ?? 0));
   const chromeTopPx = baseChromeTopPx + bannerHeightPx;
-  document.documentElement.style.setProperty("--chrome-base-top", `${baseChromeTopPx}px`);
-  document.documentElement.style.setProperty("--chrome-banner-height", `${bannerHeightPx}px`);
-  document.documentElement.style.setProperty("--chrome-page-top", `${chromeTopPx}px`);
+  setRootStyleVarIfChanged("--chrome-base-top", `${baseChromeTopPx}px`);
+  setRootStyleVarIfChanged("--chrome-banner-height", `${bannerHeightPx}px`);
+  setRootStyleVarIfChanged("--chrome-page-top", `${chromeTopPx}px`);
   const panelTopPx = isDockedChrome
     ? isFullscreen
       ? 56
@@ -4089,7 +4185,7 @@ function render(state: ShellSnapshot): void {
     : isFullscreen
       ? 80
       : 128 + bannerHeightPx;
-  document.documentElement.style.setProperty("--floating-panel-top", `${panelTopPx}px`);
+  setRootStyleVarIfChanged("--floating-panel-top", `${panelTopPx}px`);
   fullscreenBtn.setAttribute("aria-pressed", String(isFullscreen));
   if (!wasFullscreen && isFullscreen) {
     showShellToast("Fullscreen — press Alt+F to exit");
@@ -4103,10 +4199,11 @@ function render(state: ShellSnapshot): void {
   privateStart.hidden = !privateMode;
   privateIndicator.hidden = !privateMode;
   privateCookieSwitch.setAttribute("aria-checked", String(state.blockThirdPartyCookies ?? true));
-  document.body.dataset.newTab = String(state.isNewTab);
-  document.body.dataset.internalPage = String(nextInternal);
-  document.body.dataset.pageKind = state.activePage.kind;
-  document.body.dataset.toolsVisible = String(state.toolsVisible);
+  setDatasetIfChanged(document.body, "newTab", String(state.isNewTab));
+  setDatasetIfChanged(document.body, "internalPage", String(nextInternal));
+  setDatasetIfChanged(document.body, "pageKind", state.activePage.kind);
+  setDatasetIfChanged(document.body, "toolsVisible", String(state.toolsVisible));
+  syncChromeBelowDataset();
 
   addressInput.placeholder =
     state.preferences.searchProvider === "brave"
@@ -5699,8 +5796,17 @@ async function init(): Promise<void> {
     ) {
       return;
     }
-    const activeTag = document.activeElement?.tagName;
-    const isTypingInInput = activeTag === "INPUT" || activeTag === "TEXTAREA";
+    const activeEl = document.activeElement as HTMLElement | null;
+    const activeTag = activeEl?.tagName;
+    const isTypingInInput = Boolean(
+      activeEl &&
+      (activeEl.isContentEditable ||
+        activeTag === "TEXTAREA" ||
+        (activeTag === "INPUT" &&
+          !["button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden"].includes(
+            ((activeEl as HTMLInputElement).type || "text").toLowerCase(),
+          ))),
+    );
 
     if (
       !isTypingInInput &&

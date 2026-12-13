@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(target_os = "linux")]
 use std::fs;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -46,8 +47,12 @@ pub struct TaskManagerSnapshot {
 
 #[derive(Default)]
 pub struct CpuSampler {
+    #[cfg(target_os = "linux")]
     prev_total_ticks: Option<u64>,
+    #[cfg(target_os = "linux")]
     prev_proc_ticks: HashMap<u32, u64>,
+    #[cfg(not(target_os = "linux"))]
+    sys: Option<sysinfo::System>,
     last_sample: Option<Instant>,
 }
 
@@ -65,29 +70,35 @@ fn read_total_system_cpu_ticks() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub fn read_system_total_memory_bytes() -> u64 {
-    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
-        return 0;
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            return kb.saturating_mul(1024);
+    static TOTAL_MEM: OnceLock<u64> = OnceLock::new();
+    *TOTAL_MEM.get_or_init(|| {
+        let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
+            return 0;
+        };
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                return kb.saturating_mul(1024);
+            }
         }
-    }
-    0
+        0
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_system_total_memory_bytes() -> u64 {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-    let sys = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
-    sys.total_memory()
+    static TOTAL_MEM: OnceLock<u64> = OnceLock::new();
+    *TOTAL_MEM.get_or_init(|| {
+        use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+        let sys = System::new_with_specifics(
+            RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+        );
+        sys.total_memory()
+    })
 }
 
 pub fn available_cpu_cores() -> u32 {
@@ -256,7 +267,7 @@ pub fn collect_process_entries(
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     let main_pid = std::process::id();
-    let mut sys = System::new();
+    let sys = sampler.sys.get_or_insert_with(System::new);
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,

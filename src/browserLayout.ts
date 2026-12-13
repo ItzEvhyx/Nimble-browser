@@ -69,8 +69,9 @@ export function computeChromeTopHeight(
       return 48;
     case "utility":
     case "workspace":
-    case "classic":
       return verticalTabs ? 48 : 86;
+    case "classic":
+      return verticalTabs ? 48 : 94;
     case "centered":
       return verticalTabs || tabCount <= 1 ? 50 : 82;
   }

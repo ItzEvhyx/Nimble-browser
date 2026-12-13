@@ -30,7 +30,8 @@ test("computes docked status and chrome heights matching Rust layout.rs", () => 
   assert.equal(computeChromeTopHeight("utility", false, 1), 86);
   assert.equal(computeChromeTopHeight("utility", true, 3), 48);
   assert.equal(computeChromeTopHeight("workspace", false, 2), 86);
-  assert.equal(computeChromeTopHeight("classic", false, 2), 86);
+  assert.equal(computeChromeTopHeight("classic", false, 2), 94);
+  assert.equal(computeChromeTopHeight("classic", true, 2), 48);
   assert.equal(computeChromeTopHeight("centered", false, 1), 50);
   assert.equal(computeChromeTopHeight("centered", false, 2), 82);
   assert.equal(computeChromeTopHeight("centered", true, 4), 50);

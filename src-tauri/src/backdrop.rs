@@ -131,8 +131,12 @@ fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
     if shell.active_page.is_internal() {
         return None;
     }
-    let needs_glass =
-        shell.tools_visible || shell.sidebar_surface_visible || shell.popup_surface_visible;
+    // Docked layouts render an opaque solid chrome bar above the page rather than a
+    // translucent floating toolbar, so only sample the webpage when floating tools or
+    // a translucent sidebar/popup surface is actually visible over the page.
+    let needs_glass = crate::has_dismissable_floating_tools(shell)
+        || shell.sidebar_surface_visible
+        || shell.popup_surface_visible;
     if !needs_glass {
         return None;
     }

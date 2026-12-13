@@ -986,6 +986,14 @@ body[data-internal-page="true"] :is(.floating-glass, .sidebar-drawer, .popup-pan
     radial-gradient(circle var(--canvas-corner-radius) at bottom left, transparent calc(var(--canvas-corner-radius) - 0.5px), var(--canvas-rim-color, var(--chrome-tray)) var(--canvas-corner-radius)) top right / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat;
 }
 
+/* When non-Linux chrome sits below a clipped content WebView, paint solid corner squares
+   behind the clipped 22px arcs so Classic layout & fractional DPI never show a 1px seam. */
+:root:not([data-os="linux"]) body[data-chrome-below="true"]:not([data-fullscreen="true"]) .canvas-rim {
+  background:
+    linear-gradient(var(--canvas-rim-color, var(--chrome-tray)), var(--canvas-rim-color, var(--chrome-tray))) top left / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat,
+    linear-gradient(var(--canvas-rim-color, var(--chrome-tray)), var(--canvas-rim-color, var(--chrome-tray))) top right / var(--canvas-corner-radius) var(--canvas-corner-radius) no-repeat;
+}
+
 .tab-bar {
   position: absolute;
   inset: calc(var(--chrome-tray-gap) / 2) 10px auto 0;
@@ -1251,6 +1259,9 @@ body[data-internal-page="true"] :is(.floating-glass, .sidebar-drawer, .popup-pan
   border: 2px solid color-mix(in srgb, currentColor 24%, transparent);
   border-top-color: currentColor;
   border-right-color: currentColor;
+}
+
+.tab-spinner:not([hidden]) {
   animation: nimble-tab-spin 720ms linear infinite;
   will-change: transform;
 }
@@ -7963,6 +7974,9 @@ body[data-app-mode="true"] #btn-sidebar-toggle {
   height: 7px;
   border-radius: 999px;
   background: currentColor;
+}
+
+.tm-dialog[open] .tm-live-dot {
   animation: tm-pulse 1.8s ease-in-out infinite;
 }
 
@@ -10584,15 +10598,21 @@ body[data-fullscreen="true"] .canvas-rim {
   text-align: center;
 }
 
+:root[data-browser-layout="centered"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-menu {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+  margin-right: 254px;
+}
+
 :root[data-browser-layout="centered"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-downloads {
-  display: none;
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+  margin-right: 216px;
 }
 
 :root[data-browser-layout="centered"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-extensions {
-  display: none;
-}
-
-:root[data-browser-layout="centered"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-menu {
   grid-column: 3;
   grid-row: 1;
   justify-self: end;
@@ -10656,7 +10676,10 @@ body[data-fullscreen="true"] .canvas-rim {
 
 @media (max-width: 820px) {
   :root[data-browser-layout="centered"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row {
-    grid-template-columns: 142px minmax(160px, 1fr) 216px;
+    grid-template-columns: 142px minmax(140px, 1fr) 292px;
+  }
+  :root[data-os="macos"][data-browser-layout="centered"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row {
+    grid-template-columns: 142px minmax(160px, 1fr) 190px;
   }
 }
 
@@ -10665,18 +10688,50 @@ body[data-fullscreen="true"] .canvas-rim {
   margin-inline: auto;
 }
 
+:root[data-browser-layout="centered"] body[data-tab-layout="vertical"]:not([data-fullscreen="true"]) .top-row > #btn-menu {
+  order: 1;
+}
+
+:root[data-browser-layout="centered"] body[data-tab-layout="vertical"]:not([data-fullscreen="true"]) .top-row > #btn-downloads {
+  order: 2;
+}
+
+:root[data-browser-layout="centered"] body[data-tab-layout="vertical"]:not([data-fullscreen="true"]) .top-row > #btn-extensions {
+  order: 3;
+}
+
 /* ----------------------------------------------------------------------------
  * Preset 6: Classic (Chrome-inspired — clear active tab, wide omnibox, menu overflow)
  * ---------------------------------------------------------------------------- */
 :root[data-browser-layout="classic"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar {
-  padding-top: 4px;
+  height: 46px;
+  padding-top: 6px;
   padding-bottom: 0;
   align-items: flex-end;
 }
 
+:root[data-browser-layout="classic"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row {
+  inset: 46px 0 auto 0;
+}
+
+:root[data-browser-layout="classic"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar .tab-brand-mark,
+:root[data-browser-layout="classic"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar #btn-new-tab,
+:root[data-browser-layout="classic"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar .window-controls {
+  align-self: center;
+  margin-bottom: 3px;
+}
+
+:root[data-browser-layout="classic"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .browser-tab {
+  height: 32px;
+  align-self: center;
+  margin-bottom: 2px;
+}
+
 :root[data-browser-layout="classic"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .browser-tab.is-active {
   --tab-flare-size: 8px;
+  height: 38px;
   align-self: flex-end;
+  margin-bottom: 0;
   border-radius: 10px 10px 0 0;
   box-shadow: none;
 }
@@ -10762,6 +10817,16 @@ body[data-fullscreen="true"] {
 
 :root[data-os="macos"][data-browser-layout="centered"]
   body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-menu {
+  margin-right: 152px;
+}
+
+:root[data-os="macos"][data-browser-layout="centered"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-downloads {
+  margin-right: 114px;
+}
+
+:root[data-os="macos"][data-browser-layout="centered"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-extensions {
   margin-right: 76px;
 }
 

@@ -2,8 +2,16 @@
 const surfaces = document.querySelectorAll<HTMLElement>(
   ".floating-glass, .sidebar-drawer, .popup-panel, .address-suggestions",
 );
+const lastOffsets = new WeakMap<HTMLElement, string>();
 
 export function alignBackdrop(): void {
+  // Skip layout reads completely when sampled backdrop isn't active (Windows, macOS,
+  // internal pages, and docked layouts where chrome bars are solid).
+  if (!document.documentElement.hasAttribute("data-glass-backdrop")) {
+    return;
+  }
+  // Batch all layout reads before any style writes to prevent forced synchronous reflow thrashing.
+  const updates: Array<{ surface: HTMLElement; x: number; y: number; key: string }> = [];
   for (const surface of surfaces) {
     if (surface.hidden) continue;
     let x = surface.clientLeft;
@@ -14,6 +22,13 @@ export function alignBackdrop(): void {
       y += element.offsetTop + parent.clientTop;
       element = parent;
     }
+    const key = `${x},${y}`;
+    if (lastOffsets.get(surface) !== key) {
+      updates.push({ surface, x, y, key });
+    }
+  }
+  for (const { surface, x, y, key } of updates) {
+    lastOffsets.set(surface, key);
     surface.style.setProperty("--glass-x", `${x}px`);
     surface.style.setProperty("--glass-y", `${y}px`);
   }

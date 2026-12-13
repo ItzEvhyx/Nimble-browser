@@ -12,6 +12,7 @@ pub const MIN_WINDOW_HEIGHT: f64 = 420.0;
 pub const PAGE_TOP: f64 = 48.0;
 pub const DOCKED_SINGLE_ROW_HEIGHT: f64 = 48.0;
 pub const DOCKED_TWO_ROW_HEIGHT: f64 = 86.0;
+pub const CLASSIC_TWO_ROW_HEIGHT: f64 = 94.0;
 pub const CENTERED_SINGLE_TAB_HEIGHT: f64 = 50.0;
 pub const CENTERED_MULTI_TAB_HEIGHT: f64 = 82.0;
 // Keep the native input and backdrop bounds aligned with the toolbar sizes in styles.css.
@@ -40,11 +41,18 @@ pub fn chrome_top_height(
     match layout {
         BrowserLayout::NimbleFloating => PAGE_TOP,
         BrowserLayout::Compact => DOCKED_SINGLE_ROW_HEIGHT,
-        BrowserLayout::Utility | BrowserLayout::Workspace | BrowserLayout::Classic => {
+        BrowserLayout::Utility | BrowserLayout::Workspace => {
             if vertical_tabs {
                 DOCKED_SINGLE_ROW_HEIGHT
             } else {
                 DOCKED_TWO_ROW_HEIGHT
+            }
+        }
+        BrowserLayout::Classic => {
+            if vertical_tabs {
+                DOCKED_SINGLE_ROW_HEIGHT
+            } else {
+                CLASSIC_TWO_ROW_HEIGHT
             }
         }
         BrowserLayout::Centered => {
@@ -461,14 +469,18 @@ mod tests {
             chrome_top_height(BrowserLayout::Compact, true, 4, false, false),
             48.0
         );
-        for two_row in [
-            BrowserLayout::Utility,
-            BrowserLayout::Workspace,
-            BrowserLayout::Classic,
-        ] {
+        for two_row in [BrowserLayout::Utility, BrowserLayout::Workspace] {
             assert_eq!(chrome_top_height(two_row, false, 1, false, false), 86.0);
             assert_eq!(chrome_top_height(two_row, true, 3, false, false), 48.0);
         }
+        assert_eq!(
+            chrome_top_height(BrowserLayout::Classic, false, 1, false, false),
+            94.0
+        );
+        assert_eq!(
+            chrome_top_height(BrowserLayout::Classic, true, 3, false, false),
+            48.0
+        );
         // Centered collapses its shallow tab shelf for 1 tab or vertical tabs, and expands for 2+ horizontal tabs.
         assert_eq!(
             chrome_top_height(BrowserLayout::Centered, false, 1, false, false),
@@ -491,7 +503,7 @@ mod tests {
             let top = chrome_top_height(layout, false, 3, false, false);
             let content = compute_content_rect_with_top(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, top);
             assert_eq!(content.y, top);
-            assert!(content.height >= MIN_WINDOW_HEIGHT - 90.0);
+            assert!(content.height >= MIN_WINDOW_HEIGHT - 96.0);
         }
     }
 }
