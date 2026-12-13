@@ -22,3 +22,14 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local planning docs, handoffs, and scratch files
+/.agents/
+/browser-layouts/
+/bettermarks-implementation.md
+/dns-problem.svg
+/implementation.md
+/list.md
+/platform.md
+/requirements.md
+/wallpaper-modal.md

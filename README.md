@@ -28,13 +28,13 @@
 
 **Nimble Browser** is a standalone desktop browser built with **Tauri 2**, **Rust**, and native system webviews (**WebKitGTK 4.1** on Linux, **WKWebView** on macOS, **WebView2** on Windows). Designed from day one to stay lean and stay out of your way, Nimble pairs a monochrome Clear Glass interface with keyboard-driven navigation so everyday browsing and `localhost` development live comfortably in one window.
 
-![Nimble local-first architecture pillars: Lightweight & Fast, Shields & Local Vault, Keyboard & Dev Ready](assets/readme/nimble-monochrome-pillars.svg)
+![Nimble local-first architecture pillars: Lightweight & Fast, Shields & Local Vault, Keyboard & Dev Ready](.github/assets/readme/nimble-monochrome-pillars.svg)
 
 ## Showcase
 
 ### Edge-to-edge browsing with Clear Glass controls
 
-![Nimble Browser new tab over a custom wallpaper with floating Clear Glass command bar](assets/readme/nimble-home-dark.jpg)
+![Nimble Browser new tab over a custom wallpaper with floating Clear Glass command bar](.github/assets/readme/nimble-home-dark.jpg)
 
 Start on a quiet, ad-free canvas with custom wallpapers. Double-tap `/` or `Super` (or press `Ctrl+L`) to summon the floating Clear Glass command bar, jump to a site, search with Google, Brave, DuckDuckGo, or Bing, or open a `localhost` port directly.
 
@@ -43,11 +43,11 @@ Start on a quiet, ad-free canvas with custom wallpapers. Double-tap `/` or `Supe
 <table>
   <tr>
     <td width="34%" valign="top">
-      <img src="assets/readme/nimble-sidebar-workspaces.png" alt="Nimble sidebar showing Quick Sites and Personal, Dev, and Disposable Workspaces" />
+      <img src=".github/assets/readme/nimble-sidebar-workspaces.png" alt="Nimble sidebar showing Quick Sites and Personal, Dev, and Disposable Workspaces" />
       <p><strong>Quick Sites &amp; Workspaces</strong><br>Pin favorite sites and separate Personal, Dev, and Disposable tab sessions.</p>
     </td>
     <td width="66%" valign="top">
-      <img src="assets/readme/nimble-bettermarks.jpg" alt="BetterMarks visual bookmark manager inside Nimble Browser" />
+      <img src=".github/assets/readme/nimble-bettermarks.jpg" alt="BetterMarks visual bookmark manager inside Nimble Browser" />
       <p><strong>Built-in BetterMarks</strong><br>Organize bookmarks into visual categories with custom backgrounds, fonts, import/export, and global keyboard shortcuts.</p>
     </td>
   </tr>
@@ -58,15 +58,15 @@ Start on a quiet, ad-free canvas with custom wallpapers. Double-tap `/` or `Supe
 <table>
   <tr>
     <td width="33%" valign="top">
-      <img src="assets/readme/nimble-quick-settings.png" alt="Nimble Quick Settings menu with zoom, private window, task manager, and inspector" />
+      <img src=".github/assets/readme/nimble-quick-settings.png" alt="Nimble Quick Settings menu with zoom, private window, task manager, and inspector" />
       <p><strong>Quick Settings</strong><br>One-click access to Private windows, Zoom, Save page, QR sharing, Task Manager, and Web Inspector.</p>
     </td>
     <td width="33%" valign="top">
-      <img src="assets/readme/nimble-downloads-popup.png" alt="Nimble recent download history floating popup" />
+      <img src=".github/assets/readme/nimble-downloads-popup.png" alt="Nimble recent download history floating popup" />
       <p><strong>Live Downloads</strong><br>Track active progress, speed, and ETA in a compact popover or full 7-day history view.</p>
     </td>
     <td width="33%" valign="top">
-      <img src="assets/readme/nimble-extensions-popup.png" alt="Nimble Extensions popover showing BetterMarks and its shortcut" />
+      <img src=".github/assets/readme/nimble-extensions-popup.png" alt="Nimble Extensions popover showing BetterMarks and its shortcut" />
       <p><strong>Extensions</strong><br>Built-in extension host starting with BetterMarks, with instant keyboard triggers.</p>
     </td>
   </tr>
@@ -74,7 +74,7 @@ Start on a quiet, ad-free canvas with custom wallpapers. Double-tap `/` or `Supe
 
 ### Clean, local-first Settings
 
-![Nimble Settings Appearance screen with Clear Glass Dark and Light theme previews](assets/readme/nimble-settings-appearance.png)
+![Nimble Settings Appearance screen with Clear Glass Dark and Light theme previews](.github/assets/readme/nimble-settings-appearance.png)
 
 Configure **On startup**, **Appearance** (Clear Glass Dark & Light previews, with Frosted Glass and Liquid Glass planned), **Search engines**, **Shields & Custom Filter Rules**, **Privacy & Site Permissions**, **Performance & Tab Sleep**, **Passwords**, **Spellcheck & Translation**, **Downloads**, **Accessibility & Fonts**, and **Custom Keyboard Shortcuts** — all saved locally on your device.
 
