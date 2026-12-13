@@ -93,6 +93,29 @@ export interface UserPreferences {
   translateEndpoint?: string;
   customShortcuts?: Record<string, string>;
   confirmCloseMultipleTabs?: boolean;
+  onboardingCompleted?: boolean;
+  setupGuideSeen?: boolean;
+  defaultBrowserPromptDismissed?: boolean;
+}
+
+export interface UpdateInfo {
+  available: boolean;
+  currentVersion: string;
+  version: string | null;
+  notes: string | null;
+}
+
+export interface UpdateProgress {
+  phase: "downloading" | "installing";
+  downloaded: number;
+  total: number | null;
+}
+
+export interface UninstallInfo {
+  supported: boolean;
+  method: string;
+  summary: string;
+  manualSteps: string[];
 }
 
 export interface TranslateTextResult {
@@ -506,6 +529,7 @@ export interface ShellSnapshot {
   savePasswordPrompt?: PendingSavePasswordPrompt | null;
   closeWindowPrompt?: CloseWindowPrompt | null;
   hasSavedLoginForActiveSite?: boolean;
+  bannerHeight?: number;
 }
 
 export interface ResponsiveViewport {

@@ -27,6 +27,7 @@ export default defineConfig(() => ({
     rollupOptions: {
       input: {
         main: resolve(process.cwd(), "index.html"),
+        onboarding: resolve(process.cwd(), "onboarding.html"),
         bettermarks: resolve(process.cwd(), "src/extensions/bettermarks/popup.html"),
       },
     },

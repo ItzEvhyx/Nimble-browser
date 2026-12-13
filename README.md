@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest stable release: v1.0.1</strong>
+  <strong>Latest stable release: v1.0.2</strong>
 </p>
 
 <p align="center">
@@ -99,9 +99,23 @@ Configure **On startup**, **Appearance** (Clear Glass Dark & Light previews, wit
 
 ## Installation
 
+Prebuilt desktop installers and archives are published on [GitHub Releases](https://github.com/ItzEvhyx/Nimble-browser/releases) — no Rust, Node.js, or terminal required.
+
+### Download installer (recommended — no terminal required)
+
+Direct downloads always point to the latest release and include a graphical setup experience, first-launch welcome & Floating Mode setup guide, and signed in-app updates.
+
+| Platform | Direct download | Notes |
+| --- | --- | --- |
+| **Windows** (x64) | [**Nimble-Setup-x64.exe**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Setup-x64.exe) | Per-user installation wizard (no admin prompt required). Adds a Start Menu shortcut and registers **Nimble** in Windows **Settings → Apps → Installed apps**, **Control Panel → Programs and Features**, and **Default apps**. |
+| **macOS** (Apple Silicon & Intel) | [**Nimble-macOS.dmg**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS.dmg) | Universal `.dmg` (or download [Apple Silicon](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-AppleSilicon.dmg) / [Intel](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-Intel.dmg)). Open the disk image and drag **Nimble** into **Applications** so it appears in Launchpad, Spotlight, and **System Settings**. See [macOS Gatekeeper troubleshooting](#macos-unverified-developer-or-gatekeeper-warning) if blocked on first launch. |
+| **Linux** (Debian / Ubuntu) | [**Nimble-Linux-x64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-x64.deb) · [**Nimble-Linux-arm64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-arm64.deb) | Double-click to install via your Software Center (or run `sudo apt install ./Nimble-Linux-x64.deb`). Arch, Fedora, and other distros can use the one-line terminal installer below. |
+
+### Install via terminal (optional)
+
 The terminal installers download prebuilt archives from [GitHub Releases](https://github.com/ItzEvhyx/Nimble-browser/releases) and verify their SHA-256 checksums.
 
-### Linux (x86_64 & ARM64)
+#### Linux (x86_64 & ARM64)
 
 Run the one-line installer in Bash, Zsh, or Fish:
 
@@ -119,7 +133,7 @@ This downloads the latest Nimble release binary, verifies its SHA-256 checksum, 
 | **Ubuntu / Debian / Pop!_OS** | `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0` |
 | **Fedora** | `sudo dnf install webkit2gtk4.1 gtk3` |
 
-### macOS (Apple Silicon & Intel)
+#### macOS (Apple Silicon & Intel)
 
 Open Terminal and run:
 
@@ -127,9 +141,9 @@ Open Terminal and run:
 curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash
 ```
 
-This installs `Nimble.app` to `/Applications` (or `~/Applications` if `/Applications` is not writable), clears the download quarantine attribute, and installs a `nimble` CLI launcher into `~/.local/bin`.
+This installs `Nimble.app` to `/Applications` (or `~/Applications` if `/Applications` is not writable), clears the download quarantine attribute, registers it with LaunchServices, and installs a `nimble` CLI launcher into `~/.local/bin`.
 
-### Windows (x64)
+#### Windows (x64)
 
 Open PowerShell and run:
 
@@ -137,7 +151,7 @@ Open PowerShell and run:
 irm https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.ps1 | iex
 ```
 
-This installs `nimble.exe` into `%USERPROFILE%\.local\bin`, adds that directory to your user `PATH`, creates a **Nimble** Start Menu shortcut, and registers **Nimble Browser** in **Settings → Apps → Installed apps**.
+This installs `nimble.exe` into `%USERPROFILE%\.local\bin`, adds that directory to your user `PATH`, creates a **Nimble** Start Menu shortcut, and registers **Nimble** in Windows **Settings → Apps → Installed apps**, **Control Panel**, and **Default apps**.
 
 ### Build from source
 
@@ -159,7 +173,9 @@ npm run tauri -- build --no-bundle
 
 ## Updating
 
-Re-run the same terminal command used to install Nimble. The installer replaces the binary cleanly while preserving all your profiles, workspaces, bookmarks, passwords, and settings:
+Nimble automatically checks for signed updates in the background and shows an **in-app update banner** whenever a new version is available — click **Update & Restart** to upgrade immediately or **Later** to skip. You can also check manually anytime under **Settings → About Nimble → Check for updates**.
+
+You can also update via the direct installers above or by re-running the terminal installer (all profiles, workspaces, bookmarks, passwords, and settings are preserved):
 
 - **Linux & macOS:**
   ```bash
@@ -173,25 +189,20 @@ Re-run the same terminal command used to install Nimble. The installer replaces 
 To install or pin a specific version tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.1
+curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.2
 ```
 
 ## Uninstalling
 
-Removing Nimble keeps your local profile safe by default. Pass `--purge` (Linux/macOS) or `-Purge` (Windows) if you also want to delete local browsing data.
+No terminal is required on Windows, macOS, or user-space Linux installs. You can also uninstall directly from inside Nimble via **Settings → System & reset → Uninstall Nimble…** (with an option to keep or remove your local browsing profile).
 
-- **Linux & macOS:**
+- **Windows:** Open **Settings → Apps → Installed apps** (or **Control Panel → Programs and Features**), select **Nimble**, and click **Uninstall**. Works whether you installed via `Nimble-Setup-x64.exe`, `.msi`, `installer.ps1`, or the portable archive.
+- **macOS:** Quit Nimble (`Cmd + Q`), open **Finder → Applications**, and drag **Nimble** to the **Trash** (or remove it from **System Settings → General → Storage → Applications**), or use **Settings → System & reset → Uninstall Nimble…**.
+- **Linux:** For `.deb` installs, remove Nimble from your Software Center or run `sudo apt remove nimble`. For `installer.sh` installs, use **Settings → System & reset → Uninstall Nimble…** or run:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --uninstall
   ```
-  *(macOS users can also quit Nimble and drag `Nimble.app` from **Applications** to the Trash.)*
-
-- **Windows:**
-  Open **Settings → Apps → Installed apps**, select **Nimble Browser**, and click **Uninstall** — or run in PowerShell:
-  ```powershell
-  Invoke-WebRequest -Uri https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.ps1 -OutFile .\installer.ps1
-  .\installer.ps1 -Uninstall
-  ```
+  *(Pass `--purge` to also delete local browsing profile data.)*
 
 ## Permissions
 

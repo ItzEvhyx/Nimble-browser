@@ -26,6 +26,7 @@ const BUNDLED_DESKTOP_TEMPLATE: &str = include_str!("../../packaging/nimble.desk
 
 static SPELLCHECK_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn dir_contains_lib_prefix(dir: &Path, prefixes: &[&str]) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -40,6 +41,7 @@ fn dir_contains_lib_prefix(dir: &Path, prefixes: &[&str]) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
 fn has_spellcheck_backend_library() -> bool {
     let lib_dirs = [
         "/usr/lib",
@@ -54,6 +56,7 @@ fn has_spellcheck_backend_library() -> bool {
         .any(|dir| dir_contains_lib_prefix(Path::new(dir), &prefixes))
 }
 
+#[cfg(target_os = "linux")]
 fn scan_dictionary_languages() -> Vec<String> {
     let mut dict_dirs: Vec<PathBuf> = vec![
         PathBuf::from("/usr/share/hunspell"),
@@ -111,6 +114,7 @@ pub fn detect_spellcheck_status() -> SpellcheckStatus {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = (BTreeSet::<String>::new(), PathBuf::new(), Path::new(""), fs::metadata, env::var);
         SpellcheckStatus {
             available: true,
             available_languages: vec!["en_US".to_string()],
@@ -132,12 +136,43 @@ pub fn is_spellcheck_runtime_available() -> bool {
 }
 
 pub fn get_default_browser_status() -> DefaultBrowserStatus {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        let current = crate::uninstall::read_reg_string(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "ProgId",
+        )
+        .or_else(|| {
+            crate::uninstall::read_reg_string(
+                HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+                "ProgId",
+            )
+        })
+        .map(|(val, _)| val)
+        .unwrap_or_default();
+
+        let is_default = current.eq_ignore_ascii_case("NimbleHTML")
+            || current.to_ascii_lowercase().starts_with("nimble");
+
         DefaultBrowserStatus {
-            is_default: false,
-            current_default: String::new(),
-            supported: false,
+            is_default,
+            current_default: current,
+            supported: true,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let current = detect_macos_default_https_handler().unwrap_or_default();
+        let is_default = current.eq_ignore_ascii_case("io.github.itzevhyx.nimble");
+        DefaultBrowserStatus {
+            is_default,
+            current_default: current,
+            supported: true,
         }
     }
 
@@ -177,18 +212,88 @@ pub fn get_default_browser_status() -> DefaultBrowserStatus {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn detect_macos_default_https_handler() -> Option<String> {
+    let output = Command::new("defaults")
+        .args([
+            "read",
+            "com.apple.LaunchServices/com.apple.launchservices.secure",
+            "LSHandlers",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    // Walk `{ ... }` blocks looking for `LSHandlerURLScheme = https;` and grab `LSHandlerRoleAll`.
+    for block in text.split('{') {
+        let lower = block.to_ascii_lowercase();
+        if !lower.contains("lshandlerurlscheme = https")
+            && !lower.contains("lshandlerurlscheme = \"https\"")
+        {
+            continue;
+        }
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("LSHandlerRoleAll")
+                && let Some((_, rhs)) = rest.split_once('=')
+            {
+                let value = rhs
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim()
+                    .trim_matches('"')
+                    .to_string();
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn set_nimble_as_default_browser() -> Result<DefaultBrowserStatus, String> {
     #[cfg(target_os = "windows")]
     {
-        Err("Set Nimble as default in Windows Settings → Apps → Default apps.".to_string())
+        if let Ok(exe) = env::current_exe()
+            && !crate::uninstall::is_dev_build_path(&exe)
+        {
+            let _ = crate::uninstall::register_windows_browser_associations(&exe);
+        }
+
+        // Open Windows Settings -> Apps -> Default apps focused directly on Nimble.
+        let deep_link = Command::new("cmd")
+            .args([
+                "/C",
+                "start",
+                "",
+                "ms-settings:defaultapps?registeredAppUser=Nimble",
+            ])
+            .spawn();
+        if deep_link.is_err() {
+            let _ = Command::new("cmd")
+                .args(["/C", "start", "", "ms-settings:defaultapps"])
+                .spawn();
+        }
+        Ok(get_default_browser_status())
     }
 
     #[cfg(target_os = "macos")]
     {
-        Err(
-            "Set Nimble as default in System Settings → Desktop & Dock → Default web browser."
-                .to_string(),
-        )
+        // Trigger macOS System Settings -> Desktop & Dock (Default web browser) so
+        // the user can pick Nimble natively.
+        let opened = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.Desktop-Settings.extension")
+            .status()
+            .is_ok_and(|s| s.success());
+        if !opened {
+            let _ = Command::new("open")
+                .args(["-b", "com.apple.systempreferences"])
+                .spawn();
+        }
+        Ok(get_default_browser_status())
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

@@ -21,20 +21,46 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             platform: linux
+            bundles: deb
+            stable_deb: Nimble-Linux-x64.deb
+            stable_elf: nimble-linux-x64
           - target: aarch64-unknown-linux-gnu
+            rust_targets: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             platform: linux
+            bundles: deb
+            stable_deb: Nimble-Linux-arm64.deb
+            stable_elf: nimble-linux-arm64
           - target: aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
             os: macos-latest
             platform: macos
+            bundles: app,dmg
+            stable_dmg: Nimble-macOS-AppleSilicon.dmg
+            updater_tar: Nimble-macOS-AppleSilicon.app.tar.gz
           - target: x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin
             os: macos-15-intel
             platform: macos
+            bundles: app,dmg
+            stable_dmg: Nimble-macOS-Intel.dmg
+            updater_tar: Nimble-macOS-Intel.app.tar.gz
+          - target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            os: macos-latest
+            platform: macos
+            bundles: app,dmg
+            stable_dmg: Nimble-macOS.dmg
+            skip_tarball: true
           - target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             os: windows-latest
             platform: windows
+            bundles: nsis,msi
+            stable_exe: Nimble-Setup-x64.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +86,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Install Node dependencies and run frontend tests
         run: |
@@ -79,16 +105,22 @@ jobs:
             echo "version=v$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Nimble binary (Linux & Windows)
-        if: matrix.platform != 'macos'
-        run: npm run tauri -- build --no-bundle --target ${{ matrix.target }} -- --locked
-
-      - name: Build Nimble app bundle (macOS)
-        if: matrix.platform == 'macos'
-        run: npm run tauri -- build --bundles app --target ${{ matrix.target }} -- --locked
+      - name: Build Nimble desktop bundles
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          EXTRA_ARGS=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ "${{ matrix.skip_tarball }}" != "true" ] && [ "${{ matrix.platform }}" != "linux" ]; then
+            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > updater-ci.json
+            EXTRA_ARGS+=(--config updater-ci.json)
+          fi
+          npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} "${EXTRA_ARGS[@]}" -- --locked
+          rm -f updater-ci.json
 
       - uses: actions/setup-python@v5
-        if: matrix.platform != 'linux'
+        if: matrix.platform != 'linux' && matrix.skip_tarball != true
         with:
           python-version: "3.12"
 
@@ -97,15 +129,18 @@ jobs:
         run: python scripts/smoke-release-window.py "src-tauri/target/${{ matrix.target }}/release/nimble.exe"
 
       - name: Smoke test the macOS release window
-        if: matrix.platform == 'macos'
+        if: matrix.platform == 'macos' && matrix.skip_tarball != true
         shell: bash
         run: |
           APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Nimble.app"
           EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist")
           python scripts/smoke-release-window.py "$APP/Contents/MacOS/$EXECUTABLE"
 
-      - name: Package Linux archive
+      - name: Package Linux artifacts
         if: matrix.platform == 'linux'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         shell: bash
         run: |
           mkdir -p dist-release stage/icons
@@ -121,20 +156,48 @@ jobs:
           ARCHIVE="nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
           tar czf "dist-release/${ARCHIVE}" -C stage .
           (cd dist-release && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          find "src-tauri/target/${{ matrix.target }}/release/bundle" -maxdepth 3 \( -name '*.deb' -o -name '*.AppImage' -o -name '*.rpm' \) -exec cp {} dist-release/ \; || true
+          DEB_FILE="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1 || true)"
+          if [ -n "$DEB_FILE" ] && [ -n "${{ matrix.stable_deb }}" ]; then
+            cp "$DEB_FILE" "dist-release/${{ matrix.stable_deb }}"
+            (cd dist-release && sha256sum "${{ matrix.stable_deb }}" > "${{ matrix.stable_deb }}.sha256")
+          fi
+          if [ -n "${{ matrix.stable_elf }}" ]; then
+            cp "src-tauri/target/${{ matrix.target }}/release/nimble" "dist-release/${{ matrix.stable_elf }}"
+          fi
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            if [ -n "${{ matrix.stable_elf }}" ] && [ -f "dist-release/${{ matrix.stable_elf }}" ]; then
+              npx tauri signer sign "dist-release/${{ matrix.stable_elf }}"
+            fi
+            if [ -n "${{ matrix.stable_deb }}" ] && [ -f "dist-release/${{ matrix.stable_deb }}" ]; then
+              npx tauri signer sign "dist-release/${{ matrix.stable_deb }}"
+            fi
+          fi
           cat "dist-release/${ARCHIVE}.sha256"
 
-      - name: Package macOS archive
+      - name: Package macOS artifacts
         if: matrix.platform == 'macos'
         shell: bash
         run: |
           mkdir -p dist-release
           APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
-          ARCHIVE="nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
-          tar czf "dist-release/${ARCHIVE}" -C "${APP_DIR}" Nimble.app
-          (cd dist-release && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          cat "dist-release/${ARCHIVE}.sha256"
+          if [ "${{ matrix.skip_tarball }}" != "true" ]; then
+            ARCHIVE="nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+            tar czf "dist-release/${ARCHIVE}" -C "${APP_DIR}" Nimble.app
+            (cd dist-release && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+            if [ -n "${{ matrix.updater_tar }}" ] && [ -f "${APP_DIR}/Nimble.app.tar.gz" ] && [ -f "${APP_DIR}/Nimble.app.tar.gz.sig" ]; then
+              cp "${APP_DIR}/Nimble.app.tar.gz" "dist-release/${{ matrix.updater_tar }}"
+              cp "${APP_DIR}/Nimble.app.tar.gz.sig" "dist-release/${{ matrix.updater_tar }}.sig"
+            fi
+          fi
+          find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} dist-release/ \; || true
+          DMG_FILE="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1 || true)"
+          if [ -n "$DMG_FILE" ] && [ -n "${{ matrix.stable_dmg }}" ]; then
+            cp "$DMG_FILE" "dist-release/${{ matrix.stable_dmg }}"
+            (cd dist-release && shasum -a 256 "${{ matrix.stable_dmg }}" > "${{ matrix.stable_dmg }}.sha256")
+          fi
 
-      - name: Package Windows archive
+      - name: Package Windows artifacts
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
@@ -144,6 +207,18 @@ jobs:
           Compress-Archive -Path $Bin -DestinationPath $Archive -Force
           $Hash = (Get-FileHash -Path $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$Hash  $(Split-Path -Leaf $Archive)" | Out-File -FilePath "$Archive.sha256" -Encoding ascii
+          Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle" -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue | Copy-Item -Destination dist-release/ -Force
+          $NsisExe = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($NsisExe -and "${{ matrix.stable_exe }}") {
+            $StableExe = "dist-release/${{ matrix.stable_exe }}"
+            Copy-Item -Path $NsisExe.FullName -Destination $StableExe -Force
+            $ExeHash = (Get-FileHash -Path $StableExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$ExeHash  ${{ matrix.stable_exe }}" | Out-File -FilePath "$StableExe.sha256" -Encoding ascii
+            $SigSrc = "$($NsisExe.FullName).sig"
+            if (Test-Path $SigSrc) {
+              Copy-Item -Path $SigSrc -Destination "$StableExe.sig" -Force
+            }
+          }
           Get-Content "$Archive.sha256"
 
       - name: Upload release artifacts
@@ -167,6 +242,53 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate signed latest.json updater manifest
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          REPO="${GITHUB_REPOSITORY}"
+          python3 - "$TAG" "$VERSION" "$REPO" <<'PY'
+          import datetime, json, pathlib, sys
+
+          tag, version, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          art = pathlib.Path("artifacts")
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          mapping = [
+              ("windows-x86_64", "Nimble-Setup-x64.exe"),
+              ("windows-x86_64-nsis", "Nimble-Setup-x64.exe"),
+              ("darwin-aarch64", "Nimble-macOS-AppleSilicon.app.tar.gz"),
+              ("darwin-x86_64", "Nimble-macOS-Intel.app.tar.gz"),
+              ("linux-x86_64", "nimble-linux-x64"),
+              ("linux-aarch64", "nimble-linux-arm64"),
+              ("linux-x86_64-deb", "Nimble-Linux-x64.deb"),
+              ("linux-aarch64-deb", "Nimble-Linux-arm64.deb"),
+          ]
+
+          platforms = {}
+          for key, filename in mapping:
+              bin_path = art / filename
+              sig_path = art / f"{filename}.sig"
+              if bin_path.is_file() and sig_path.is_file():
+                  platforms[key] = {
+                      "signature": sig_path.read_text(encoding="utf-8").strip(),
+                      "url": f"{base}/{filename}",
+                  }
+
+          if platforms:
+              manifest = {
+                  "version": version,
+                  "notes": f"Nimble {tag}",
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              (art / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+              print(f"Generated latest.json for {version} with targets: {sorted(platforms.keys())}")
+          else:
+              print("No .sig updater artifacts found (TAURI_SIGNING_PRIVATE_KEY not configured); skipping latest.json.")
+          PY
 
       - name: Detect prerelease status
         id: meta

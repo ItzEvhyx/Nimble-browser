@@ -1,7 +1,17 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Handle standalone `--uninstall` (invoked by Windows Control Panel / Settings -> Installed apps)
+    // before Tauri / WebView2 starts so removal is instant with zero console window.
+    if args.iter().skip(1).any(|a| a == "--uninstall") {
+        return ExitCode::from(nimble_lib::run_standalone_uninstall(&args[1..]));
+    }
+
     #[cfg(target_os = "linux")]
     {
         // On PipeWire desktops, route GStreamer through `alsasink` (via `pipewire-alsa`) by
@@ -46,5 +56,6 @@ fn main() {
             }
         }
     }
-    nimble_lib::run()
+    nimble_lib::run();
+    ExitCode::SUCCESS
 }

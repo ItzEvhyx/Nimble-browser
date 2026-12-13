@@ -10729,3 +10729,430 @@ body[data-fullscreen="true"] .canvas-rim {
 body[data-fullscreen="true"] {
   --chrome-page-top: 0px;
 }
+
+/* ============================================================================
+ * macOS native traffic-light window controls (top-left) vs Windows/Linux custom
+ * circular window controls (top-right).
+ * ============================================================================ */
+:root[data-os="macos"] .window-controls [data-window-action="minimize"],
+:root[data-os="macos"] .window-controls [data-window-action="maximize"],
+:root[data-os="macos"] .window-controls [data-window-action="close"] {
+  display: none;
+}
+
+/* Reserve top-left inset for macOS native red/yellow/green traffic lights */
+:root[data-os="macos"] body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar {
+  padding-left: 76px;
+}
+
+:root[data-os="macos"][data-browser-layout="compact"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .browser-chrome {
+  padding-left: 78px;
+}
+
+:root[data-os="macos"][data-browser-layout="compact"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar {
+  padding-left: 0;
+}
+
+:root[data-os="macos"][data-browser-layout="centered"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row {
+  padding-left: 84px;
+}
+
+:root[data-os="macos"][data-browser-layout="centered"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .top-row > #btn-menu {
+  margin-right: 76px;
+}
+
+:root[data-os="macos"][data-browser-layout="centered"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar {
+  padding-left: 10px;
+}
+
+:root[data-os="macos"][data-browser-layout="centered"]
+  body[data-tab-layout="horizontal"]:not([data-fullscreen="true"]) .tab-bar #btn-new-tab {
+  right: 48px;
+}
+
+:root[data-os="macos"] body[data-tab-layout="vertical"]:not([data-fullscreen="true"]) .tab-bar {
+  padding-top: 40px;
+}
+
+:root[data-os="macos"][data-docked-chrome="true"]
+  body[data-tab-layout="vertical"]:not([data-fullscreen="true"]) .top-row {
+  right: 52px;
+}
+
+/* ============================================================================
+ * In-App Top Infobar (Signed Updates & Default Browser Prompt)
+ * ============================================================================ */
+.app-top-banner {
+  position: fixed;
+  top: var(--chrome-base-top, 48px);
+  left: var(--content-left, 0px);
+  right: 0;
+  height: 42px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  background: var(--chrome-window);
+  border-bottom: 1px solid var(--glass-border);
+  color: var(--text-primary);
+  box-sizing: border-box;
+}
+
+.app-top-banner[hidden] {
+  display: none;
+}
+
+.app-top-banner-inner {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.app-top-banner-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font: 600 11px/1.3 var(--font-ui);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: rgba(96, 165, 250, 0.16);
+  border: 1px solid rgba(96, 165, 250, 0.34);
+  color: #93c5fd;
+}
+
+.app-top-banner[data-kind="update"] .app-top-banner-badge {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.34);
+  color: #6ee7b7;
+}
+
+:root[data-appearance="light"] .app-top-banner-badge {
+  background: rgba(37, 99, 235, 0.11);
+  border-color: rgba(37, 99, 235, 0.28);
+  color: #1d4ed8;
+}
+
+:root[data-appearance="light"] .app-top-banner[data-kind="update"] .app-top-banner-badge {
+  background: rgba(5, 150, 105, 0.12);
+  border-color: rgba(5, 150, 105, 0.28);
+  color: #047857;
+}
+
+.app-top-banner-text {
+  flex: 1;
+  min-width: 0;
+  font: 500 13px/1.35 var(--font-ui);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-top-banner-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.app-top-banner-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-card-inset-bg);
+  color: var(--text-primary);
+  font: 600 12px/1 var(--font-ui);
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.app-top-banner-btn:hover:not(:disabled) {
+  background: var(--glass-inner-hover-bg);
+}
+
+.app-top-banner-btn.is-primary {
+  background: var(--text-primary);
+  border-color: transparent;
+  color: var(--chrome-window);
+}
+
+.app-top-banner-btn.is-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.app-top-banner-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Shift floating toolbar when top infobar is visible */
+:root[data-browser-layout="nimble-floating"] body:not([data-fullscreen="true"]) .top-row {
+  top: calc(var(--toolbar-top, 66px) + var(--chrome-banner-height, 0px));
+}
+
+/* ============================================================================
+ * First-Launch Floating Mode Setup Guide & Shortcuts Cheat Sheet Modal
+ * ============================================================================ */
+.setup-guide-dialog {
+  width: min(680px, calc(100vw - 36px));
+  max-height: min(680px, calc(100vh - 44px));
+  overflow-y: auto;
+  padding: 22px 24px 20px;
+}
+
+.setup-guide-kicker {
+  display: inline-block;
+  margin-bottom: 4px;
+  font: 600 11px/1.2 var(--font-ui);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.setup-guide-subtitle {
+  margin-top: 6px;
+  font: 400 13px/1.45 var(--font-ui);
+  color: var(--text-muted);
+  max-width: 540px;
+}
+
+.setup-guide-triggers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 16px 0;
+}
+
+.setup-trigger-card {
+  padding: 13px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-card-inset-bg);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.setup-trigger-card strong {
+  font: 600 13px/1.25 var(--font-ui);
+  color: var(--text-primary);
+}
+
+.setup-trigger-card p {
+  font: 400 12px/1.4 var(--font-ui);
+  color: var(--text-muted);
+}
+
+.setup-trigger-card code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--glass-inner-hover-bg);
+  font-size: 11.5px;
+}
+
+.setup-trigger-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-inner-hover-bg);
+  position: relative;
+  display: inline-block;
+}
+
+.setup-trigger-mark::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  background: var(--brand-mark-url) center / contain no-repeat;
+}
+
+.setup-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-inner-hover-bg);
+  color: var(--text-primary);
+  font: 600 11.5px/1.2 var(--font-ui);
+  white-space: nowrap;
+}
+
+.setup-kbd.is-lg {
+  padding: 4px 10px;
+  font-size: 12.5px;
+}
+
+.setup-guide-shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.setup-shortcut-group {
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-card-inset-bg);
+}
+
+.setup-shortcut-group:first-child {
+  grid-column: 1 / -1;
+}
+
+.setup-shortcut-group-title {
+  margin-bottom: 8px;
+  font: 600 11.5px/1.2 var(--font-ui);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.setup-shortcut-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.setup-shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.setup-shortcut-label {
+  font: 500 12.5px/1.3 var(--font-ui);
+  color: var(--text-primary);
+}
+
+.setup-guide-default-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-inner-hover-bg);
+}
+
+.setup-guide-default-card[hidden] {
+  display: none;
+}
+
+.setup-guide-default-copy strong {
+  display: block;
+  font: 600 13px/1.3 var(--font-ui);
+  color: var(--text-primary);
+}
+
+.setup-guide-default-copy p {
+  margin-top: 2px;
+  font: 400 12px/1.35 var(--font-ui);
+  color: var(--text-muted);
+}
+
+.setup-guide-default-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-guide-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-top: 6px;
+}
+
+.setup-guide-tip {
+  font: 400 12px/1.4 var(--font-ui);
+  color: var(--text-muted);
+}
+
+.nimble-dialog-action.is-accent {
+  background: var(--text-primary);
+  border-color: transparent;
+  color: var(--chrome-window);
+}
+
+.nimble-dialog-action.is-accent:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+/* ============================================================================
+ * Settings About Updates & Uninstall Controls
+ * ============================================================================ */
+.about-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  border-radius: 12px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-card-inset-bg);
+}
+
+.about-update-copy strong {
+  display: block;
+  font: 600 13px/1.3 var(--font-ui);
+  color: var(--text-primary);
+}
+
+.about-update-copy p {
+  margin-top: 2px;
+  font: 400 12.5px/1.35 var(--font-ui);
+  color: var(--text-muted);
+}
+
+.settings-uninstall-row {
+  align-items: flex-start;
+}
+
+.settings-uninstall-steps {
+  margin-top: 8px;
+  padding-left: 18px;
+  font: 400 12px/1.45 var(--font-ui);
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.uninstall-dialog {
+  width: min(460px, calc(100vw - 36px));
+}
+
+.uninstall-keep-row {
+  margin: 14px 0 10px;
+}
+
+@media (max-width: 640px) {
+  .setup-guide-triggers,
+  .setup-guide-shortcuts-grid {
+    grid-template-columns: 1fr;
+  }
+  .setup-guide-default-card,
+  .setup-guide-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

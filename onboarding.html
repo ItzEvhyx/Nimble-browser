@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Welcome to Nimble</title>
+  </head>
+  <body>
+    <main class="ob-shell is-entering" id="ob-shell" aria-label="Welcome to Nimble">
+      <button id="ob-close-btn" class="ob-close-btn" type="button" aria-label="Close Nimble" title="Close">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      </button>
+
+      <div class="ob-hero" aria-hidden="true">
+        <div class="ob-hero-glow"></div>
+        <div class="ob-stage-card">
+          <div class="ob-stage-strip">
+            <span class="ob-stage-brand">
+              <img src="/src/assets/brand/nimble-mark-white.svg" width="13" height="13" alt="" draggable="false" />
+            </span>
+            <span class="ob-stage-tab is-active"></span>
+            <span class="ob-stage-tab"></span>
+            <span class="ob-stage-spacer"></span>
+            <span class="ob-stage-dot"></span>
+            <span class="ob-stage-dot"></span>
+          </div>
+          <div class="ob-stage-canvas">
+            <div class="ob-stage-pill">
+              <span class="ob-stage-pill-circle"></span>
+              <span class="ob-stage-pill-bar"></span>
+              <span class="ob-stage-pill-circle"></span>
+            </div>
+            <div class="ob-stage-mark-badge">
+              <img src="/src/assets/brand/nimble-mark-white.svg" width="34" height="34" alt="" draggable="false" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ob-copy">
+        <p class="ob-kicker">Nimble Browser</p>
+        <h1 class="ob-title">Welcome to a lighter internet.</h1>
+        <p class="ob-subtitle">
+          Fast, distraction-free browsing with floating controls that stay out of your way until you summon them.
+        </p>
+
+        <div class="ob-pills" aria-hidden="true">
+          <span class="ob-pill">Floating controls</span>
+          <span class="ob-pill">Built-in Shields</span>
+          <span class="ob-pill">Keyboard-first</span>
+        </div>
+
+        <button id="ob-continue-btn" class="ob-cta" type="button">
+          <span>Continue</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14M13 5l7 7-7 7" />
+          </svg>
+        </button>
+      </div>
+    </main>
+
+    <script type="module" src="/src/onboarding.ts"></script>
+  </body>
+</html>

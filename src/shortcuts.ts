@@ -387,3 +387,52 @@ export function findShortcutConflict(
   }
   return null;
 }
+
+export interface CheatSheetItem {
+  label: string;
+  combo: string;
+}
+
+export interface CheatSheetGroup {
+  title: string;
+  items: CheatSheetItem[];
+}
+
+export function buildFloatingModeCheatSheet(
+  customShortcuts: Record<string, string> | undefined,
+  os: string,
+): CheatSheetGroup[] {
+  const fmt = (actionId: BrowserShortcutActionId) =>
+    formatShortcutDisplay(getEffectiveShortcut(customShortcuts, actionId), os);
+
+  return [
+    {
+      title: "Floating Controls & Navigation",
+      items: [
+        { label: "Reveal controls & address bar", combo: `${fmt("focus-address-bar")} or //` },
+        { label: "Hide floating controls", combo: "Esc" },
+        { label: "Reload page", combo: fmt("reload") },
+        { label: "Find in page", combo: fmt("find-in-page") },
+      ],
+    },
+    {
+      title: "Tabs & Windows",
+      items: [
+        { label: "New tab", combo: fmt("new-tab") },
+        { label: "Close tab", combo: fmt("close-tab") },
+        { label: "Reopen closed tab", combo: fmt("reopen-closed-tab") },
+        { label: "New private window", combo: fmt("new-private-window") },
+        { label: "Toggle fullscreen", combo: fmt("toggle-fullscreen") },
+      ],
+    },
+    {
+      title: "Pages & Tools",
+      items: [
+        { label: "History", combo: fmt("open-history") },
+        { label: "Downloads", combo: fmt("open-downloads") },
+        { label: "Settings", combo: fmt("open-settings") },
+        { label: "Web Inspector", combo: fmt("web-inspector") },
+      ],
+    },
+  ];
+}

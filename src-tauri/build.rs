@@ -142,6 +142,13 @@ fn main() {
             "ext_bettermarks_import_json",
             "ext_bettermarks_open_urls",
             "ext_bettermarks_set_shortcut_recording",
+            "complete_onboarding",
+            "close_onboarding",
+            "set_banner_height",
+            "check_for_update",
+            "install_update",
+            "get_uninstall_info",
+            "uninstall_app",
         ]));
 
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

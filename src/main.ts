@@ -12,6 +12,7 @@ import {
 } from "./browserLayout";
 import { alignBackdrop } from "./glassBackdrop";
 import { createInspectorControls } from "./inspectorControls";
+import { createAppLifecycle } from "./appLifecycle";
 import { isBackdropClick } from "./dialog";
 import { createPowerControls } from "./powerControls";
 import { createPrivacyControls } from "./privacyControls";
@@ -420,6 +421,37 @@ const powerControls = createPowerControls({
     await commitBrowserLayoutRestart("nimble-floating", { resetAllPreferences: true });
   },
 });
+
+const appLifecycle = createAppLifecycle({
+  state: () => latestSnapshot,
+  platform: () => {
+    const rawOs = document.documentElement.dataset.os;
+    const os: PlatformInfo["os"] =
+      rawOs === "macos" || rawOs === "windows" ? rawOs : "linux";
+    return {
+      os,
+      arch: "",
+      primaryModifier: os === "macos" ? "⌘" : "Ctrl",
+      supportsDockedInspector: os === "linux",
+      supportsNativeGlass: os === "macos",
+    };
+  },
+  patchPreferences,
+  showToast: showShellToast,
+  syncInput: syncChromeInput,
+  restoreContentFocus: () => {
+    void invoke("focus_content").catch(() => {});
+  },
+  onBeforeOpenModal: () => {
+    if (tabSearch.isOpen()) tabSearch.close(false);
+    if (latestSnapshot?.toolsVisible || latestSnapshot?.activeOverlay) {
+      void invoke<ShellSnapshot>("dismiss_tools_outside").then(render).catch(() => {});
+    }
+  },
+  onDefaultBrowserChanged: () => {
+    powerControls.onSettingsOpened();
+  },
+});
 async function copyUrlAsQr(url: string): Promise<void> {
   try {
     await invoke<string>("copy_url_as_qr_to_clipboard", { url });
@@ -683,21 +715,25 @@ function syncChromeInput(force = false): void {
     suggestionsOpen,
     tabUi: closeConfirmDialog.open
       ? "close-confirm"
-      : extensionHost.isOpen()
-        ? "extension"
-        : powerControls.isTaskManagerOpen()
-          ? "task-manager"
-          : powerControls.isTranslateOpen()
-            ? "translate"
-            : powerControls.isPasswordModalOpen()
-              ? "password-modal"
-              : privacyControls.isDeleteDataOpen() || webappDialog.open
-                ? "delete-data"
-                : wallpaperControls.isOpen()
-                  ? "wallpaper"
-                  : tabSearch.isOpen()
-                    ? "search"
-                    : tabLayout.surface(),
+      : appLifecycle.isSetupGuideOpen()
+        ? "setup-guide"
+        : appLifecycle.isUninstallModalOpen()
+          ? "uninstall-modal"
+          : extensionHost.isOpen()
+            ? "extension"
+            : powerControls.isTaskManagerOpen()
+              ? "task-manager"
+              : powerControls.isTranslateOpen()
+                ? "translate"
+                : powerControls.isPasswordModalOpen()
+                  ? "password-modal"
+                  : privacyControls.isDeleteDataOpen() || webappDialog.open
+                    ? "delete-data"
+                    : wallpaperControls.isOpen()
+                      ? "wallpaper"
+                      : tabSearch.isOpen()
+                        ? "search"
+                        : tabLayout.surface(),
     tabDropSlots,
   };
   const key = JSON.stringify(region);
@@ -4034,13 +4070,17 @@ function render(state: ShellSnapshot): void {
   const wasFullscreen = Boolean(previous?.fullscreen);
   const isFullscreen = Boolean(state.fullscreen);
   document.body.dataset.fullscreen = String(isFullscreen);
-  const chromeTopPx = computeChromeTopHeight(
+  const baseChromeTopPx = computeChromeTopHeight(
     effectiveBrowserLayout,
     state.preferences.verticalTabs,
     state.tabs.length,
     isFullscreen,
     Boolean(state.appMode),
   );
+  const bannerHeightPx = isFullscreen ? 0 : Math.max(0, Math.round(state.bannerHeight ?? 0));
+  const chromeTopPx = baseChromeTopPx + bannerHeightPx;
+  document.documentElement.style.setProperty("--chrome-base-top", `${baseChromeTopPx}px`);
+  document.documentElement.style.setProperty("--chrome-banner-height", `${bannerHeightPx}px`);
   document.documentElement.style.setProperty("--chrome-page-top", `${chromeTopPx}px`);
   const panelTopPx = isDockedChrome
     ? isFullscreen
@@ -4048,7 +4088,7 @@ function render(state: ShellSnapshot): void {
       : chromeTopPx + 6
     : isFullscreen
       ? 80
-      : 128;
+      : 128 + bannerHeightPx;
   document.documentElement.style.setProperty("--floating-panel-top", `${panelTopPx}px`);
   fullscreenBtn.setAttribute("aria-pressed", String(isFullscreen));
   if (!wasFullscreen && isFullscreen) {
@@ -4337,6 +4377,7 @@ function render(state: ShellSnapshot): void {
     }
   }
   renderDownloadDetailsPopover(state.downloads);
+  appLifecycle.onStateRendered(state);
 
   sidebarController.setOpen(state.sidebarOpen);
   popupController.setOpen(state.activePopup !== null);

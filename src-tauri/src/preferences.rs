@@ -185,6 +185,12 @@ pub struct UserPreferences {
     pub custom_shortcuts: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub confirm_close_multiple_tabs: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub setup_guide_seen: bool,
+    #[serde(default)]
+    pub default_browser_prompt_dismissed: bool,
 }
 
 fn default_version() -> u32 {
@@ -319,6 +325,9 @@ impl Default for UserPreferences {
             translate_endpoint: String::new(),
             custom_shortcuts: BTreeMap::new(),
             confirm_close_multiple_tabs: true,
+            onboarding_completed: false,
+            setup_guide_seen: false,
+            default_browser_prompt_dismissed: false,
         }
     }
 }
@@ -344,6 +353,9 @@ pub struct UserPreferencesUpdate {
     pub translate_endpoint: Option<String>,
     pub custom_shortcuts: Option<BTreeMap<String, String>>,
     pub confirm_close_multiple_tabs: Option<bool>,
+    pub onboarding_completed: Option<bool>,
+    pub setup_guide_seen: Option<bool>,
+    pub default_browser_prompt_dismissed: Option<bool>,
 }
 
 impl UserPreferences {
@@ -471,6 +483,15 @@ impl UserPreferences {
         }
         if let Some(confirm) = update.confirm_close_multiple_tabs {
             self.confirm_close_multiple_tabs = confirm;
+        }
+        if let Some(done) = update.onboarding_completed {
+            self.onboarding_completed = done;
+        }
+        if let Some(seen) = update.setup_guide_seen {
+            self.setup_guide_seen = seen;
+        }
+        if let Some(dismissed) = update.default_browser_prompt_dismissed {
+            self.default_browser_prompt_dismissed = dismissed;
         }
         Ok(())
     }

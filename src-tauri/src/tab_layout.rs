@@ -20,6 +20,8 @@ pub enum TabUi {
     PasswordModal,
     CloseConfirm,
     Wallpaper,
+    SetupGuide,
+    UninstallModal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

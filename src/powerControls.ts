@@ -1924,9 +1924,18 @@ export function createPowerControls(options: PowerControlsOptions) {
   setDefaultBrowserBtn.addEventListener("click", async () => {
     setDefaultBrowserBtn.disabled = true;
     try {
-      await invoke<DefaultBrowserStatus>("set_as_default_browser");
+      const status = await invoke<DefaultBrowserStatus>("set_as_default_browser");
       await refreshDefaultBrowserStatus();
-      options.showToast("Nimble set as default browser");
+      const os = currentOs();
+      if (status.isDefault) {
+        options.showToast("Nimble set as default browser");
+      } else if (os === "windows") {
+        options.showToast("Opened Windows Default apps — click Set default for Nimble");
+      } else if (os === "macos") {
+        options.showToast("Opened macOS Settings — select Nimble under Default web browser");
+      } else {
+        options.showToast("Nimble set as default browser");
+      }
     } catch (err) {
       options.showToast(String(err));
       setDefaultBrowserBtn.disabled = false;

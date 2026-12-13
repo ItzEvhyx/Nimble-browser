@@ -6,6 +6,7 @@
   "webviews": ["shell-topbar", "shell-topbar-*"],
   "permissions": [
     "core:event:default",
+    "core:window:allow-start-dragging",
     "allow-get-platform-info",
     "allow-get-shell-state",
     "allow-get-wallpaper",
@@ -103,6 +104,13 @@
     "allow-ext-bettermarks-export-json",
     "allow-ext-bettermarks-import-json",
     "allow-ext-bettermarks-open-urls",
-    "allow-ext-bettermarks-set-shortcut-recording"
+    "allow-ext-bettermarks-set-shortcut-recording",
+    "allow-complete-onboarding",
+    "allow-close-onboarding",
+    "allow-set-banner-height",
+    "allow-check-for-update",
+    "allow-install-update",
+    "allow-get-uninstall-info",
+    "allow-uninstall-app"
   ]
 }

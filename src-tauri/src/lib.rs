@@ -34,9 +34,13 @@ mod tab_actions;
 mod tab_drag;
 mod tab_layout;
 mod task_manager;
+pub mod uninstall;
+mod updater;
 mod wallpapers;
 mod webapp;
 mod workspaces;
+
+pub use uninstall::run_standalone_uninstall;
 
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
@@ -595,6 +599,7 @@ pub struct ShellSnapshot {
     pub save_password_prompt: Option<PendingSavePasswordPrompt>,
     pub close_window_prompt: Option<CloseWindowPrompt>,
     pub has_saved_login_for_active_site: bool,
+    pub banner_height: f64,
     #[serde(skip)]
     tab_ui: Option<TabUi>,
 }
@@ -771,6 +776,7 @@ struct ShellInner {
     last_slash_tap: Option<Instant>,
     #[allow(dead_code)]
     chrome_scale: f64,
+    banner_height: f64,
 }
 
 struct BrowserState {
@@ -3515,7 +3521,7 @@ fn recompute_layout_and_visibility(
         tools_visible,
         app_mode,
     );
-    let base_content = tab_layout::content_rect_for_layout(
+    let mut base_content = tab_layout::content_rect_for_layout(
         vw,
         vh,
         layout,
@@ -3524,13 +3530,25 @@ fn recompute_layout_and_visibility(
         fullscreen,
         app_mode,
     );
+    let effective_banner_height = if fullscreen {
+        0.0
+    } else {
+        inner.banner_height.clamp(0.0, 120.0)
+    };
+    if effective_banner_height > 0.0 {
+        let next_y = (base_content.y + effective_banner_height).min((vh - 1.0).max(0.0));
+        let delta = (next_y - base_content.y).max(0.0);
+        base_content.y = next_y;
+        base_content.height = (base_content.height - delta).max(1.0);
+    }
+    inner.snapshot.banner_height = effective_banner_height;
     let target_panel_top = layout::panel_top_for_layout(
         layout,
         preferences.vertical_tabs,
         tab_count,
         fullscreen,
         app_mode,
-    );
+    ) + effective_banner_height;
     let y_shift = 128.0 - target_panel_top;
     let place_above_content = |rect: LogicalRect| LogicalRect {
         x: base_content.x + rect.x,
@@ -9197,6 +9215,7 @@ fn attach_browser_window_chrome(
     window: &tauri::Window,
     initial_viewport: ViewportMetrics,
     side: Option<DetachSide>,
+    show_immediately: bool,
 ) -> Result<Webview, String> {
     if let Some(icon) = app.default_window_icon() {
         let _ = window.set_icon(icon.clone());
@@ -9539,10 +9558,12 @@ fn attach_browser_window_chrome(
         }
     }
 
-    window
-        .show()
-        .map_err(|err| format!("failed to show window `{win}`: {err}"))?;
-    let _ = topbar.set_focus();
+    if show_immediately {
+        window
+            .show()
+            .map_err(|err| format!("failed to show window `{win}`: {err}"))?;
+        let _ = topbar.set_focus();
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -9862,6 +9883,7 @@ fn open_browser_window(
                 save_password_prompt: None,
                 close_window_prompt: None,
                 has_saved_login_for_active_site: false,
+                banner_height: 0.0,
             },
             tools_requested: false,
             find_requested: false,
@@ -9887,6 +9909,7 @@ fn open_browser_window(
             close_confirmed: false,
             last_slash_tap: None,
             chrome_scale: 1.0,
+            banner_height: 0.0,
         };
         let global_appearance = preferences.appearance;
         browser.windows.insert(target_win.clone(), inner);
@@ -9912,9 +9935,21 @@ fn open_browser_window(
         .maximizable(true)
         .minimizable(true)
         .closable(true)
-        .decorations(false)
         .visible(false)
         .background_color(initial_bg_color);
+
+    #[cfg(target_os = "macos")]
+    {
+        win_builder = win_builder
+            .decorations(true)
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(LogicalPosition::new(14.0, 19.0));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        win_builder = win_builder.decorations(false);
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -9935,7 +9970,7 @@ fn open_browser_window(
     })?;
 
     if let Err(err) =
-        attach_browser_window_chrome(app, &target_win, &window, initial_viewport, side)
+        attach_browser_window_chrome(app, &target_win, &window, initial_viewport, side, true)
     {
         let _ = window.close();
         cleanup_closed_window(app, state, &target_win);
@@ -15253,6 +15288,25 @@ fn count_restart_safeguards(browser: &BrowserState) -> (usize, usize) {
 static OWNS_EXTERNAL_OPEN_SOCKET: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn persist_state_before_exit(app: &AppHandle) {
+    let state = app.state::<ShellState>();
+    persist_session_if_enabled(&state);
+    #[cfg(target_os = "linux")]
+    storage::linux::flush_session_cookies_sync(app);
+    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+    for win in browser.windows.values_mut() {
+        win.close_confirmed = true;
+        win.pending_close_prompt = None;
+    }
+    let _ = browser.shields.save_to_path(&state.shields_path);
+    let _ = browser.history.save_to_path(&state.history_path);
+    let _ = browser.downloads.save_to_path(&state.downloads_path);
+    let _ = browser
+        .quick_sites_store
+        .save_to_path(&state.quick_sites_path);
+    let _ = browser.preferences.save_to_path(&state.preferences_path);
+}
+
 fn flush_all_state_and_schedule_restart(app: &AppHandle, state: &ShellState) {
     persist_session_if_enabled(state);
     #[cfg(target_os = "linux")]
@@ -15363,6 +15417,10 @@ fn reset_preferences_to_defaults(
         let prev_layout = state.effective_browser_layout;
         let previous_prefs = browser.preferences.clone();
         browser.preferences.reset_to_defaults();
+        browser.preferences.onboarding_completed = previous_prefs.onboarding_completed;
+        browser.preferences.setup_guide_seen = previous_prefs.setup_guide_seen;
+        browser.preferences.default_browser_prompt_dismissed =
+            previous_prefs.default_browser_prompt_dismissed;
         if let Err(err) = browser.preferences.save_to_path(&state.preferences_path) {
             browser.preferences = previous_prefs;
             return Err(err);
@@ -18580,6 +18638,178 @@ async fn ext_bettermarks_open_urls(
     .await
 }
 
+const ONBOARDING_WINDOW_LABEL: &str = "shell-topbar-onboarding";
+const ONBOARDING_WIDTH: f64 = 500.0;
+const ONBOARDING_HEIGHT: f64 = 452.0;
+
+#[tauri::command]
+async fn complete_onboarding(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    if webview.label() != ONBOARDING_WINDOW_LABEL {
+        return Err("complete_onboarding is restricted to the onboarding window".to_string());
+    }
+    {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.preferences.onboarding_completed = true;
+        let _ = browser.preferences.save_to_path(&state.preferences_path);
+    }
+
+    if let Some(snapshot) =
+        sync_shared_mutation_and_broadcast(&app, &state, MAIN_WINDOW_LABEL, |_| {})
+    {
+        apply_all_bounds(&app, MAIN_WINDOW_LABEL, &snapshot);
+    }
+
+    run_webview_command(app, move |app| {
+        if let Some(main_win) = app.get_window(MAIN_WINDOW_LABEL) {
+            let _ = main_win.show();
+            let _ = main_win.unminimize();
+            let _ = main_win.set_focus();
+        }
+        if let Some(topbar) = app.get_webview(&topbar_label_for_window(MAIN_WINDOW_LABEL)) {
+            let _ = topbar.set_focus();
+        }
+        let _ = app.emit_to(
+            topbar_label_for_window(MAIN_WINDOW_LABEL),
+            "shell:onboarding-completed",
+            (),
+        );
+        if let Some(ob) = app.get_webview_window(ONBOARDING_WINDOW_LABEL) {
+            let _ = ob.destroy();
+        }
+        Ok(())
+    })
+    .await?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn close_onboarding(webview: Webview, app: AppHandle) -> Result<(), String> {
+    if webview.label() != ONBOARDING_WINDOW_LABEL {
+        return Err("close_onboarding is restricted to the onboarding window".to_string());
+    }
+    if let Some(ob) = app.get_webview_window(ONBOARDING_WINDOW_LABEL) {
+        let _ = ob.destroy();
+    }
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_banner_height(
+    height: f64,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    let clamped = if height.is_finite() {
+        height.clamp(0.0, 120.0)
+    } else {
+        0.0
+    };
+    let changed = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser
+            .windows
+            .get(&win)
+            .is_some_and(|inner| (inner.banner_height - clamped).abs() > 0.5)
+    };
+    if !changed {
+        return Ok(());
+    }
+    if let Some(snapshot) = sync_shell_after_mutation(&app, &state, &win, |inner| {
+        inner.banner_height = clamped;
+    }) {
+        apply_all_bounds(&app, &win, &snapshot);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<updater::UpdateInfo, String> {
+    updater::check_for_update(&app).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::install_pending_update(app).await
+}
+
+#[tauri::command]
+fn get_uninstall_info() -> uninstall::UninstallInfo {
+    let exe = env::current_exe().unwrap_or_default();
+    uninstall::collect_uninstall_info(&exe)
+}
+
+#[tauri::command]
+async fn uninstall_app(app: AppHandle, keep_data: bool) -> Result<(), String> {
+    persist_state_before_exit(&app);
+    tauri::async_runtime::spawn_blocking(move || uninstall::execute_in_app_uninstall(keep_data))
+        .await
+        .map_err(|err| format!("Uninstall task failed: {err}"))??;
+    app.exit(0);
+    Ok(())
+}
+
+fn spawn_onboarding_window(
+    app: &AppHandle,
+    appearance: AppearanceMode,
+) -> Result<(), String> {
+    let bg = match appearance {
+        AppearanceMode::Dark => tauri::window::Color(20, 20, 24, 255),
+        AppearanceMode::Light => tauri::window::Color(246, 246, 249, 255),
+    };
+    let ob_win = tauri::WebviewWindowBuilder::new(
+        app,
+        ONBOARDING_WINDOW_LABEL,
+        WebviewUrl::App("onboarding.html".into()),
+    )
+    .title("Welcome to Nimble")
+    .inner_size(ONBOARDING_WIDTH, ONBOARDING_HEIGHT)
+    .min_inner_size(ONBOARDING_WIDTH, ONBOARDING_HEIGHT)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .decorations(false)
+    .shadow(true)
+    .center()
+    .background_color(bg)
+    .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)))
+    .build()
+    .map_err(|err| format!("failed to create onboarding window: {err}"))?;
+
+    if let Some(icon) = app.default_window_icon() {
+        let _ = ob_win.set_icon(icon.clone());
+    }
+
+    let app_for_close = app.clone();
+    ob_win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+            let completed = app_for_close
+                .try_state::<ShellState>()
+                .map(|s| {
+                    s.browser
+                        .lock()
+                        .map(|b| b.preferences.onboarding_completed)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !completed {
+                app_for_close.exit(0);
+            }
+        }
+    });
+
+    let _ = ob_win.show();
+    let _ = ob_win.set_focus();
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
@@ -18591,7 +18821,9 @@ pub fn run() {
     }
 
     #[allow(unused_mut)]
-    let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -18611,6 +18843,9 @@ pub fn run() {
                 tauri::async_runtime::spawn_blocking(move || {
                     let _ = handle_external_open_on_main(&app_h, payload);
                 });
+            } else if let Some(ob) = app.get_webview_window(ONBOARDING_WINDOW_LABEL) {
+                let _ = ob.show();
+                let _ = ob.set_focus();
             } else if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
                 let _ = window.unminimize();
                 let _ = window.show();
@@ -18659,6 +18894,7 @@ pub fn run() {
             let initial_preferences = loaded_preferences.clone();
 
             let startup = parse_startup_args(env::args().skip(1));
+            let has_startup_urls = !startup.urls.is_empty();
             let persist_session = startup.window_side.is_none() && !startup.app_mode;
 
             let fixture_server = LoopbackFixtureServer::start()?;
@@ -19069,6 +19305,7 @@ pub fn run() {
                         save_password_prompt: None,
             close_window_prompt: None,
                         has_saved_login_for_active_site: false,
+                        banner_height: 0.0,
                     },
                     tools_requested: false,
                     find_requested: false,
@@ -19094,6 +19331,7 @@ pub fn run() {
             close_confirmed: false,
             last_slash_tap: None,
             chrome_scale: 1.0,
+            banner_height: 0.0,
                 },
             );
 
@@ -19102,6 +19340,16 @@ pub fn run() {
                 crate::extensions::extension_data_dir(&app_data_dir, BETTERMARKS_EXT_ID),
             );
 
+            let skip_onboarding = env::var("NIMBLE_SKIP_ONBOARDING")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || has_startup_urls
+                || !startup.open_pdfs.is_empty()
+                || startup.app_mode
+                || startup.window_side.is_some()
+                || startup.open_downloads;
+            let show_onboarding = !loaded_preferences.onboarding_completed && !skip_onboarding;
+
+            app.manage(updater::UpdaterState::default());
             app.manage(ShellState {
                 fixture_server,
                 home_url,
@@ -19140,6 +19388,8 @@ pub fn run() {
                 }),
             });
 
+            uninstall::ensure_windows_control_panel_registration();
+
             #[cfg(target_os = "linux")]
             {
                 gtk::glib::set_application_name("Nimble");
@@ -19156,9 +19406,21 @@ pub fn run() {
                 .maximizable(true)
                 .minimizable(true)
                 .closable(true)
-                .decorations(false)
                 .visible(false)
                 .background_color(initial_bg_color);
+
+            #[cfg(target_os = "macos")]
+            {
+                main_win_builder = main_win_builder
+                    .decorations(true)
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true)
+                    .traffic_light_position(LogicalPosition::new(14.0, 19.0));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                main_win_builder = main_win_builder.decorations(false);
+            }
 
             #[cfg(target_os = "linux")]
             {
@@ -19182,8 +19444,18 @@ pub fn run() {
                 &window,
                 initial_viewport,
                 startup.window_side,
+                !show_onboarding,
             )?;
             apply_appearance_to_windows(app.handle(), initial_preferences.appearance);
+
+            if show_onboarding
+                && let Err(err) =
+                    spawn_onboarding_window(app.handle(), initial_preferences.appearance)
+            {
+                eprintln!("onboarding window fallback: {err}");
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
 
             // Brave-style 15-minute tab sleep timer: checks every 60s on the GTK main loop
             // and puts inactive background web tabs to sleep without closing them.
@@ -19352,7 +19624,14 @@ pub fn run() {
             ext_bettermarks_export_json,
             ext_bettermarks_import_json,
             ext_bettermarks_open_urls,
-            ext_bettermarks_set_shortcut_recording
+            ext_bettermarks_set_shortcut_recording,
+            complete_onboarding,
+            close_onboarding,
+            set_banner_height,
+            check_for_update,
+            install_update,
+            get_uninstall_info,
+            uninstall_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nimble");
@@ -19452,6 +19731,7 @@ mod tests {
                 save_password_prompt: None,
                 close_window_prompt: None,
                 has_saved_login_for_active_site: false,
+                banner_height: 0.0,
             },
             tools_requested: false,
             find_requested: false,
@@ -19477,6 +19757,7 @@ mod tests {
             close_confirmed: false,
             last_slash_tap: None,
             chrome_scale: 1.0,
+            banner_height: 0.0,
         }
     }
 

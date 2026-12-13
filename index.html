@@ -1312,10 +1312,25 @@
                 </div>
                 <div class="settings-privacy-action-row">
                   <div class="settings-toggle-copy">
+                    <strong>Floating mode setup guide</strong>
+                    <p>Review how to summon floating browser controls and view the keyboard shortcuts cheat sheet.</p>
+                  </div>
+                  <button id="btn-open-setup-guide" class="settings-dir-btn" type="button">Open guide</button>
+                </div>
+                <div class="settings-privacy-action-row">
+                  <div class="settings-toggle-copy">
                     <strong>Reset settings</strong>
                     <p>Restore appearance, search, downloads, sleep, fonts, and spellcheck to defaults.</p>
                   </div>
                   <button id="btn-reset-all-settings" class="settings-danger-btn" type="button">Reset to defaults</button>
+                </div>
+                <div class="settings-privacy-action-row settings-uninstall-row">
+                  <div class="settings-toggle-copy">
+                    <strong>Uninstall Nimble</strong>
+                    <p id="settings-uninstall-summary">Remove Nimble cleanly without using a terminal.</p>
+                    <ul id="settings-uninstall-steps" class="settings-uninstall-steps" hidden></ul>
+                  </div>
+                  <button id="btn-uninstall-nimble" class="settings-danger-btn" type="button">Uninstall Nimble…</button>
                 </div>
               </section>
 
@@ -1331,6 +1346,14 @@
                   <div class="about-version-block">
                     <p id="about-version-primary" class="about-version-primary"></p>
                     <p id="about-version-secondary" class="about-version-secondary"></p>
+                  </div>
+
+                  <div class="about-update-row">
+                    <div class="about-update-copy">
+                      <strong>Software updates</strong>
+                      <p id="about-update-status">Nimble checks automatically for signed updates.</p>
+                    </div>
+                    <button id="btn-check-updates" class="settings-dir-btn" type="button">Check for updates</button>
                   </div>
 
                   <div class="about-link-list">
@@ -2340,6 +2363,16 @@
               <span class="shortcut-hint" data-shortcut-action="web-inspector">F12</span>
             </button>
           </div>
+          <button id="btn-menu-setup-guide" class="menu-item" type="button" role="menuitem">
+            <span class="menu-item-left">
+              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M9.5 9.2a2.6 2.6 0 0 1 5 1c0 1.7-2.5 2.1-2.5 3.6" />
+                <circle cx="12" cy="17.2" r="0.7" fill="currentColor" stroke="none" />
+              </svg>
+              <span>Floating mode guide</span>
+            </span>
+          </button>
           <button id="btn-menu-settings" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
               <img id="icon-menu-gear" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
@@ -3075,6 +3108,96 @@
       <div class="delete-data-actions">
         <button id="btn-cancel-delete-data" class="nimble-dialog-action" type="button">Cancel</button>
         <button id="btn-confirm-delete-data" class="nimble-dialog-action delete-data-confirm" type="button">Delete data</button>
+      </div>
+    </dialog>
+
+    <!-- In-App Top Infobar (Signed Updates & Default Browser Prompt) -->
+    <div id="app-top-banner" class="app-top-banner" role="region" aria-label="Nimble notification" aria-live="polite" hidden>
+      <div class="app-top-banner-inner">
+        <span id="app-top-banner-badge" class="app-top-banner-badge" aria-hidden="true"></span>
+        <span id="app-top-banner-text" class="app-top-banner-text"></span>
+        <div class="app-top-banner-actions">
+          <button id="app-top-banner-primary" class="app-top-banner-btn is-primary" type="button"></button>
+          <button id="app-top-banner-dismiss" class="app-top-banner-btn" type="button"></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- First-Launch Floating Mode Setup Guide & Shortcuts Cheat Sheet -->
+    <dialog id="setup-guide-dialog" class="nimble-dialog setup-guide-dialog" aria-labelledby="setup-guide-title">
+      <header class="nimble-dialog-heading">
+        <div>
+          <span class="setup-guide-kicker">Floating browser control mode</span>
+          <h2 id="setup-guide-title">Quick navigation &amp; shortcuts cheat sheet</h2>
+          <p class="setup-guide-subtitle">
+            Nimble keeps your toolbar tucked away by default so websites fill the window. Reveal floating controls anytime with one tap.
+          </p>
+        </div>
+        <button id="btn-close-setup-guide" class="nimble-dialog-close" type="button" aria-label="Close setup guide">×</button>
+      </header>
+
+      <div class="setup-guide-triggers" aria-label="Ways to reveal floating controls">
+        <div class="setup-trigger-card">
+          <kbd id="guide-kbd-address" class="setup-kbd is-lg">Ctrl+L</kbd>
+          <strong>Address bar &amp; tools</strong>
+          <p>Summons the floating bar and focuses search immediately.</p>
+        </div>
+        <div class="setup-trigger-card">
+          <kbd class="setup-kbd is-lg">//</kbd>
+          <strong>Double-tap slash</strong>
+          <p>Tap <code>/</code> twice anywhere on a webpage to pop open controls.</p>
+        </div>
+        <div class="setup-trigger-card">
+          <span class="setup-trigger-mark" aria-hidden="true"></span>
+          <strong>Click the Nimble logo</strong>
+          <p>Click the top-left Nimble mark to toggle the floating bar.</p>
+        </div>
+      </div>
+
+      <div id="setup-guide-shortcuts-grid" class="setup-guide-shortcuts-grid" aria-label="Keyboard shortcuts cheat sheet"></div>
+
+      <div id="setup-guide-default-card" class="setup-guide-default-card" hidden>
+        <div class="setup-guide-default-copy">
+          <strong>Set Nimble as your default browser?</strong>
+          <p id="setup-guide-default-desc">Open links from other apps directly in Nimble.</p>
+        </div>
+        <div class="setup-guide-default-actions">
+          <button id="btn-guide-set-default" class="nimble-dialog-action is-accent" type="button">Set as default</button>
+          <button id="btn-guide-skip-default" class="nimble-dialog-action" type="button">Not now</button>
+        </div>
+      </div>
+
+      <footer class="setup-guide-footer">
+        <p class="setup-guide-tip">
+          Prefer a classic persistent toolbar? Switch anytime in <strong>Settings → Appearance → Browser Layout</strong>.
+        </p>
+        <button id="btn-guide-done" class="nimble-dialog-action is-accent" type="button" autofocus>Start browsing</button>
+      </footer>
+    </dialog>
+
+    <!-- In-App Uninstall Confirmation Modal -->
+    <dialog id="uninstall-dialog" class="nimble-dialog uninstall-dialog" aria-labelledby="uninstall-dialog-title">
+      <header class="nimble-dialog-heading">
+        <div>
+          <h2 id="uninstall-dialog-title">Uninstall Nimble?</h2>
+          <p id="uninstall-dialog-summary" class="delete-data-subtitle"></p>
+        </div>
+        <button id="btn-close-uninstall-dialog" class="nimble-dialog-close" type="button" aria-label="Close uninstall dialog">×</button>
+      </header>
+
+      <label class="delete-data-option uninstall-keep-row">
+        <input id="chk-uninstall-keep-data" type="checkbox" checked />
+        <span class="delete-data-option-copy">
+          <strong>Keep my browsing profile &amp; settings</strong>
+          <small>Leaves tabs, bookmarks, passwords, and preferences on disk if you reinstall later.</small>
+        </span>
+      </label>
+
+      <p id="uninstall-dialog-error" class="nimble-dialog-status" role="status" hidden></p>
+
+      <div class="delete-data-actions">
+        <button id="btn-cancel-uninstall" class="nimble-dialog-action" type="button">Cancel</button>
+        <button id="btn-confirm-uninstall" class="nimble-dialog-action delete-data-confirm" type="button">Uninstall Nimble</button>
       </div>
     </dialog>
 

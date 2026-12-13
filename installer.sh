@@ -4,13 +4,13 @@
 #
 # Usage:
 #   Install / Update: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash
-#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.1
+#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.2
 #   Uninstall:        curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --uninstall
 
 set -euo pipefail
 
 REPO="ItzEvhyx/Nimble-browser"
-FALLBACK_VERSION="v1.0.1"
+FALLBACK_VERSION="v1.0.2"
 PREFIX="${NIMBLE_PREFIX:-${HOME}/.local}"
 BIN_DIR="${PREFIX}/bin"
 BIN_PATH="${BIN_DIR}/nimble"
@@ -20,6 +20,7 @@ ICONS_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/icons/hicolor"
 ACTION="install"
 REQUESTED_VERSION=""
 PURGE_DATA="0"
+NO_LAUNCH="0"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -28,6 +29,9 @@ while [ "$#" -gt 0 ]; do
             ;;
         --purge)
             PURGE_DATA="1"
+            ;;
+        --no-launch)
+            NO_LAUNCH="1"
             ;;
         --version)
             shift
@@ -44,7 +48,8 @@ Usage:
   installer.sh [options]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g. v1.0.1)
+  --version <tag>   Install a specific release tag (e.g. v1.0.2)
+  --no-launch       Do not automatically launch Nimble after installing
   --uninstall       Remove the Nimble binary, desktop launcher, and icons
   --purge           With --uninstall, also delete local Nimble profile data
   -h, --help        Show this help message
@@ -266,6 +271,8 @@ if [ "${PLATFORM}" = "macos" ]; then
         mkdir -p "${HOME}/Applications"
         APP_DEST="${HOME}/Applications/Nimble.app"
     fi
+    osascript -e 'tell application "Nimble" to quit' >/dev/null 2>&1 || true
+    sleep 0.25 2>/dev/null || true
     rm -rf "${APP_DEST}"
     mv "${APP_SRC}" "${APP_DEST}"
     xattr -dr com.apple.quarantine "${APP_DEST}" >/dev/null 2>&1 || true
@@ -276,10 +283,12 @@ if [ "${PLATFORM}" = "macos" ]; then
 open -a "${APP_DEST}" --args "\$@"
 EOF
     chmod +x "${BIN_PATH}"
+    LAUNCH_TARGET="${APP_DEST}"
 
     echo ""
     echo "✓ Nimble ${VERSION_TAG} installed to ${APP_DEST}"
     echo "✓ Terminal command installed to ${BIN_PATH}"
+    echo "  Uninstall anytime from Settings -> System & reset -> Uninstall Nimble, or drag Nimble.app to the Trash."
 else
     BIN_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -name "nimble" -type f | head -n 1 || true)"
     if [ -z "${BIN_SRC}" ]; then
@@ -291,6 +300,7 @@ else
     cp "${BIN_SRC}" "${BIN_PATH}"
     chmod +x "${BIN_PATH}"
     install_linux_desktop_entry "${BIN_PATH}" "${STAGE_DIR}"
+    LAUNCH_TARGET="${BIN_PATH}"
 
     echo ""
     echo "✓ Nimble ${VERSION_TAG} installed to ${BIN_PATH}"
@@ -322,4 +332,16 @@ if [ "${PLATFORM}" = "linux" ]; then
 fi
 
 echo ""
-echo "Run 'nimble' from your terminal or open Nimble from your app launcher."
+if [ "${NO_LAUNCH}" != "1" ] && [ -n "${LAUNCH_TARGET:-}" ]; then
+    if [ "${PLATFORM}" = "macos" ] && [ -z "${SSH_CONNECTION:-}" ]; then
+        echo "Launching Nimble..."
+        open -a "${LAUNCH_TARGET}" >/dev/null 2>&1 || true
+    elif [ "${PLATFORM}" = "linux" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+        echo "Launching Nimble..."
+        nohup "${LAUNCH_TARGET}" >/dev/null 2>&1 &
+    else
+        echo "Run 'nimble' from your terminal or open Nimble from your app launcher."
+    fi
+else
+    echo "Run 'nimble' from your terminal or open Nimble from your app launcher."
+fi

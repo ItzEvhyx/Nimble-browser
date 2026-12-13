@@ -97,6 +97,7 @@ fn e2e_settings_startup_appearance_search_performance_downloads_and_reset() {
                 ("reload".to_string(), "Ctrl+R".to_string()), // matches default -> pruned
             ])),
             confirm_close_multiple_tabs: Some(false),
+            ..Default::default()
         })
         .expect("apply update");
     prefs.save_to_path(&prefs_path).expect("save preferences");
