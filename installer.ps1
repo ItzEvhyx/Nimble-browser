@@ -19,7 +19,7 @@ try {
 }
 
 $Repo = "ItzEvhyx/Nimble-browser"
-$FallbackVersion = "v0.1.0-beta.2"
+$FallbackVersion = "v1.0.0"
 $InstallDir = Join-Path $env:USERPROFILE ".local\bin"
 $ExePath = Join-Path $InstallDir "nimble.exe"
 $AssetTarget = "x86_64-pc-windows-msvc"
@@ -69,7 +69,7 @@ function Get-TargetRelease {
         $Latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers
         if ($Latest -and $Latest.assets) { return $Latest }
     } catch {
-        # During Beta, releases are marked as pre-releases which /releases/latest omits.
+        # The releases list also includes prereleases.
     }
     try {
         $List = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers $Headers
@@ -193,7 +193,7 @@ function Register-UninstallEntry {
     param([string]$DisplayVersion)
     try {
         New-Item -Path $UninstallRegPath -Force | Out-Null
-        Set-ItemProperty -Path $UninstallRegPath -Name "DisplayName" -Value "Nimble Browser (Beta)"
+        Set-ItemProperty -Path $UninstallRegPath -Name "DisplayName" -Value "Nimble Browser"
         Set-ItemProperty -Path $UninstallRegPath -Name "DisplayVersion" -Value $DisplayVersion
         Set-ItemProperty -Path $UninstallRegPath -Name "Publisher" -Value "Nimble Browser"
         Set-ItemProperty -Path $UninstallRegPath -Name "DisplayIcon" -Value "$ExePath,0"
@@ -207,7 +207,7 @@ function Register-UninstallEntry {
     }
 }
 
-Write-Host "Installing Nimble Browser (Beta) for Windows..." -ForegroundColor Cyan
+Write-Host "Installing Nimble Browser for Windows..." -ForegroundColor Cyan
 
 if (-not (Test-Path $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

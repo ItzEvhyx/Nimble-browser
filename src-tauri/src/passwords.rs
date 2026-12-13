@@ -22,8 +22,14 @@ const KEYRING_ACCOUNT: &str = "vault-master-key";
 #[serde(rename_all = "camelCase")]
 pub struct SavedLogin {
     pub id: u64,
+    #[serde(default)]
+    pub site_name: String,
+    #[serde(default)]
+    pub url: String,
     pub origin: String,
     pub username: String,
+    #[serde(default)]
+    pub email: String,
     pub password: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -33,8 +39,12 @@ pub struct SavedLogin {
 #[serde(rename_all = "camelCase")]
 pub struct SavedLoginSummary {
     pub id: u64,
+    pub site_name: String,
+    pub url: String,
     pub origin: String,
     pub username: String,
+    pub email: String,
+    pub password_len: usize,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -43,8 +53,11 @@ pub struct SavedLoginSummary {
 #[serde(rename_all = "camelCase")]
 pub struct PendingSavePasswordPrompt {
     pub tab_id: u64,
+    pub site_name: String,
+    pub url: String,
     pub origin: String,
     pub username: String,
+    pub email: String,
     pub password: String,
     pub is_update: bool,
 }
@@ -55,6 +68,8 @@ struct VaultPlaintext {
     version: u32,
     next_id: u64,
     logins: Vec<SavedLogin>,
+    #[serde(default)]
+    never_save_origins: Vec<String>,
 }
 
 impl Default for VaultPlaintext {
@@ -63,7 +78,34 @@ impl Default for VaultPlaintext {
             version: VAULT_VERSION,
             next_id: 1,
             logins: Vec::new(),
+            never_save_origins: Vec::new(),
         }
+    }
+}
+
+pub fn format_site_name(origin_or_url: &str, explicit_name: Option<&str>) -> String {
+    if let Some(name) = explicit_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.chars().take(80).collect();
+    }
+    if let Ok(parsed) = url::Url::parse(origin_or_url)
+        && let Some(host) = parsed.host_str()
+    {
+        let stripped = host.strip_prefix("www.").unwrap_or(host);
+        let mut chars = stripped.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+        }
+        return stripped.to_string();
+    }
+    origin_or_url.trim().to_string()
+}
+
+fn looks_like_email(s: &str) -> bool {
+    let trimmed = s.trim();
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        !local.is_empty() && domain.contains('.') && !trimmed.contains(char::is_whitespace)
+    } else {
+        false
     }
 }
 
@@ -375,22 +417,38 @@ impl PasswordVault {
         Ok(())
     }
 
+    fn to_summary(l: &SavedLogin) -> SavedLoginSummary {
+        let site_name = if l.site_name.trim().is_empty() {
+            format_site_name(&l.origin, None)
+        } else {
+            l.site_name.clone()
+        };
+        let url = if l.url.trim().is_empty() {
+            l.origin.clone()
+        } else {
+            l.url.clone()
+        };
+        SavedLoginSummary {
+            id: l.id,
+            site_name,
+            url,
+            origin: l.origin.clone(),
+            username: l.username.clone(),
+            email: l.email.clone(),
+            password_len: l.password.chars().count().max(8),
+            created_at_ms: l.created_at_ms,
+            updated_at_ms: l.updated_at_ms,
+        }
+    }
+
     pub fn summaries(&self) -> Vec<SavedLoginSummary> {
-        let mut out: Vec<SavedLoginSummary> = self
-            .data
-            .logins
-            .iter()
-            .map(|l| SavedLoginSummary {
-                id: l.id,
-                origin: l.origin.clone(),
-                username: l.username.clone(),
-                created_at_ms: l.created_at_ms,
-                updated_at_ms: l.updated_at_ms,
-            })
-            .collect();
+        let mut out: Vec<SavedLoginSummary> =
+            self.data.logins.iter().map(Self::to_summary).collect();
         out.sort_by(|a, b| {
-            a.origin
-                .cmp(&b.origin)
+            a.site_name
+                .to_ascii_lowercase()
+                .cmp(&b.site_name.to_ascii_lowercase())
+                .then_with(|| a.origin.cmp(&b.origin))
                 .then_with(|| a.username.cmp(&b.username))
         });
         out
@@ -404,18 +462,52 @@ impl PasswordVault {
             .collect()
     }
 
-    pub fn has_exact_credential(&self, origin: &str, username: &str, password: &str) -> bool {
-        self.data
-            .logins
-            .iter()
-            .any(|l| l.origin == origin && l.username == username && l.password == password)
+    pub fn get_by_id(&self, id: u64) -> Option<&SavedLogin> {
+        self.data.logins.iter().find(|l| l.id == id)
     }
 
-    pub fn has_username_for_origin(&self, origin: &str, username: &str) -> bool {
+    pub fn has_exact_credential(
+        &self,
+        origin: &str,
+        username: &str,
+        email: &str,
+        password: &str,
+    ) -> bool {
+        let clean_user = username.trim();
+        let clean_email = email.trim();
+        self.data.logins.iter().any(|l| {
+            l.origin == origin
+                && l.password == password
+                && ((l.username == clean_user && !clean_user.is_empty())
+                    || (l.email == clean_email && !clean_email.is_empty()))
+        })
+    }
+
+    pub fn has_username_for_origin(&self, origin: &str, username: &str, email: &str) -> bool {
+        let clean_user = username.trim();
+        let clean_email = email.trim();
+        self.data.logins.iter().any(|l| {
+            l.origin == origin
+                && ((!clean_user.is_empty() && l.username == clean_user)
+                    || (!clean_email.is_empty() && l.email == clean_email))
+        })
+    }
+
+    pub fn is_never_save(&self, origin: &str) -> bool {
         self.data
-            .logins
+            .never_save_origins
             .iter()
-            .any(|l| l.origin == origin && l.username == username)
+            .any(|o| o.eq_ignore_ascii_case(origin))
+    }
+
+    pub fn mark_never_save(&mut self, origin: &str) -> Result<(), String> {
+        let clean_origin = crate::tab_layout::site_origin(origin)
+            .ok_or_else(|| "Origin must be a valid HTTP or HTTPS site".to_string())?;
+        if !self.is_never_save(&clean_origin) {
+            self.data.never_save_origins.push(clean_origin);
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn reveal_password(&self, id: u64) -> Option<String> {
@@ -428,33 +520,57 @@ impl PasswordVault {
 
     pub fn upsert(
         &mut self,
-        origin: String,
+        origin_or_url: String,
         username: String,
+        email: Option<String>,
+        site_name: Option<String>,
         password: String,
         now_ms: u64,
     ) -> Result<SavedLoginSummary, String> {
-        let clean_origin = crate::tab_layout::site_origin(&origin)
-            .ok_or_else(|| "Origin must be a valid HTTP or HTTPS site".to_string())?;
-        let clean_user = username.trim().to_string();
-        if clean_user.is_empty() || password.is_empty() {
-            return Err("Username and password are required".to_string());
+        let trimmed_url = origin_or_url.trim().to_string();
+        let normalized_input = if trimmed_url.contains("://") {
+            trimmed_url.clone()
+        } else {
+            format!("https://{trimmed_url}")
+        };
+        let clean_origin = crate::tab_layout::site_origin(&normalized_input)
+            .ok_or_else(|| "Website link must be a valid HTTP or HTTPS URL".to_string())?;
+        let clean_url = url::Url::parse(&normalized_input)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| clean_origin.clone());
+        let clean_site_name = format_site_name(&clean_origin, site_name.as_deref());
+
+        let mut clean_user = username.trim().to_string();
+        let mut clean_email = email.unwrap_or_default().trim().to_string();
+        if clean_email.is_empty() && looks_like_email(&clean_user) {
+            clean_email = clean_user.clone();
+        }
+        if clean_user.is_empty() && !clean_email.is_empty() {
+            clean_user = clean_email.clone();
+        }
+        if (clean_user.is_empty() && clean_email.is_empty()) || password.is_empty() {
+            return Err("Username or email and password are required".to_string());
         }
 
-        if let Some(existing) = self
-            .data
-            .logins
-            .iter_mut()
-            .find(|l| l.origin == clean_origin && l.username == clean_user)
-        {
+        self.data
+            .never_save_origins
+            .retain(|o| !o.eq_ignore_ascii_case(&clean_origin));
+
+        if let Some(existing) = self.data.logins.iter_mut().find(|l| {
+            l.origin == clean_origin
+                && (l.username == clean_user || (!clean_email.is_empty() && l.email == clean_email))
+        }) {
+            existing.site_name = clean_site_name;
+            existing.url = clean_url;
+            if !clean_user.is_empty() {
+                existing.username = clean_user;
+            }
+            if !clean_email.is_empty() {
+                existing.email = clean_email;
+            }
             existing.password = password;
             existing.updated_at_ms = now_ms;
-            let summary = SavedLoginSummary {
-                id: existing.id,
-                origin: existing.origin.clone(),
-                username: existing.username.clone(),
-                created_at_ms: existing.created_at_ms,
-                updated_at_ms: existing.updated_at_ms,
-            };
+            let summary = Self::to_summary(existing);
             self.save()?;
             return Ok(summary);
         }
@@ -463,19 +579,16 @@ impl PasswordVault {
         self.data.next_id = self.data.next_id.saturating_add(1);
         let entry = SavedLogin {
             id,
+            site_name: clean_site_name,
+            url: clean_url,
             origin: clean_origin,
             username: clean_user,
+            email: clean_email,
             password,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        let summary = SavedLoginSummary {
-            id: entry.id,
-            origin: entry.origin.clone(),
-            username: entry.username.clone(),
-            created_at_ms: entry.created_at_ms,
-            updated_at_ms: entry.updated_at_ms,
-        };
+        let summary = Self::to_summary(&entry);
         self.data.logins.push(entry);
         self.save()?;
         Ok(summary)
@@ -516,12 +629,22 @@ mod tests {
         let created = vault
             .upsert(
                 "https://github.com/login".to_string(),
-                "yhvhan".to_string(),
+                "ItzEvhyx".to_string(),
+                Some("evhyyy7@gmail.com".to_string()),
+                None,
                 "s3cr3t!".to_string(),
                 1_000,
             )
             .expect("upsert login");
         assert_eq!(created.origin, "https://github.com");
+        assert_eq!(created.site_name, "Github.com");
+        assert_eq!(created.url, "https://github.com/login");
+        assert_eq!(created.username, "ItzEvhyx");
+        assert_eq!(created.email, "evhyyy7@gmail.com");
+        assert_eq!(created.password_len, 8);
+
+        vault.mark_never_save("https://example.org/signin").unwrap();
+        assert!(vault.is_never_save("https://example.org"));
 
         // Ensure ciphertext on disk does not contain plaintext password.
         let disk_raw = fs::read_to_string(dir.join("passwords.vault.json")).unwrap();

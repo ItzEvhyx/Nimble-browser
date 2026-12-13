@@ -59,10 +59,24 @@ export type DownloadBehavior = "ask-where-to-save" | "auto-save";
 
 export type ZoomAction = "in" | "out" | "reset";
 
+export type BrowserLayout =
+  | "nimble-floating"
+  | "compact"
+  | "utility"
+  | "workspace"
+  | "centered"
+  | "classic";
+
+export type LayoutRestartResponse =
+  | { status: "unchanged" }
+  | { status: "needs-confirmation"; activeDownloads: number; privateWindows: number }
+  | { status: "restarting"; layout: BrowserLayout };
+
 export interface UserPreferences {
   version: number;
   searchProvider: SearchProvider;
   appearance: AppearanceMode;
+  browserLayout?: BrowserLayout;
   startup: StartupPreference;
   downloadBehavior: DownloadBehavior;
   downloadDir: string | null;
@@ -78,6 +92,7 @@ export interface UserPreferences {
   translateLanguage?: string;
   translateEndpoint?: string;
   customShortcuts?: Record<string, string>;
+  confirmCloseMultipleTabs?: boolean;
 }
 
 export interface TranslateTextResult {
@@ -133,16 +148,23 @@ export interface SpellcheckStatus {
 
 export interface SavedLoginSummary {
   id: number;
+  siteName: string;
+  url: string;
   origin: string;
   username: string;
+  email: string;
+  passwordLen: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
 
 export interface PendingSavePasswordPrompt {
   tabId: number;
+  siteName: string;
+  url: string;
   origin: string;
   username: string;
+  email: string;
   password: string;
   isUpdate: boolean;
 }
@@ -429,9 +451,18 @@ export interface ClosedTabSummary {
   closedAtMs: number;
 }
 
+export interface CloseWindowPrompt {
+  tabCount: number;
+  activeDownloads: number;
+  isPrivate: boolean;
+  restoresSession: boolean;
+  canDisablePrompt: boolean;
+}
+
 export interface ShellSnapshot {
   privateMode?: boolean;
   appMode?: boolean;
+  browserLayout?: BrowserLayout;
   fullscreen?: boolean;
   blockThirdPartyCookies?: boolean;
   revision: number;
@@ -473,6 +504,7 @@ export interface ShellSnapshot {
   sitePermissions?: SitePermissionsEntry[];
   permissionPrompt?: PendingPermissionPrompt | null;
   savePasswordPrompt?: PendingSavePasswordPrompt | null;
+  closeWindowPrompt?: CloseWindowPrompt | null;
   hasSavedLoginForActiveSite?: boolean;
 }
 

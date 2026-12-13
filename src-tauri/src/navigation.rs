@@ -511,111 +511,621 @@ pub fn render_tls_error_html(failing_uri: &str, reasons: &[String]) -> String {
     )
 }
 
+const DNS_PROBLEM_SVG: &str = include_str!("../../src/assets/icons/dns-problem.svg");
+
+const POPULAR_DOMAINS: &[&str] = &[
+    "google.com",
+    "youtube.com",
+    "github.com",
+    "facebook.com",
+    "instagram.com",
+    "wikipedia.org",
+    "reddit.com",
+    "amazon.com",
+    "netflix.com",
+    "pinterest.com",
+    "linkedin.com",
+    "discord.com",
+    "twitch.tv",
+    "spotify.com",
+    "twitter.com",
+    "x.com",
+    "stackoverflow.com",
+    "gmail.com",
+    "outlook.com",
+    "yahoo.com",
+    "bing.com",
+    "duckduckgo.com",
+    "brave.com",
+    "apple.com",
+    "microsoft.com",
+    "cloudflare.com",
+    "notion.so",
+    "figma.com",
+    "canva.com",
+    "vercel.com",
+    "netlify.com",
+    "npmjs.com",
+    "crates.io",
+    "docs.rs",
+    "rust-lang.org",
+    "python.org",
+    "mozilla.org",
+    "openai.com",
+    "chatgpt.com",
+    "claude.ai",
+    "whatsapp.com",
+    "telegram.org",
+    "tiktok.com",
+    "ebay.com",
+    "paypal.com",
+    "stripe.com",
+    "dropbox.com",
+    "zoom.us",
+    "slack.com",
+    "trello.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "medium.com",
+    "substack.com",
+    "nytimes.com",
+    "bbc.com",
+    "cnn.com",
+    "imdb.com",
+    "steampowered.com",
+    "epicgames.com",
+    "roblox.com",
+    "minecraft.net",
+    "archive.org",
+    "archlinux.org",
+    "ubuntu.com",
+    "tauri.app",
+    "messenger.com",
+    "shopee.ph",
+    "lazada.com.ph",
+    "bilibili.com",
+    "myanimelist.net",
+    "anilist.co",
+    "crunchyroll.com",
+    "mangadex.org",
+    "soundcloud.com",
+    "codepen.io",
+    "huggingface.co",
+    "kaggle.com",
+    "coursera.org",
+    "udemy.com",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedDomain {
+    pub display_host: String,
+    pub url: String,
+}
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let m = a_chars.len();
+    let n = b_chars.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1
+                && j > 1
+                && a_chars[i - 1] == b_chars[j - 2]
+                && a_chars[i - 2] == b_chars[j - 1]
+            {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[m][n]
+}
+
+fn is_anagram(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut ca: Vec<char> = a.chars().collect();
+    let mut cb: Vec<char> = b.chars().collect();
+    ca.sort_unstable();
+    cb.sort_unstable();
+    ca == cb
+}
+
+fn registrable_parts(host: &str) -> (String, String) {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let stripped = clean.strip_prefix("www.").unwrap_or(&clean);
+    let labels: Vec<&str> = stripped.split('.').collect();
+    if labels.len() >= 2 {
+        // Use the primary domain label before the TLD (handles e.g. ph.pinterest.com -> pinterest).
+        let primary_idx = if labels.len() >= 3
+            && labels[labels.len() - 1].len() == 2
+            && labels[labels.len() - 2].len() <= 3
+        {
+            labels.len() - 3
+        } else {
+            labels.len() - 2
+        };
+        (labels[primary_idx].to_string(), stripped.to_string())
+    } else {
+        (stripped.to_string(), stripped.to_string())
+    }
+}
+
+fn format_suggested_host(host: &str) -> String {
+    let mut chars = host.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => host.to_string(),
+    }
+}
+
+/// Suggests the closest matching domain (from popular sites + user's history/quick-sites)
+/// for a typoed or unreachable host such as `https://guthib.org/` -> `Github.com`.
+pub fn suggest_closest_domain(
+    failing_uri: &str,
+    extra_hosts: &[String],
+) -> Option<SuggestedDomain> {
+    let parsed = Url::parse(failing_uri).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if is_loopback_url(&parsed)
+        || host.parse::<Ipv4Addr>().is_ok()
+        || host.parse::<Ipv6Addr>().is_ok()
+    {
+        return None;
+    }
+    let (query_sld, query_full) = registrable_parts(&host);
+    if query_sld.len() < 3 {
+        return None;
+    }
+
+    let mut candidates: Vec<(String, bool)> =
+        Vec::with_capacity(POPULAR_DOMAINS.len() + extra_hosts.len());
+    for &domain in POPULAR_DOMAINS {
+        candidates.push((domain.to_string(), true));
+    }
+    for extra in extra_hosts {
+        let trimmed = extra.trim().to_ascii_lowercase();
+        let trimmed = trimmed.strip_prefix("www.").unwrap_or(&trimmed);
+        if trimmed.contains('.')
+            && !trimmed.eq_ignore_ascii_case(&query_full)
+            && !candidates.iter().any(|(c, _)| c == trimmed)
+        {
+            candidates.push((trimmed.to_string(), false));
+        }
+    }
+
+    let mut best: Option<(i32, String)> = None;
+    for (candidate_host, is_popular) in candidates {
+        let (cand_sld, cand_full) = registrable_parts(&candidate_host);
+        if cand_full == query_full || cand_sld.len() < 3 {
+            continue;
+        }
+        let sld_dist = damerau_levenshtein(&query_sld, &cand_sld);
+        let max_len = query_sld.len().max(cand_sld.len());
+        let anagram = is_anagram(&query_sld, &cand_sld);
+
+        // Allow:
+        // - exact SLD match with different TLD (e.g. github.org -> github.com)
+        // - edit distance 1 for len >= 4
+        // - edit distance 2 for len >= 5 (or anagram swap like guthib -> github)
+        // - edit distance 3 for len >= 9
+        let allowed = if sld_dist == 0 {
+            true
+        } else if sld_dist == 1 {
+            max_len >= 4
+        } else if sld_dist == 2 {
+            max_len >= 5 && (anagram || query_sld.as_bytes().first() == cand_sld.as_bytes().first())
+        } else if sld_dist == 3 {
+            max_len >= 9 && query_sld.as_bytes().first() == cand_sld.as_bytes().first()
+        } else {
+            false
+        };
+
+        if !allowed {
+            continue;
+        }
+
+        let full_dist = damerau_levenshtein(&query_full, &cand_full);
+        let first_char_penalty =
+            i32::from(query_sld.as_bytes().first() != cand_sld.as_bytes().first()) * 15;
+        let anagram_bonus = if anagram && sld_dist > 0 { -12 } else { 0 };
+        let popular_bonus = if is_popular { -4 } else { 0 };
+        let score = (sld_dist as i32) * 30
+            + (full_dist as i32) * 4
+            + first_char_penalty
+            + anagram_bonus
+            + popular_bonus;
+
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score < *best_score)
+        {
+            best = Some((score, cand_full));
+        }
+    }
+
+    let (_, best_host) = best?;
+    let mut suggested_url = format!("https://{best_host}");
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        suggested_url.push_str(parsed.path());
+    } else {
+        suggested_url.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        suggested_url.push('?');
+        suggested_url.push_str(q);
+    }
+
+    Some(SuggestedDomain {
+        display_host: format_suggested_host(&best_host),
+        url: suggested_url,
+    })
+}
+
+struct LoadErrorPresentation {
+    heading: &'static str,
+    description_html: String,
+    code: &'static str,
+    is_dns_error: bool,
+}
+
+fn classify_load_error(failing_uri: &str, detail: &str) -> LoadErrorPresentation {
+    let lower = detail.to_ascii_lowercase();
+    let host = Url::parse(failing_uri)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| failing_uri.to_string());
+    let safe_host = escape_html(&host);
+
+    if lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("cannot resolve hostname")
+        || lower.contains("error resolving")
+        || lower.contains("dns")
+        || lower.contains("host not found")
+        || lower.contains("no address associated")
+    {
+        return LoadErrorPresentation {
+            heading: "This site can\u{2019}t be reached",
+            description_html: format!(
+                "<strong>{safe_host}</strong>\u{2019}s DNS address could not be found. Diagnosing the problem."
+            ),
+            code: "DNS_PROBE_POSSIBLE",
+            is_dns_error: true,
+        };
+    }
+
+    if lower.contains("connection refused") || lower.contains("could not connect") {
+        return LoadErrorPresentation {
+            heading: "This site can\u{2019}t be reached",
+            description_html: format!("<strong>{safe_host}</strong> refused to connect."),
+            code: "ERR_CONNECTION_REFUSED",
+            is_dns_error: false,
+        };
+    }
+
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return LoadErrorPresentation {
+            heading: "This site can\u{2019}t be reached",
+            description_html: format!("<strong>{safe_host}</strong> took too long to respond."),
+            code: "ERR_CONNECTION_TIMED_OUT",
+            is_dns_error: false,
+        };
+    }
+
+    if lower.contains("network is unreachable")
+        || lower.contains("no internet")
+        || lower.contains("offline")
+        || lower.contains("disconnected")
+    {
+        return LoadErrorPresentation {
+            heading: "No internet",
+            description_html:
+                "Check your network connection, cables, modem, or router and try again.".to_string(),
+            code: "ERR_INTERNET_DISCONNECTED",
+            is_dns_error: false,
+        };
+    }
+
+    if lower.contains("renderer process exited") || lower.contains("crashed") {
+        return LoadErrorPresentation {
+            heading: "Aw, Snap!",
+            description_html: "Something went wrong while displaying this webpage.".to_string(),
+            code: "RESULT_CODE_CRASHED",
+            is_dns_error: false,
+        };
+    }
+
+    LoadErrorPresentation {
+        heading: "This site can\u{2019}t be reached",
+        description_html: format!("<strong>{safe_host}</strong> could not be loaded right now."),
+        code: "ERR_FAILED",
+        is_dns_error: true,
+    }
+}
+
 pub fn render_load_error_html(failing_uri: &str, detail: &str) -> String {
+    render_load_error_html_with_hosts(failing_uri, detail, &[], true)
+}
+
+pub fn render_load_error_html_with_hosts(
+    failing_uri: &str,
+    detail: &str,
+    extra_hosts: &[String],
+    dark_theme: bool,
+) -> String {
     let safe_uri = escape_html(failing_uri);
     let safe_detail = escape_html(detail);
+    let presentation = classify_load_error(failing_uri, detail);
+    let suggestion = if presentation.is_dns_error {
+        suggest_closest_domain(failing_uri, extra_hosts)
+    } else {
+        None
+    };
+
+    let suggestion_html = match suggestion {
+        Some(s) => {
+            let safe_href = escape_html(&s.url);
+            let safe_label = escape_html(&s.display_host);
+            format!(
+                r#"<div class="suggestion-row">
+        <span>Did you mean </span><a class="suggestion-link" href="{safe_href}">{safe_label}</a><span>?</span>
+      </div>"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let inline_svg = DNS_PROBLEM_SVG
+        .replace("fill=\"#000\"", "fill=\"currentColor\"")
+        .replace(
+            ".squirrel-mark { fill: #fff; }",
+            ".squirrel-mark { fill: currentColor; }",
+        )
+        .replace("#light:target ~ .squirrel-mark { fill: #000; }", "")
+        .replace("#dark:target ~ .squirrel-mark { fill: #fff; }", "");
+
+    let page_title = Url::parse(failing_uri)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "Unable to Load Page".to_string());
+    let safe_title = escape_html(&page_title);
+
+    let theme_attr = if dark_theme { "dark" } else { "light" };
 
     format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="{theme_attr}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Unable to Load Page — Nimble</title>
+    <title>{safe_title}</title>
     <style>
       :root {{
-        color-scheme: dark;
-        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        color-scheme: {theme_attr};
+        --bg: #202124;
+        --text-primary: #e8eaed;
+        --text-secondary: #9aa0a6;
+        --text-muted: #80868b;
+        --icon-color: #9aa0a6;
+        --accent: #a8c7fa;
+        --accent-text: #062e6f;
+        --accent-hover: #c2d7fa;
+        --btn-subtle-bg: transparent;
+        --btn-subtle-border: rgba(255, 255, 255, 0.22);
+        --btn-subtle-text: #a8c7fa;
+        --btn-subtle-hover: rgba(168, 199, 250, 0.1);
+        --surface: rgba(255, 255, 255, 0.05);
+        --border: rgba(255, 255, 255, 0.12);
+        font-family: "DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }}
+      html[data-theme="light"] {{
+        --bg: #ffffff;
+        --text-primary: #202124;
+        --text-secondary: #5f6368;
+        --text-muted: #70757a;
+        --icon-color: #5f6368;
+        --accent: #1a73e8;
+        --accent-text: #ffffff;
+        --accent-hover: #1765cc;
+        --btn-subtle-border: rgba(32, 33, 36, 0.2);
+        --btn-subtle-text: #1a73e8;
+        --btn-subtle-hover: rgba(26, 115, 232, 0.08);
+        --surface: rgba(32, 33, 36, 0.04);
+        --border: rgba(32, 33, 36, 0.12);
       }}
       * {{ box-sizing: border-box; }}
       html, body {{
         margin: 0;
         min-height: 100vh;
-        background: #0f1217;
-        color: #f4f5f7;
-        display: grid;
-        place-items: center;
-        padding: 72px 24px 32px;
+        background: var(--bg);
+        color: var(--text-primary);
       }}
-      .card {{
+      .interstitial {{
         width: 100%;
-        max-width: 540px;
-        border-radius: 20px;
-        background: rgba(24, 27, 34, 0.92);
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        box-shadow: 0 18px 42px rgba(0, 0, 0, 0.42);
-        padding: 26px 28px;
+        max-width: 600px;
+        margin: 0 auto;
+        padding: 14vh 28px 56px;
       }}
-      .badge {{
-        display: inline-block;
-        font-size: 11px;
-        font-weight: 700;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
-        color: #cbd5e1;
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.16);
-        border-radius: 999px;
-        padding: 4px 10px;
-        margin-bottom: 14px;
+      .error-icon {{
+        width: 104px;
+        height: 104px;
+        color: var(--icon-color);
+        margin-bottom: 8px;
+      }}
+      .error-icon svg {{
+        width: 100%;
+        height: 100%;
+        display: block;
       }}
       h1 {{
-        margin: 0 0 10px;
-        font-size: 21px;
-      }}
-      p {{
         margin: 0 0 14px;
-        font-size: 14px;
-        line-height: 1.55;
-        color: #cbd5e1;
+        font-size: 24px;
+        font-weight: 500;
+        line-height: 1.3;
+        letter-spacing: -0.01em;
+        color: var(--text-primary);
       }}
-      .uri {{
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 12px;
-        word-break: break-all;
-        color: #e2e8f0;
-        background: rgba(0, 0, 0, 0.3);
-        border: 1px solid rgba(255, 255, 255, 0.1);
+      .description {{
+        margin: 0;
+        font-size: 15px;
+        line-height: 1.55;
+        color: var(--text-secondary);
+      }}
+      .description strong {{
+        color: var(--text-primary);
+        font-weight: 600;
+      }}
+      .suggestion-row {{
+        margin-top: 16px;
+        padding: 11px 14px;
         border-radius: 10px;
-        padding: 10px 12px;
-        margin-bottom: 14px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-size: 14.5px;
+        line-height: 1.45;
+        color: var(--text-primary);
+      }}
+      .suggestion-link {{
+        color: var(--accent);
+        font-weight: 600;
+        text-decoration: none;
+        border-bottom: 1px solid transparent;
+      }}
+      .suggestion-link:hover {{
+        text-decoration: underline;
+      }}
+      .error-code {{
+        margin-top: 18px;
+        font-size: 12px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+        text-transform: uppercase;
       }}
       .actions {{
+        margin-top: 44px;
         display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
         flex-wrap: wrap;
+      }}
+      .actions-left {{
+        display: flex;
+        align-items: center;
         gap: 10px;
       }}
       button {{
         appearance: none;
         border-radius: 999px;
-        padding: 9px 16px;
-        font-size: 13px;
-        font-weight: 600;
+        padding: 8px 20px;
+        font-size: 13.5px;
+        font-weight: 500;
+        font-family: inherit;
         cursor: pointer;
-        border: 1px solid rgba(255, 255, 255, 0.2);
-        background: rgba(255, 255, 255, 0.1);
-        color: #f6f6f6;
+        border: 1px solid var(--btn-subtle-border);
+        background: var(--btn-subtle-bg);
+        color: var(--btn-subtle-text);
+        transition: background-color 140ms ease, filter 140ms ease;
+      }}
+      button:hover {{
+        background: var(--btn-subtle-hover);
       }}
       button.primary {{
-        background: #f6f6f6;
-        color: #111318;
+        background: var(--accent);
+        color: var(--accent-text);
         border-color: transparent;
+        padding: 9px 24px;
+      }}
+      button.primary:hover {{
+        background: var(--accent-hover);
+      }}
+      .details-box {{
+        margin-top: 24px;
+        padding: 14px 16px;
+        border-radius: 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-size: 13px;
+        line-height: 1.55;
+        color: var(--text-secondary);
+      }}
+      .details-box[hidden] {{
+        display: none;
+      }}
+      .details-uri {{
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        word-break: break-all;
+        color: var(--text-primary);
+        margin-bottom: 8px;
       }}
     </style>
   </head>
   <body>
-    <main class="card" role="alert">
-      <span class="badge">Navigation Error</span>
-      <h1>Nimble couldn&rsquo;t open this page</h1>
-      <div class="uri">{safe_uri}</div>
-      <p>{safe_detail}</p>
+    <main class="interstitial" role="alert">
+      <div class="error-icon" aria-hidden="true">{inline_svg}</div>
+      <h1>{heading}</h1>
+      <p class="description">{description_html}</p>
+      {suggestion_html}
+      <div class="error-code">{code}</div>
       <div class="actions">
-        <button class="primary" type="button" onclick="location.reload()">Try Again</button>
-        <button type="button" onclick="history.back()">Go Back</button>
+        <div class="actions-left">
+          <button type="button" id="details-btn" aria-expanded="false">Details</button>
+          <button type="button" id="back-btn" onclick="history.back()" hidden>Go back</button>
+        </div>
+        <button class="primary" type="button" onclick="location.reload()">Reload</button>
+      </div>
+      <div class="details-box" id="details-box" hidden>
+        <div class="details-uri">{safe_uri}</div>
+        <div>{safe_detail}</div>
       </div>
     </main>
+    <script>
+      (function () {{
+        var detailsBtn = document.getElementById("details-btn");
+        var detailsBox = document.getElementById("details-box");
+        var backBtn = document.getElementById("back-btn");
+        if (backBtn && window.history && window.history.length > 1) {{
+          backBtn.hidden = false;
+        }}
+        if (detailsBtn && detailsBox) {{
+          detailsBtn.addEventListener("click", function () {{
+            var next = detailsBox.hidden;
+            detailsBox.hidden = !next;
+            detailsBtn.textContent = next ? "Hide details" : "Details";
+            detailsBtn.setAttribute("aria-expanded", String(next));
+          }});
+        }}
+      }})();
+    </script>
   </body>
-</html>"#
+</html>"#,
+        heading = presentation.heading,
+        description_html = presentation.description_html,
+        code = presentation.code,
     )
 }
 
@@ -838,5 +1348,51 @@ mod tests {
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("Your connection is not private"));
         assert!(html.contains("Expired &lt;cert&gt;"));
+    }
+
+    #[test]
+    fn suggests_closest_domain_for_typos_and_renders_brave_style_dns_page() {
+        let github = suggest_closest_domain("https://guthib.org/", &[]).expect("github match");
+        assert_eq!(github.display_host, "Github.com");
+        assert_eq!(github.url, "https://github.com/");
+
+        let google =
+            suggest_closest_domain("https://gogle.com/search?q=hi", &[]).expect("google match");
+        assert_eq!(google.display_host, "Google.com");
+        assert_eq!(google.url, "https://google.com/search?q=hi");
+
+        let pinterest =
+            suggest_closest_domain("https://pintrest.com/", &[]).expect("pinterest match");
+        assert_eq!(pinterest.display_host, "Pinterest.com");
+
+        let from_history =
+            suggest_closest_domain("https://myprojct.dev/", &["myproject.dev".to_string()])
+                .expect("history host match");
+        assert_eq!(from_history.display_host, "Myproject.dev");
+
+        assert_eq!(
+            suggest_closest_domain("https://zzzzxq99999.invalid/", &[]),
+            None
+        );
+
+        let html = render_load_error_html(
+            "https://guthib.org/",
+            "Error resolving \"guthib.org\": Name or service not known",
+        );
+        assert!(html.contains("data-theme=\"dark\""));
+        assert!(html.contains("This site can\u{2019}t be reached"));
+        assert!(html.contains("DNS_PROBE_POSSIBLE"));
+        assert!(html.contains("Did you mean"));
+        assert!(html.contains("Github.com"));
+        assert!(html.contains("https://github.com/"));
+        assert!(html.contains("Nimble squirrel with a question mark"));
+
+        let light_html = render_load_error_html_with_hosts(
+            "https://guthib.org/",
+            "Error resolving \"guthib.org\": Name or service not known",
+            &[],
+            false,
+        );
+        assert!(light_html.contains("data-theme=\"light\""));
     }
 }

@@ -375,7 +375,7 @@
           <span class="settings-footer-mark" aria-hidden="true"></span>
           <div class="settings-footer-meta">
             <span class="settings-footer-title">About Nimble</span>
-            <span class="settings-footer-version">v 0.1.0</span>
+            <span id="settings-footer-version" class="settings-footer-version"></span>
           </div>
         </button>
       </aside>
@@ -438,6 +438,15 @@
                       <span class="settings-choice-title">Open a New tab</span>
                       <span class="settings-choice-sub">Start fresh into the local new-tab page</span>
                     </span>
+                  </button>
+                </div>
+                <div class="settings-toggle-row" style="margin-top: 14px;">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-confirm-close-tabs">Warn before closing multiple tabs</label>
+                    <p>Show a confirmation modal before closing a browser window with multiple open tabs.</p>
+                  </div>
+                  <button id="pref-confirm-close-tabs" class="nimble-switch" type="button" role="switch" aria-checked="true">
+                    <span aria-hidden="true"></span>
                   </button>
                 </div>
               </section>
@@ -535,6 +544,266 @@
                         <p class="appearance-style-copy">Refractive specular glass controls with luminous edge depth</p>
                       </div>
                     </div>
+                  </div>
+                </div>
+
+                <div id="settings-browser-layout-section" class="browser-layout-section">
+                  <div class="browser-layout-header">
+                    <div class="browser-layout-heading-wrap">
+                      <h3 id="settings-browser-layout-heading" class="browser-layout-heading">Browser layout</h3>
+                      <p class="browser-layout-copy">
+                        Choose how tabs, navigation, address bar, and tools are arranged. Selecting a layout previews the arrangement here; click <strong>Save and restart</strong> to apply it.
+                      </p>
+                    </div>
+                    <div class="browser-layout-commit-wrap">
+                      <button
+                        id="btn-save-browser-layout"
+                        class="browser-layout-save-btn"
+                        type="button"
+                        disabled
+                      >
+                        Save and restart
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="browser-layout-status" class="browser-layout-status" role="status" aria-live="polite" hidden>
+                    <span id="browser-layout-status-text"></span>
+                    <button id="btn-retry-browser-layout" class="browser-layout-retry-btn" type="button" hidden>Retry</button>
+                  </div>
+
+                  <div
+                    id="browser-layout-grid"
+                    class="browser-layout-grid"
+                    role="radiogroup"
+                    aria-labelledby="settings-browser-layout-heading"
+                  >
+                    <button
+                      id="pref-layout-nimble-floating"
+                      class="layout-preset-card"
+                      type="button"
+                      role="radio"
+                      aria-checked="true"
+                      data-pref-layout="nimble-floating"
+                    >
+                      <span class="layout-preset-diagram" aria-hidden="true">
+                        <svg viewBox="0 0 220 112" fill="none" xmlns="http://www.w3.org/2000/svg">
+                          <rect x="0.5" y="0.5" width="219" height="111" rx="9.5" class="ld-frame" />
+                          <rect x="1" y="1" width="218" height="20" rx="9" class="ld-chrome" />
+                          <rect x="1" y="12" width="218" height="9" class="ld-chrome" />
+                          <circle cx="13" cy="11" r="3" class="ld-dot" />
+                          <rect x="24" y="6" width="42" height="10" rx="5" class="ld-tab-active" />
+                          <rect x="70" y="6" width="34" height="10" rx="5" class="ld-tab" />
+                          <rect x="108" y="8" width="6" height="6" rx="3" class="ld-muted" />
+                          <circle cx="192" cy="11" r="2.2" class="ld-muted" />
+                          <circle cx="200" cy="11" r="2.2" class="ld-muted" />
+                          <circle cx="208" cy="11" r="2.2" class="ld-muted" />
+                          <rect x="1" y="21" width="218" height="90" rx="8" class="ld-page" />
+                          <rect x="26" y="30" width="168" height="18" rx="9" class="ld-float-bar" />
+                          <circle cx="36" cy="39" r="5" class="ld-pill-btn" />
+                          <rect x="52" y="34" width="98" height="10" rx="5" class="ld-address" />
+                          <circle cx="162" cy="39" r="5" class="ld-pill-btn" />
+                          <circle cx="174" cy="39" r="5" class="ld-pill-btn" />
+                          <circle cx="185" cy="39" r="5" class="ld-pill-btn" />
+                        </svg>
+                      </span>
+                      <span class="layout-preset-meta">
+                        <span class="layout-preset-title-row">
+                          <strong class="layout-preset-name">Nimble Floating</strong>
+                          <span class="layout-preset-badge" data-layout-badge></span>
+                        </span>
+                        <span class="layout-preset-desc">Minimal tab strip with floating controls revealed on demand.</span>
+                      </span>
+                    </button>
+
+                    <button
+                      id="pref-layout-compact"
+                      class="layout-preset-card"
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-pref-layout="compact"
+                    >
+                      <span class="layout-preset-diagram" aria-hidden="true">
+                        <svg viewBox="0 0 220 112" fill="none" xmlns="http://www.w3.org/2000/svg">
+                          <rect x="0.5" y="0.5" width="219" height="111" rx="9.5" class="ld-frame" />
+                          <rect x="1" y="1" width="218" height="24" rx="9" class="ld-chrome" />
+                          <rect x="1" y="14" width="218" height="11" class="ld-chrome" />
+                          <circle cx="11" cy="13" r="2.5" class="ld-dot" />
+                          <rect x="19" y="10" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="28" y="10" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="38" y="7" width="76" height="12" rx="6" class="ld-address" />
+                          <rect x="119" y="7" width="28" height="12" rx="6" class="ld-tab-active" />
+                          <rect x="150" y="7" width="22" height="12" rx="6" class="ld-tab" />
+                          <rect x="175" y="10" width="6" height="6" rx="3" class="ld-muted" />
+                          <circle cx="192" cy="13" r="2.2" class="ld-muted" />
+                          <circle cx="200" cy="13" r="2.2" class="ld-muted" />
+                          <circle cx="208" cy="13" r="2.2" class="ld-muted" />
+                          <line x1="1" y1="25" x2="219" y2="25" class="ld-hairline" />
+                          <rect x="1" y="25" width="218" height="86" rx="8" class="ld-page" />
+                        </svg>
+                      </span>
+                      <span class="layout-preset-meta">
+                        <span class="layout-preset-title-row">
+                          <strong class="layout-preset-name">Compact</strong>
+                          <span class="layout-preset-badge" data-layout-badge></span>
+                        </span>
+                        <span class="layout-preset-desc">One persistent row combining nav, wide address field, inline tabs, and tools.</span>
+                      </span>
+                    </button>
+
+                    <button
+                      id="pref-layout-utility"
+                      class="layout-preset-card"
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-pref-layout="utility"
+                    >
+                      <span class="layout-preset-diagram" aria-hidden="true">
+                        <svg viewBox="0 0 220 112" fill="none" xmlns="http://www.w3.org/2000/svg">
+                          <rect x="0.5" y="0.5" width="219" height="111" rx="9.5" class="ld-frame" />
+                          <rect x="1" y="1" width="218" height="39" rx="9" class="ld-chrome" />
+                          <rect x="1" y="20" width="218" height="20" class="ld-chrome" />
+                          <rect x="10" y="5" width="44" height="11" rx="5.5" class="ld-tab-active" />
+                          <rect x="58" y="5" width="34" height="11" rx="5.5" class="ld-tab" />
+                          <rect x="96" y="7.5" width="6" height="6" rx="3" class="ld-muted" />
+                          <circle cx="192" cy="10.5" r="2.2" class="ld-muted" />
+                          <circle cx="200" cy="10.5" r="2.2" class="ld-muted" />
+                          <circle cx="208" cy="10.5" r="2.2" class="ld-muted" />
+                          <rect x="10" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="19" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="28" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="40" y="22" width="118" height="12" rx="6" class="ld-address" />
+                          <circle cx="151" cy="28" r="3" class="ld-accent-dot" />
+                          <circle cx="168" cy="28" r="4" class="ld-pill-btn" />
+                          <circle cx="179" cy="28" r="4" class="ld-pill-btn" />
+                          <circle cx="190" cy="28" r="4" class="ld-pill-btn" />
+                          <circle cx="201" cy="28" r="4" class="ld-pill-btn" />
+                          <line x1="1" y1="40" x2="219" y2="40" class="ld-hairline" />
+                          <rect x="1" y="40" width="218" height="71" rx="8" class="ld-page" />
+                        </svg>
+                      </span>
+                      <span class="layout-preset-meta">
+                        <span class="layout-preset-title-row">
+                          <strong class="layout-preset-name">Utility</strong>
+                          <span class="layout-preset-badge" data-layout-badge></span>
+                        </span>
+                        <span class="layout-preset-desc">Two rows with site controls, Shields, and visible Nimble tool cluster.</span>
+                      </span>
+                    </button>
+
+                    <button
+                      id="pref-layout-workspace"
+                      class="layout-preset-card"
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-pref-layout="workspace"
+                    >
+                      <span class="layout-preset-diagram" aria-hidden="true">
+                        <svg viewBox="0 0 220 112" fill="none" xmlns="http://www.w3.org/2000/svg">
+                          <rect x="0.5" y="0.5" width="219" height="111" rx="9.5" class="ld-frame" />
+                          <rect x="1" y="1" width="218" height="39" rx="9" class="ld-chrome" />
+                          <rect x="1" y="20" width="218" height="20" class="ld-chrome" />
+                          <rect x="10" y="5" width="44" height="11" rx="5.5" class="ld-tab-active" />
+                          <rect x="58" y="5" width="34" height="11" rx="5.5" class="ld-tab" />
+                          <rect x="172" y="6" width="12" height="9" rx="4.5" class="ld-pill-btn" />
+                          <circle cx="192" cy="10.5" r="2.2" class="ld-muted" />
+                          <circle cx="200" cy="10.5" r="2.2" class="ld-muted" />
+                          <circle cx="208" cy="10.5" r="2.2" class="ld-muted" />
+                          <rect x="10" y="22" width="34" height="12" rx="6" class="ld-accent-pill" />
+                          <rect x="49" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="58" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="69" y="22" width="108" height="12" rx="6" class="ld-address" />
+                          <circle cx="187" cy="28" r="4" class="ld-pill-btn" />
+                          <circle cx="199" cy="28" r="4" class="ld-pill-btn" />
+                          <line x1="1" y1="40" x2="219" y2="40" class="ld-hairline" />
+                          <rect x="1" y="40" width="218" height="71" rx="8" class="ld-page" />
+                        </svg>
+                      </span>
+                      <span class="layout-preset-meta">
+                        <span class="layout-preset-title-row">
+                          <strong class="layout-preset-name">Workspace</strong>
+                          <span class="layout-preset-badge" data-layout-badge></span>
+                        </span>
+                        <span class="layout-preset-desc">Two rows pairing tab search on top with a visible Workspaces entry below.</span>
+                      </span>
+                    </button>
+
+                    <button
+                      id="pref-layout-centered"
+                      class="layout-preset-card"
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-pref-layout="centered"
+                    >
+                      <span class="layout-preset-diagram" aria-hidden="true">
+                        <svg viewBox="0 0 220 112" fill="none" xmlns="http://www.w3.org/2000/svg">
+                          <rect x="0.5" y="0.5" width="219" height="111" rx="9.5" class="ld-frame" />
+                          <rect x="1" y="1" width="218" height="38" rx="9" class="ld-chrome" />
+                          <rect x="1" y="18" width="218" height="21" class="ld-chrome" />
+                          <circle cx="13" cy="12" r="3.5" class="ld-pill-btn" />
+                          <rect x="22" y="9" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="31" y="9" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="62" y="6" width="96" height="12" rx="6" class="ld-address" />
+                          <circle cx="176" cy="12" r="3.5" class="ld-pill-btn" />
+                          <circle cx="186" cy="12" r="3.5" class="ld-pill-btn" />
+                          <circle cx="198" cy="12" r="2.2" class="ld-muted" />
+                          <circle cx="207" cy="12" r="2.2" class="ld-muted" />
+                          <rect x="8" y="24" width="100" height="10" rx="5" class="ld-tab-active" />
+                          <rect x="112" y="24" width="100" height="10" rx="5" class="ld-tab" />
+                          <line x1="1" y1="39" x2="219" y2="39" class="ld-hairline" />
+                          <rect x="1" y="39" width="218" height="72" rx="8" class="ld-page" />
+                        </svg>
+                      </span>
+                      <span class="layout-preset-meta">
+                        <span class="layout-preset-title-row">
+                          <strong class="layout-preset-name">Centered</strong>
+                          <span class="layout-preset-badge" data-layout-badge></span>
+                        </span>
+                        <span class="layout-preset-desc">Centered address bar with a collapsible tab shelf below for multiple tabs.</span>
+                      </span>
+                    </button>
+
+                    <button
+                      id="pref-layout-classic"
+                      class="layout-preset-card"
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-pref-layout="classic"
+                    >
+                      <span class="layout-preset-diagram" aria-hidden="true">
+                        <svg viewBox="0 0 220 112" fill="none" xmlns="http://www.w3.org/2000/svg">
+                          <rect x="0.5" y="0.5" width="219" height="111" rx="9.5" class="ld-frame" />
+                          <rect x="1" y="1" width="218" height="39" rx="9" class="ld-chrome" />
+                          <rect x="1" y="20" width="218" height="20" class="ld-chrome" />
+                          <path d="M10 18V9.5C10 7 12 5 14.5 5H52.5C55 5 57 7 57 9.5V18H10Z" class="ld-tab-active" />
+                          <rect x="61" y="6" width="32" height="10" rx="5" class="ld-tab" />
+                          <rect x="97" y="8" width="6" height="6" rx="3" class="ld-muted" />
+                          <circle cx="192" cy="10.5" r="2.2" class="ld-muted" />
+                          <circle cx="200" cy="10.5" r="2.2" class="ld-muted" />
+                          <circle cx="208" cy="10.5" r="2.2" class="ld-muted" />
+                          <rect x="10" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="19" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="28" y="25" width="6" height="6" rx="2" class="ld-muted" />
+                          <rect x="40" y="22" width="144" height="12" rx="6" class="ld-address" />
+                          <circle cx="193" cy="28" r="4" class="ld-pill-btn" />
+                          <circle cx="204" cy="28" r="4" class="ld-pill-btn" />
+                          <line x1="1" y1="40" x2="219" y2="40" class="ld-hairline" />
+                          <rect x="1" y="40" width="218" height="71" rx="8" class="ld-page" />
+                        </svg>
+                      </span>
+                      <span class="layout-preset-meta">
+                        <span class="layout-preset-title-row">
+                          <strong class="layout-preset-name">Classic</strong>
+                          <span class="layout-preset-badge" data-layout-badge></span>
+                        </span>
+                        <span class="layout-preset-desc">Traditional two-row layout with wide address bar and compact menu overflow.</span>
+                      </span>
+                    </button>
                   </div>
                 </div>
               </section>
@@ -769,7 +1038,7 @@
                     <strong>Delete browsing data</strong>
                     <p>Choose categories and time range (Ctrl+Shift+Del).</p>
                   </div>
-                  <button id="btn-settings-delete-data" class="site-info-danger-btn" type="button">Delete data…</button>
+                  <button id="btn-settings-delete-data" class="settings-danger-btn" type="button">Delete data…</button>
                 </div>
                 <div class="settings-permissions-block">
                   <div class="settings-filters-head">
@@ -825,13 +1094,22 @@
                   <p class="settings-card-copy">Encrypted local login vault backed by your OS keyring.</p>
                 </div>
                 <form id="settings-add-login-form" class="settings-login-add-grid" novalidate>
-                  <input id="login-add-origin" class="settings-dir-input" type="url" placeholder="https://example.com" aria-label="Site origin" required />
-                  <input id="login-add-username" class="settings-dir-input" type="text" placeholder="Username or email" aria-label="Username" required />
-                  <input id="login-add-password" class="settings-dir-input" type="password" placeholder="Password" aria-label="Password" required />
+                  <input id="login-add-origin" class="settings-dir-input" type="url" placeholder="https://github.com" aria-label="Website link" required />
+                  <input id="login-add-username" class="settings-dir-input" type="text" placeholder="Username (e.g. ItzEvhyx)" aria-label="Username" />
+                  <input id="login-add-email" class="settings-dir-input" type="email" placeholder="Email (optional)" aria-label="Email" />
+                  <div class="settings-login-pw-input-wrap">
+                    <input id="login-add-password" class="settings-dir-input" type="password" placeholder="Password" aria-label="Password" required />
+                    <button id="btn-login-add-pw-eye" class="pw-eye-btn" type="button" aria-label="Show password" aria-pressed="false" title="Show password">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                        <circle cx="12" cy="12" r="3" />
+                      </svg>
+                    </button>
+                  </div>
                   <button class="settings-dir-btn" type="submit">Save login</button>
                 </form>
-                <input id="settings-logins-search" class="settings-dir-input" type="search" placeholder="Filter saved logins…" aria-label="Filter saved logins" hidden />
-                <ul id="settings-logins-list" class="settings-permissions-list" hidden></ul>
+                <input id="settings-logins-search" class="settings-dir-input" type="search" placeholder="Filter by website, link, username, or email…" aria-label="Filter saved logins" hidden />
+                <ul id="settings-logins-list" class="settings-logins-list" hidden></ul>
                 <p id="settings-logins-empty" class="settings-permissions-empty">No saved logins yet.</p>
               </section>
 
@@ -1037,7 +1315,7 @@
                     <strong>Reset settings</strong>
                     <p>Restore appearance, search, downloads, sleep, fonts, and spellcheck to defaults.</p>
                   </div>
-                  <button id="btn-reset-all-settings" class="site-info-danger-btn" type="button">Reset to defaults</button>
+                  <button id="btn-reset-all-settings" class="settings-danger-btn" type="button">Reset to defaults</button>
                 </div>
               </section>
 
@@ -1051,8 +1329,8 @@
                   </div>
 
                   <div class="about-version-block">
-                    <p class="about-version-primary">Nimble 0.1.0 (Official Build) (x86_64)</p>
-                    <p class="about-version-secondary">Tauri 2 · WebKitGTK 4.1 · Rust</p>
+                    <p id="about-version-primary" class="about-version-primary"></p>
+                    <p id="about-version-secondary" class="about-version-secondary"></p>
                   </div>
 
                   <div class="about-link-list">
@@ -1298,6 +1576,7 @@
     <div class="chrome-tray" aria-hidden="true"></div>
     <div class="canvas-rim" aria-hidden="true"></div>
 
+    <div id="browser-chrome" class="browser-chrome">
     <header class="tab-bar" aria-label="Browser tabs and window controls">
       <span class="tab-brand-mark" role="img" aria-label="Nimble"></span>
       <span id="private-indicator" class="private-indicator" aria-label="Private window" title="Private window" hidden>
@@ -1389,6 +1668,7 @@
           alt=""
           aria-hidden="true"
         />
+        <span class="workspaces-entry-label" aria-hidden="true">Workspaces</span>
       </button>
 
       <button
@@ -1499,18 +1779,6 @@
             />
           </form>
           <button
-            id="btn-autofill"
-            class="omnibox-page-qr-btn"
-            type="button"
-            aria-label="Autofill saved login"
-            title="Autofill saved login"
-            hidden
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path fill-rule="evenodd" d="M8.2 6.8a5.2 5.2 0 1 0 4.92 6.85h2.38v1.85a1.3 1.3 0 1 0 2.6 0v-1.85h.6v2.1a1.3 1.3 0 1 0 2.6 0v-3.4a1.3 1.3 0 0 0-1.3-1.3h-6.88A5.2 5.2 0 0 0 8.2 6.8Zm-.7 3.4a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z" clip-rule="evenodd" />
-            </svg>
-          </button>
-          <button
             id="btn-page-qr"
             class="omnibox-page-qr-btn"
             type="button"
@@ -1523,6 +1791,20 @@
               <rect x="13.5" y="13.5" width="3.2" height="3.2" rx="1" />
               <rect x="17.8" y="13.5" width="3.2" height="7.5" rx="1" />
               <rect x="13.5" y="17.8" width="3.2" height="3.2" rx="1" />
+            </svg>
+          </button>
+          <button
+            id="btn-autofill"
+            class="omnibox-page-qr-btn omnibox-key-btn"
+            type="button"
+            aria-label="Manage & autofill passwords"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            title="Passwords & Autofill"
+            hidden
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M8.2 6.8a5.2 5.2 0 1 0 4.92 6.85h2.38v1.85a1.3 1.3 0 1 0 2.6 0v-1.85h.6v2.1a1.3 1.3 0 1 0 2.6 0v-3.4a1.3 1.3 0 0 0-1.3-1.3h-6.88A5.2 5.2 0 0 0 8.2 6.8Zm-.7 3.4a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z" clip-rule="evenodd" />
             </svg>
           </button>
           <button
@@ -1600,6 +1882,7 @@
         />
       </button>
     </nav>
+    </div>
 
     <!-- Unified Left Sidebar Drawer (Quick sites 3x2 + Workspaces + Disposable mode) -->
     <aside
@@ -1931,114 +2214,132 @@
           <h2 class="popup-title">Quick settings</h2>
         </header>
         <div id="quick-settings-menu" class="menu-list" role="menu" aria-label="Quick settings">
-          <button id="btn-menu-new-tab" class="menu-item" type="button" role="menuitem">
-            <span class="menu-item-left">
-              <img id="icon-menu-plus" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
-              <span>New tab</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="new-tab">Ctrl+T</span>
-          </button>
-          <button id="btn-menu-private" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+N">
-            <span class="menu-item-left">
-              <img src="/src/assets/icons/private-menu.svg" class="private-menu-icon" width="16" height="16" alt="" aria-hidden="true" />
-              <span>New private window</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="new-private-window">Ctrl+Shift+N</span>
-          </button>
-          <button id="btn-menu-downloads" class="menu-item" type="button" role="menuitem">
-            <span class="menu-item-left">
-              <img id="icon-menu-download" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
-              <span>Downloads</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="open-downloads">Ctrl+J</span>
-          </button>
-          <button id="btn-menu-history" class="menu-item" type="button" role="menuitem">
-            <span class="menu-item-left">
-              <img id="icon-menu-history" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
-              <span>History</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="open-history">Ctrl+H</span>
-          </button>
-          <button id="btn-menu-delete-data" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+Delete">
-            <span class="menu-item-left">
-              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M9.5 2.5h5A1.5 1.5 0 0 1 16 4v1h3.25a1.25 1.25 0 1 1 0 2.5H4.75a1.25 1.25 0 1 1 0-2.5H8V4a1.5 1.5 0 0 1 1.5-1.5Z" />
-                <path fill-rule="evenodd" d="M6 9h12l-.85 9.85A2.8 2.8 0 0 1 14.36 21.5H9.64a2.8 2.8 0 0 1-2.79-2.65L6 9Zm4.2 3a1 1 0 0 0-1 1v4.2a1 1 0 1 0 2 0V13a1 1 0 0 0-1-1Zm3.6 0a1 1 0 0 0-1 1v4.2a1 1 0 1 0 2 0V13a1 1 0 0 0-1-1Z" clip-rule="evenodd" />
-              </svg>
-              <span>Delete browsing data…</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="delete-browsing-data">Ctrl+Shift+Del</span>
-          </button>
-          <div class="menu-divider" role="separator"></div>
-          <div id="menu-zoom-row" class="menu-zoom-row">
-            <span class="menu-zoom-label">Zoom</span>
-            <div class="menu-zoom-controls">
-              <button id="btn-zoom-out" class="zoom-step-btn" type="button" aria-label="Zoom out" title="Zoom out (Ctrl+-)">
-                <img id="icon-menu-minus" class="icon-img" width="12" height="12" alt="" aria-hidden="true" />
-              </button>
-              <button id="btn-zoom-reset" class="zoom-value-btn" type="button" aria-label="Reset zoom to 100%" title="Reset zoom (Ctrl+0)">
-                <span id="zoom-value-label" class="zoom-value">100%</span>
-              </button>
-              <button id="btn-zoom-in" class="zoom-step-btn" type="button" aria-label="Zoom in" title="Zoom in (Ctrl++)">
-                <img id="icon-menu-add" class="icon-img" width="12" height="12" alt="" aria-hidden="true" />
-              </button>
-              <button id="btn-fullscreen" class="zoom-step-btn zoom-fullscreen-btn" type="button" aria-label="Toggle fullscreen" aria-pressed="false" title="Fullscreen (Alt+F)">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M4.4 3h4.2a1.4 1.4 0 1 1 0 2.8H5.8v2.8a1.4 1.4 0 1 1-2.8 0V4.4A1.4 1.4 0 0 1 4.4 3ZM19.6 3A1.4 1.4 0 0 1 21 4.4v4.2a1.4 1.4 0 1 1-2.8 0V5.8h-2.8a1.4 1.4 0 1 1 0-2.8h4.2ZM4.4 14a1.4 1.4 0 0 1 1.4 1.4v2.8h2.8a1.4 1.4 0 1 1 0 2.8H4.4A1.4 1.4 0 0 1 3 19.6v-4.2A1.4 1.4 0 0 1 4.4 14Zm15.2 0a1.4 1.4 0 0 1 1.4 1.4v4.2a1.4 1.4 0 0 1-1.4 1.4h-4.2a1.4 1.4 0 1 1 0-2.8h2.8v-2.8a1.4 1.4 0 0 1 1.4-1.4Z" />
+          <div class="menu-scroll">
+            <button id="btn-menu-new-tab" class="menu-item" type="button" role="menuitem">
+              <span class="menu-item-left">
+                <img id="icon-menu-plus" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
+                <span>New tab</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="new-tab">Ctrl+T</span>
+            </button>
+            <button id="btn-menu-private" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+N">
+              <span class="menu-item-left">
+                <img src="/src/assets/icons/private-menu.svg" class="private-menu-icon" width="16" height="16" alt="" aria-hidden="true" />
+                <span>New private window</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="new-private-window">Ctrl+Shift+N</span>
+            </button>
+            <button id="btn-menu-workspaces" class="menu-item" type="button" role="menuitem">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path fill-rule="evenodd" d="M4.5 4h15A2.5 2.5 0 0 1 22 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 17.5v-11A2.5 2.5 0 0 1 4.5 4Zm0 2.5v11h4.5v-11H4.5Zm6.8 0v11h8.2v-11h-8.2Z" clip-rule="evenodd" />
                 </svg>
-              </button>
+                <span>Workspaces</span>
+              </span>
+            </button>
+            <button id="btn-menu-extensions" class="menu-item" type="button" role="menuitem">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M10.5 3a2.5 2.5 0 0 1 2.45 2H17a2 2 0 0 1 2 2v4.05a2.5 2.5 0 0 1 0 4.9V19a2 2 0 0 1-2 2h-3.05a2.5 2.5 0 0 0-4.9 0H5a2 2 0 0 1-2-2v-3.05a2.5 2.5 0 0 0 0-4.9V7a2 2 0 0 1 2-2h3.05A2.5 2.5 0 0 1 10.5 3Z" />
+                </svg>
+                <span>Extensions</span>
+              </span>
+            </button>
+            <button id="btn-menu-downloads" class="menu-item" type="button" role="menuitem">
+              <span class="menu-item-left">
+                <img id="icon-menu-download" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
+                <span>Downloads</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="open-downloads">Ctrl+J</span>
+            </button>
+            <button id="btn-menu-history" class="menu-item" type="button" role="menuitem">
+              <span class="menu-item-left">
+                <img id="icon-menu-history" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
+                <span>History</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="open-history">Ctrl+H</span>
+            </button>
+            <button id="btn-menu-delete-data" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+Shift+Delete">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M9.5 2.5h5A1.5 1.5 0 0 1 16 4v1h3.25a1.25 1.25 0 1 1 0 2.5H4.75a1.25 1.25 0 1 1 0-2.5H8V4a1.5 1.5 0 0 1 1.5-1.5Z" />
+                  <path fill-rule="evenodd" d="M6 9h12l-.85 9.85A2.8 2.8 0 0 1 14.36 21.5H9.64a2.8 2.8 0 0 1-2.79-2.65L6 9Zm4.2 3a1 1 0 0 0-1 1v4.2a1 1 0 1 0 2 0V13a1 1 0 0 0-1-1Zm3.6 0a1 1 0 0 0-1 1v4.2a1 1 0 1 0 2 0V13a1 1 0 0 0-1-1Z" clip-rule="evenodd" />
+                </svg>
+                <span>Delete browsing data…</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="delete-browsing-data">Ctrl+Shift+Del</span>
+            </button>
+            <div class="menu-divider" role="separator"></div>
+            <div id="menu-zoom-row" class="menu-zoom-row">
+              <span class="menu-zoom-label">Zoom</span>
+              <div class="menu-zoom-controls">
+                <button id="btn-zoom-out" class="zoom-step-btn" type="button" aria-label="Zoom out" title="Zoom out (Ctrl+-)">
+                  <img id="icon-menu-minus" class="icon-img" width="12" height="12" alt="" aria-hidden="true" />
+                </button>
+                <button id="btn-zoom-reset" class="zoom-value-btn" type="button" aria-label="Reset zoom to 100%" title="Reset zoom (Ctrl+0)">
+                  <span id="zoom-value-label" class="zoom-value">100%</span>
+                </button>
+                <button id="btn-zoom-in" class="zoom-step-btn" type="button" aria-label="Zoom in" title="Zoom in (Ctrl++)">
+                  <img id="icon-menu-add" class="icon-img" width="12" height="12" alt="" aria-hidden="true" />
+                </button>
+                <button id="btn-fullscreen" class="zoom-step-btn zoom-fullscreen-btn" type="button" aria-label="Toggle fullscreen" aria-pressed="false" title="Fullscreen (Alt+F)">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M4.4 3h4.2a1.4 1.4 0 1 1 0 2.8H5.8v2.8a1.4 1.4 0 1 1-2.8 0V4.4A1.4 1.4 0 0 1 4.4 3ZM19.6 3A1.4 1.4 0 0 1 21 4.4v4.2a1.4 1.4 0 1 1-2.8 0V5.8h-2.8a1.4 1.4 0 1 1 0-2.8h4.2ZM4.4 14a1.4 1.4 0 0 1 1.4 1.4v2.8h2.8a1.4 1.4 0 1 1 0 2.8H4.4A1.4 1.4 0 0 1 3 19.6v-4.2A1.4 1.4 0 0 1 4.4 14Zm15.2 0a1.4 1.4 0 0 1 1.4 1.4v4.2a1.4 1.4 0 0 1-1.4 1.4h-4.2a1.4 1.4 0 1 1 0-2.8h2.8v-2.8a1.4 1.4 0 0 1 1.4-1.4Z" />
+                  </svg>
+                </button>
+              </div>
             </div>
+            <div class="menu-divider" role="separator"></div>
+            <button id="btn-menu-save-page" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+S">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path fill-rule="evenodd" d="M7.3 2.5h6.1c.74 0 1.45.3 1.98.82l3.3 3.3c.52.53.82 1.24.82 1.98v10.1a2.8 2.8 0 0 1-2.8 2.8H7.3a2.8 2.8 0 0 1-2.8-2.8V5.3a2.8 2.8 0 0 1 2.8-2.8ZM12 9.2a1.15 1.15 0 0 1 1.15 1.15v3.4l1.15-1.15a1.15 1.15 0 1 1 1.62 1.62l-3.1 3.1a1.15 1.15 0 0 1-1.64 0l-3.1-3.1a1.15 1.15 0 1 1 1.62-1.62l1.15 1.15v-3.4A1.15 1.15 0 0 1 12 9.2Z" clip-rule="evenodd" />
+                </svg>
+                <span>Save page as…</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="save-page-as">Ctrl+S</span>
+            </button>
+            <button id="btn-menu-page-qr" class="menu-item" type="button" role="menuitem">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path fill-rule="evenodd" d="M5 3h3.5a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM15.5 3H19a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2h-3.5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM5 13.5h3.5a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3.5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2Z" clip-rule="evenodd" />
+                  <rect x="13.5" y="13.5" width="3.2" height="3.2" rx="1" />
+                  <rect x="17.8" y="13.5" width="3.2" height="7.5" rx="1" />
+                  <rect x="13.5" y="17.8" width="3.2" height="3.2" rx="1" />
+                </svg>
+                <span>Create QR for this page</span>
+              </span>
+            </button>
+            <button id="btn-menu-webapp" class="menu-item" type="button" role="menuitem">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path fill-rule="evenodd" d="M5.7 4h12.6A3.2 3.2 0 0 1 21.5 7.2v9.6a3.2 3.2 0 0 1-3.2 3.2H5.7a3.2 3.2 0 0 1-3.2-3.2V7.2A3.2 3.2 0 0 1 5.7 4ZM12 7.8a1.2 1.2 0 0 0-1.2 1.2v1.8H9a1.2 1.2 0 1 0 0 2.4h1.8V15a1.2 1.2 0 1 0 2.4 0v-1.8H15a1.2 1.2 0 1 0 0-2.4h-1.8V9A1.2 1.2 0 0 0 12 7.8Z" clip-rule="evenodd" />
+                </svg>
+                <span>Create desktop shortcut…</span>
+              </span>
+            </button>
+            <button id="btn-menu-task-manager" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Shift+Escape">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <rect x="3" y="12" width="4.6" height="9" rx="1.8" />
+                  <rect x="9.7" y="4" width="4.6" height="17" rx="1.8" />
+                  <rect x="16.4" y="8" width="4.6" height="13" rx="1.8" />
+                </svg>
+                <span>Task manager</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="task-manager">Shift+Esc</span>
+            </button>
+            <div class="menu-divider" role="separator"></div>
+            <button id="btn-menu-inspect" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="F12 Control+Shift+I">
+              <span class="menu-item-left">
+                <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M8.9 6.1a1.25 1.25 0 0 1 0 1.77L4.77 12l4.13 4.13a1.25 1.25 0 1 1-1.77 1.77l-5-5a1.25 1.25 0 0 1 0-1.77l5-5a1.25 1.25 0 0 1 1.77 0Zm6.2 0a1.25 1.25 0 0 1 1.77 0l5 5a1.25 1.25 0 0 1 0 1.77l-5 5a1.25 1.25 0 1 1-1.77-1.77L19.23 12l-4.13-4.13a1.25 1.25 0 0 1 0-1.77Zm-1.5-1.2a1.2 1.2 0 0 1 .76 1.52l-3.3 11.9a1.2 1.2 0 1 1-2.32-.64l3.3-11.9a1.2 1.2 0 0 1 1.56-.88Z" />
+                </svg>
+                <span id="menu-inspector-label">Web Inspector</span>
+              </span>
+              <span class="shortcut-hint" data-shortcut-action="web-inspector">F12</span>
+            </button>
           </div>
-          <div class="menu-divider" role="separator"></div>
-          <button id="btn-menu-save-page" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Control+S">
-            <span class="menu-item-left">
-              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path fill-rule="evenodd" d="M7.3 2.5h6.1c.74 0 1.45.3 1.98.82l3.3 3.3c.52.53.82 1.24.82 1.98v10.1a2.8 2.8 0 0 1-2.8 2.8H7.3a2.8 2.8 0 0 1-2.8-2.8V5.3a2.8 2.8 0 0 1 2.8-2.8ZM12 9.2a1.15 1.15 0 0 1 1.15 1.15v3.4l1.15-1.15a1.15 1.15 0 1 1 1.62 1.62l-3.1 3.1a1.15 1.15 0 0 1-1.64 0l-3.1-3.1a1.15 1.15 0 1 1 1.62-1.62l1.15 1.15v-3.4A1.15 1.15 0 0 1 12 9.2Z" clip-rule="evenodd" />
-              </svg>
-              <span>Save page as…</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="save-page-as">Ctrl+S</span>
-          </button>
-          <button id="btn-menu-page-qr" class="menu-item" type="button" role="menuitem">
-            <span class="menu-item-left">
-              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path fill-rule="evenodd" d="M5 3h3.5a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM15.5 3H19a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2h-3.5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2ZM5 13.5h3.5a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3.5a2 2 0 0 1 2-2Zm1.15 2.4a.75.75 0 0 0-.75.75v1.2c0 .41.34.75.75.75h1.2c.41 0 .75-.34.75-.75v-1.2a.75.75 0 0 0-.75-.75h-1.2Z" clip-rule="evenodd" />
-                <rect x="13.5" y="13.5" width="3.2" height="3.2" rx="1" />
-                <rect x="17.8" y="13.5" width="3.2" height="7.5" rx="1" />
-                <rect x="13.5" y="17.8" width="3.2" height="3.2" rx="1" />
-              </svg>
-              <span>Create QR for this page</span>
-            </span>
-          </button>
-          <button id="btn-menu-webapp" class="menu-item" type="button" role="menuitem">
-            <span class="menu-item-left">
-              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path fill-rule="evenodd" d="M5.7 4h12.6A3.2 3.2 0 0 1 21.5 7.2v9.6a3.2 3.2 0 0 1-3.2 3.2H5.7a3.2 3.2 0 0 1-3.2-3.2V7.2A3.2 3.2 0 0 1 5.7 4ZM12 7.8a1.2 1.2 0 0 0-1.2 1.2v1.8H9a1.2 1.2 0 1 0 0 2.4h1.8V15a1.2 1.2 0 1 0 2.4 0v-1.8H15a1.2 1.2 0 1 0 0-2.4h-1.8V9A1.2 1.2 0 0 0 12 7.8Z" clip-rule="evenodd" />
-              </svg>
-              <span>Create desktop shortcut…</span>
-            </span>
-          </button>
-          <button id="btn-menu-task-manager" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="Shift+Escape">
-            <span class="menu-item-left">
-              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <rect x="3" y="12" width="4.6" height="9" rx="1.8" />
-                <rect x="9.7" y="4" width="4.6" height="17" rx="1.8" />
-                <rect x="16.4" y="8" width="4.6" height="13" rx="1.8" />
-              </svg>
-              <span>Task manager</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="task-manager">Shift+Esc</span>
-          </button>
-          <div class="menu-divider" role="separator"></div>
-          <button id="btn-menu-inspect" class="menu-item" type="button" role="menuitem" aria-keyshortcuts="F12 Control+Shift+I">
-            <span class="menu-item-left">
-              <svg class="menu-inline-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M8.9 6.1a1.25 1.25 0 0 1 0 1.77L4.77 12l4.13 4.13a1.25 1.25 0 1 1-1.77 1.77l-5-5a1.25 1.25 0 0 1 0-1.77l5-5a1.25 1.25 0 0 1 1.77 0Zm6.2 0a1.25 1.25 0 0 1 1.77 0l5 5a1.25 1.25 0 0 1 0 1.77l-5 5a1.25 1.25 0 1 1-1.77-1.77L19.23 12l-4.13-4.13a1.25 1.25 0 0 1 0-1.77Zm-1.5-1.2a1.2 1.2 0 0 1 .76 1.52l-3.3 11.9a1.2 1.2 0 1 1-2.32-.64l3.3-11.9a1.2 1.2 0 0 1 1.56-.88Z" />
-              </svg>
-              <span id="menu-inspector-label">Web Inspector</span>
-            </span>
-            <span class="shortcut-hint" data-shortcut-action="web-inspector">F12</span>
-          </button>
           <button id="btn-menu-settings" class="menu-item" type="button" role="menuitem">
             <span class="menu-item-left">
               <img id="icon-menu-gear" class="icon-img" width="16" height="16" alt="" aria-hidden="true" />
@@ -2112,29 +2413,70 @@
       </div>
     </section>
 
-    <!-- Save Password Prompt -->
+    <!-- Save & Manage Password Popover (anchored to the left of Shields icon) -->
     <section
       id="save-password-prompt"
-      class="permission-prompt save-password-prompt floating-glass"
-      role="alertdialog"
+      class="save-password-modal floating-glass"
+      role="dialog"
       aria-labelledby="save-pw-title"
-      aria-describedby="save-pw-copy"
       hidden
     >
-      <div class="permission-prompt-header">
-        <div class="permission-prompt-meta">
-          <strong id="save-pw-title" class="permission-prompt-title">Save password?</strong>
-          <p id="save-pw-copy" class="permission-prompt-copy">user on example.com</p>
+      <div class="save-pw-main">
+        <div class="save-pw-header">
+          <div class="save-pw-title-wrap">
+            <span class="save-pw-key-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                <path fill-rule="evenodd" d="M8.2 6.8a5.2 5.2 0 1 0 4.92 6.85h2.38v1.85a1.3 1.3 0 1 0 2.6 0v-1.85h.6v2.1a1.3 1.3 0 1 0 2.6 0v-3.4a1.3 1.3 0 0 0-1.3-1.3h-6.88A5.2 5.2 0 0 0 8.2 6.8Zm-.7 3.4a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <div class="save-pw-heading-group">
+              <strong id="save-pw-title" class="save-pw-title">Save password?</strong>
+              <span id="save-pw-copy" class="save-pw-site-sub">Github.com</span>
+            </div>
+          </div>
+          <button id="btn-save-pw-dismiss" class="popup-close-btn" type="button" aria-label="Close password modal" title="Close">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
+            </svg>
+          </button>
         </div>
-        <button id="btn-save-pw-never" class="popup-close-btn" type="button" aria-label="Dismiss save password" title="Not now">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M6.4 6.4a1.4 1.4 0 0 1 2 0L12 10l3.6-3.6a1.4 1.4 0 0 1 2 2L14 12l3.6 3.6a1.4 1.4 0 0 1-2 2L12 14l-3.6 3.6a1.4 1.4 0 0 1-2-2L10 12 6.4 8.4a1.4 1.4 0 0 1 0-2Z" />
-          </svg>
-        </button>
+
+        <form id="save-pw-form-body" class="save-pw-form" novalidate>
+          <div class="save-pw-field-row">
+            <label for="save-pw-username" class="save-pw-label">Username</label>
+            <input id="save-pw-username" class="save-pw-input" type="text" autocomplete="off" />
+          </div>
+          <div id="save-pw-email-row" class="save-pw-field-row">
+            <label for="save-pw-email" class="save-pw-label">Email</label>
+            <input id="save-pw-email" class="save-pw-input" type="email" placeholder="Optional" autocomplete="off" />
+          </div>
+          <div class="save-pw-field-row">
+            <label for="save-pw-password" class="save-pw-label">Password</label>
+            <div class="save-pw-input-wrap">
+              <input id="save-pw-password" class="save-pw-input" type="password" autocomplete="off" />
+              <button id="btn-save-pw-eye" class="pw-eye-btn" type="button" aria-label="Show password" aria-pressed="false" title="Show password">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="save-pw-actions">
+            <button id="btn-save-pw-never" class="save-pw-btn" type="button">Never</button>
+            <button id="btn-save-pw-confirm" class="save-pw-btn is-primary" type="submit">Save</button>
+          </div>
+        </form>
+
+        <div id="save-pw-site-body" class="save-pw-site-body" hidden>
+          <ul id="save-pw-site-list" class="save-pw-site-list"></ul>
+        </div>
       </div>
-      <div class="permission-prompt-actions">
-        <button id="btn-save-pw-dismiss" class="permission-prompt-btn" type="button">Not now</button>
-        <button id="btn-save-pw-confirm" class="permission-prompt-btn is-primary" type="button">Save</button>
+
+      <div class="save-pw-footer">
+        <span>Passwords are encrypted locally in </span>
+        <button id="btn-save-pw-manager" class="save-pw-manager-link" type="button">Nimble Password Manager</button>
+        <span>.</span>
       </div>
     </section>
 
@@ -2196,23 +2538,81 @@
     </section>
 
     <dialog id="wallpaper-dialog" class="nimble-dialog wallpaper-dialog" aria-labelledby="wallpaper-title">
-      <header class="nimble-dialog-heading">
+      <header class="nimble-dialog-heading wallpaper-dialog-header">
         <h2 id="wallpaper-title">New Tab wallpaper</h2>
-        <button id="btn-close-wallpaper" class="nimble-dialog-close" type="button" aria-label="Close wallpaper picker" autofocus>×</button>
+        <button id="btn-close-wallpaper" class="nimble-dialog-close wallpaper-dialog-close" type="button" aria-label="Close wallpaper picker" autofocus>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
       </header>
-      <div class="wallpaper-preview"><img id="wallpaper-preview-img" alt="" hidden /></div>
-      <button id="btn-wallpaper-defaults" class="wallpaper-defaults-choice" type="button" aria-pressed="false">
-        <span>Nimble defaults</span>
-        <small>Shuffle on new tabs</small>
-      </button>
+
       <section class="wallpaper-uploads" aria-labelledby="wallpaper-uploads-title">
-        <div class="wallpaper-uploads-heading">
-          <h3 id="wallpaper-uploads-title">Your wallpapers</h3>
-          <button id="btn-wallpaper-upload" class="nimble-dialog-action" type="button">Upload image</button>
+        <h3 id="wallpaper-uploads-title" class="wallpaper-section-title">Your wallpapers</h3>
+
+        <div id="wallpaper-carousel-shell" class="wallpaper-carousel-shell" hidden>
+          <button id="btn-wallpaper-prev" class="wallpaper-nav-btn is-prev" type="button" aria-label="Previous wallpaper" hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
+
+          <div id="wallpaper-deck-viewport" class="wallpaper-deck-viewport">
+            <div id="wallpaper-deck-motion" class="wallpaper-deck-motion">
+              <div
+                id="wallpaper-recent"
+                class="wallpaper-deck-track"
+                role="region"
+                aria-roledescription="carousel"
+                aria-label="Saved wallpapers"
+                tabindex="0"
+              ></div>
+            </div>
+          </div>
+
+          <button id="btn-wallpaper-next" class="wallpaper-nav-btn is-next" type="button" aria-label="Next wallpaper" hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 18l6-6-6-6" />
+            </svg>
+          </button>
         </div>
-        <ul class="wallpaper-recent" id="wallpaper-recent" aria-label="Recent wallpaper uploads" hidden></ul>
-        <button id="btn-wallpaper-clear" class="wallpaper-clear" type="button" hidden>Clear saved uploads</button>
+
+        <div id="wallpaper-dots" class="wallpaper-dots" role="group" aria-label="Wallpaper position" hidden></div>
+
+        <div id="wallpaper-empty" class="wallpaper-empty" hidden>
+          <p class="wallpaper-empty-title">No saved wallpapers yet</p>
+          <p class="wallpaper-empty-copy">Upload an image to build your deck, or keep Nimble defaults shuffling on new tabs.</p>
+        </div>
       </section>
+
+      <footer class="wallpaper-dialog-footer">
+        <button
+          id="btn-wallpaper-defaults"
+          class="wallpaper-defaults-choice"
+          type="button"
+          role="switch"
+          aria-checked="false"
+        >
+          <span class="wallpaper-defaults-copy">
+            <strong>Nimble defaults</strong>
+            <small>Shuffle on new tabs</small>
+          </span>
+          <span class="wallpaper-defaults-switch" aria-hidden="true"></span>
+        </button>
+
+        <div class="wallpaper-footer-actions">
+          <button id="btn-wallpaper-clear" class="wallpaper-clear" type="button" hidden>Clear saved uploads</button>
+          <button id="btn-wallpaper-upload" class="nimble-dialog-action wallpaper-upload-btn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <span>Upload image</span>
+          </button>
+        </div>
+      </footer>
+
       <p id="wallpaper-status" class="nimble-dialog-status" role="status" hidden></p>
     </dialog>
 
@@ -2526,6 +2926,38 @@
           <div id="task-manager-procs" class="task-manager-list" role="list"></div>
           <p id="tm-procs-empty" class="tm-empty-state" hidden>No processes match your filter.</p>
         </div>
+      </div>
+    </dialog>
+
+    <dialog
+      id="close-confirm-dialog"
+      class="nimble-dialog close-confirm-dialog"
+      aria-labelledby="close-confirm-title"
+      aria-describedby="close-confirm-body"
+    >
+      <div class="close-confirm-head">
+        <span class="close-confirm-icon" aria-hidden="true">
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path
+              fill="currentColor"
+              d="M9.401 3.003c1.155-2 4.043-2 5.197 0l7.355 12.748c1.154 2-.29 4.5-2.599 4.5H4.645c-2.309 0-3.752-2.5-2.598-4.5L9.4 3.003Z"
+            />
+            <rect x="11" y="8.25" width="2" height="5.5" rx="1" fill="#ffffff" />
+            <circle cx="12" cy="16.5" r="1.2" fill="#ffffff" />
+          </svg>
+        </span>
+        <div class="close-confirm-copy-wrap">
+          <h2 id="close-confirm-title">Close all tabs?</h2>
+          <p id="close-confirm-body" class="close-confirm-body">You have multiple tabs open in this window.</p>
+        </div>
+      </div>
+      <label id="close-confirm-dont-ask-row" class="close-confirm-checkbox-row">
+        <input id="close-confirm-dont-ask" type="checkbox" />
+        <span>Don&rsquo;t ask again when closing multiple tabs</span>
+      </label>
+      <div class="close-confirm-actions">
+        <button id="btn-close-confirm-cancel" class="close-confirm-btn" type="button" autofocus>Cancel</button>
+        <button id="btn-close-confirm-ok" class="close-confirm-btn is-danger" type="button">Close all tabs</button>
       </div>
     </dialog>
 

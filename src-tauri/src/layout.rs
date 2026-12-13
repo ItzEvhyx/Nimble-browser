@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::preferences::BrowserLayout;
+
 pub const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
 pub const INITIAL_WINDOW_HEIGHT: f64 = 800.0;
 pub const MIN_WINDOW_WIDTH: f64 = 640.0;
@@ -8,6 +10,10 @@ pub const MIN_WINDOW_HEIGHT: f64 = 420.0;
 // The tab strip is 38 logical pixels tall, followed by a 10 pixel tray edge.
 // Opening the floating controls only grows the chrome surface.
 pub const PAGE_TOP: f64 = 48.0;
+pub const DOCKED_SINGLE_ROW_HEIGHT: f64 = 48.0;
+pub const DOCKED_TWO_ROW_HEIGHT: f64 = 86.0;
+pub const CENTERED_SINGLE_TAB_HEIGHT: f64 = 50.0;
+pub const CENTERED_MULTI_TAB_HEIGHT: f64 = 82.0;
 // Keep the native input and backdrop bounds aligned with the toolbar sizes in styles.css.
 const TOOLBAR_TOP: f64 = 66.0;
 const TOOLBAR_BUTTON_SIZE: f64 = 46.0;
@@ -17,6 +23,59 @@ const TOOLBAR_GUTTER: f64 = 24.0;
 const FLOATING_CHROME_HEIGHT: f64 = 132.0;
 const PANEL_TOP: f64 = 128.0;
 const PANEL_PADDING: f64 = 22.0;
+
+pub fn chrome_top_height(
+    layout: BrowserLayout,
+    vertical_tabs: bool,
+    tab_count: usize,
+    fullscreen: bool,
+    app_mode: bool,
+) -> f64 {
+    if fullscreen {
+        return 0.0;
+    }
+    if app_mode {
+        return PAGE_TOP;
+    }
+    match layout {
+        BrowserLayout::NimbleFloating => PAGE_TOP,
+        BrowserLayout::Compact => DOCKED_SINGLE_ROW_HEIGHT,
+        BrowserLayout::Utility | BrowserLayout::Workspace | BrowserLayout::Classic => {
+            if vertical_tabs {
+                DOCKED_SINGLE_ROW_HEIGHT
+            } else {
+                DOCKED_TWO_ROW_HEIGHT
+            }
+        }
+        BrowserLayout::Centered => {
+            if vertical_tabs || tab_count <= 1 {
+                CENTERED_SINGLE_TAB_HEIGHT
+            } else {
+                CENTERED_MULTI_TAB_HEIGHT
+            }
+        }
+    }
+}
+
+pub fn panel_top_for_layout(
+    layout: BrowserLayout,
+    vertical_tabs: bool,
+    tab_count: usize,
+    fullscreen: bool,
+    app_mode: bool,
+) -> f64 {
+    if !layout.is_docked() || app_mode {
+        return if fullscreen {
+            (PANEL_TOP - PAGE_TOP).max(8.0)
+        } else {
+            PANEL_TOP
+        };
+    }
+    if fullscreen {
+        return DOCKED_SINGLE_ROW_HEIGHT + 8.0;
+    }
+    chrome_top_height(layout, vertical_tabs, tab_count, false, false) + 6.0
+}
 
 /// Shared overlay coordinator across the left drawer and anchored toolbar popups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,15 +148,40 @@ pub fn physical_to_logical(width: u32, height: u32, scale_factor: f64) -> Viewpo
     }
 }
 
+#[cfg(test)]
 pub fn compute_topbar_rect(
     viewport_width: f64,
     viewport_height: f64,
     tools_visible: bool,
 ) -> LogicalRect {
-    let desired_height = if tools_visible {
-        FLOATING_CHROME_HEIGHT
+    compute_topbar_rect_for_layout(
+        viewport_width,
+        viewport_height,
+        BrowserLayout::NimbleFloating,
+        false,
+        1,
+        tools_visible,
+        false,
+    )
+}
+
+pub fn compute_topbar_rect_for_layout(
+    viewport_width: f64,
+    viewport_height: f64,
+    layout: BrowserLayout,
+    vertical_tabs: bool,
+    tab_count: usize,
+    tools_visible: bool,
+    app_mode: bool,
+) -> LogicalRect {
+    let desired_height = if !layout.is_docked() || app_mode {
+        if tools_visible {
+            FLOATING_CHROME_HEIGHT
+        } else {
+            PAGE_TOP
+        }
     } else {
-        PAGE_TOP
+        chrome_top_height(layout, vertical_tabs, tab_count, false, false)
     };
     LogicalRect {
         x: 0.0,
@@ -108,7 +192,15 @@ pub fn compute_topbar_rect(
 }
 
 pub fn compute_content_rect(viewport_width: f64, viewport_height: f64) -> LogicalRect {
-    let top = PAGE_TOP.min((viewport_height.round() - 1.0).max(0.0));
+    compute_content_rect_with_top(viewport_width, viewport_height, PAGE_TOP)
+}
+
+pub fn compute_content_rect_with_top(
+    viewport_width: f64,
+    viewport_height: f64,
+    chrome_top: f64,
+) -> LogicalRect {
+    let top = chrome_top.min((viewport_height.round() - 1.0).max(0.0));
     LogicalRect {
         x: 0.0,
         y: top,
@@ -230,14 +322,19 @@ pub fn compute_panel_input_rect(surface: LogicalRect) -> LogicalRect {
     }
 }
 
-/// Floating Find-in-Page bar anchored to the top-right just below the tab bar.
+/// Floating Find-in-Page bar anchored to the top-right just below the tab bar / chrome.
+#[cfg(test)]
 pub fn compute_find_bar_rect(viewport_width: f64) -> LogicalRect {
+    compute_find_bar_rect_with_top(viewport_width, PAGE_TOP)
+}
+
+pub fn compute_find_bar_rect_with_top(viewport_width: f64, chrome_top: f64) -> LogicalRect {
     let viewport_width = viewport_width.round().max(1.0);
     let width = 348.0_f64.min((viewport_width - 24.0).max(200.0));
     let x = (viewport_width - width - 16.0).max(8.0);
     LogicalRect {
         x: x.round(),
-        y: (PAGE_TOP + 10.0).round(),
+        y: (chrome_top + 10.0).round(),
         width: width.round(),
         height: 46.0,
     }
@@ -348,5 +445,53 @@ mod tests {
         let find_narrow = compute_find_bar_rect(640.0);
         assert!(find_narrow.x >= 8.0);
         assert!(find_narrow.x + find_narrow.width <= 640.0);
+    }
+
+    #[test]
+    fn computes_chrome_and_content_heights_for_all_six_browser_layouts() {
+        assert_eq!(
+            chrome_top_height(BrowserLayout::NimbleFloating, false, 1, false, false),
+            48.0
+        );
+        assert_eq!(
+            chrome_top_height(BrowserLayout::Compact, false, 4, false, false),
+            48.0
+        );
+        assert_eq!(
+            chrome_top_height(BrowserLayout::Compact, true, 4, false, false),
+            48.0
+        );
+        for two_row in [
+            BrowserLayout::Utility,
+            BrowserLayout::Workspace,
+            BrowserLayout::Classic,
+        ] {
+            assert_eq!(chrome_top_height(two_row, false, 1, false, false), 86.0);
+            assert_eq!(chrome_top_height(two_row, true, 3, false, false), 48.0);
+        }
+        // Centered collapses its shallow tab shelf for 1 tab or vertical tabs, and expands for 2+ horizontal tabs.
+        assert_eq!(
+            chrome_top_height(BrowserLayout::Centered, false, 1, false, false),
+            50.0
+        );
+        assert_eq!(
+            chrome_top_height(BrowserLayout::Centered, false, 2, false, false),
+            82.0
+        );
+        assert_eq!(
+            chrome_top_height(BrowserLayout::Centered, true, 5, false, false),
+            50.0
+        );
+
+        // Fullscreen always collapses chrome to 0 across all six layouts.
+        for layout in BrowserLayout::ALL {
+            assert_eq!(chrome_top_height(layout, false, 3, true, false), 0.0);
+            assert_eq!(chrome_top_height(layout, true, 3, true, false), 0.0);
+            // Minimum window size always leaves usable content height.
+            let top = chrome_top_height(layout, false, 3, false, false);
+            let content = compute_content_rect_with_top(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, top);
+            assert_eq!(content.y, top);
+            assert!(content.height >= MIN_WINDOW_HEIGHT - 90.0);
+        }
     }
 }

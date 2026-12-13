@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-respond-close-window-prompt"
+description = "Enables the respond_close_window_prompt command without any pre-configured scope."
+commands.allow = ["respond_close_window_prompt"]
+
+[[permission]]
+identifier = "deny-respond-close-window-prompt"
+description = "Denies the respond_close_window_prompt command without any pre-configured scope."
+commands.deny = ["respond_close_window_prompt"]

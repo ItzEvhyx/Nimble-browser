@@ -30,7 +30,7 @@ jobs:
             os: macos-latest
             platform: macos
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             platform: macos
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -81,11 +81,28 @@ jobs:
 
       - name: Build Nimble binary (Linux & Windows)
         if: matrix.platform != 'macos'
-        run: npm run tauri -- build --no-bundle --target ${{ matrix.target }}
+        run: npm run tauri -- build --no-bundle --target ${{ matrix.target }} -- --locked
 
       - name: Build Nimble app bundle (macOS)
         if: matrix.platform == 'macos'
-        run: npm run tauri -- build --bundles app --target ${{ matrix.target }}
+        run: npm run tauri -- build --bundles app --target ${{ matrix.target }} -- --locked
+
+      - uses: actions/setup-python@v5
+        if: matrix.platform != 'linux'
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test the Windows release window
+        if: matrix.platform == 'windows'
+        run: python scripts/smoke-release-window.py "src-tauri/target/${{ matrix.target }}/release/nimble.exe"
+
+      - name: Smoke test the macOS release window
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Nimble.app"
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist")
+          python scripts/smoke-release-window.py "$APP/Contents/MacOS/$EXECUTABLE"
 
       - name: Package Linux archive
         if: matrix.platform == 'linux'
@@ -169,6 +186,7 @@ jobs:
         with:
           name: "Nimble ${{ github.ref_name }}"
           prerelease: ${{ steps.meta.outputs.prerelease }}
+          make_latest: ${{ steps.meta.outputs.prerelease == 'false' }}
           body_path: release-body.md
           generate_release_notes: true
           files: |

@@ -1,4 +1,4 @@
-# ![Nimble Browser — monochrome leaping squirrel mark, Nimble Beta wordmark, and glass command bar](assets/readme/nimble-hero-banner.webp)
+# Nimble Browser
 
 <p align="center">
   <strong>A lightweight, keyboard-first desktop browser built for speed, privacy, and local development.</strong><br>
@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>Status: Public Beta</strong> — Nimble is actively evolving; terminal installation via <code>installer.sh</code> / <code>installer.ps1</code> is currently the primary install method.
+  <strong>Latest stable release: v1.0.0</strong>
 </p>
 
 <p align="center">
@@ -27,8 +27,6 @@
 ## About
 
 **Nimble Browser** is a standalone desktop browser built with **Tauri 2**, **Rust**, and native system webviews (**WebKitGTK 4.1** on Linux, **WKWebView** on macOS, **WebView2** on Windows). Designed from day one to stay lean and stay out of your way, Nimble pairs a monochrome Clear Glass interface with keyboard-driven navigation so everyday browsing and `localhost` development live comfortably in one window.
-
-> **Beta Notice:** Nimble Browser is currently in **BETA** (`v0.1.0-beta.1`). Core browsing, Shields, Workspaces, BetterMarks, PDF reading, spellcheck, translation, and customizable shortcuts are ready for daily use on Linux, while macOS and Windows builds are under active cross-platform testing. Bug reports and feedback are welcome via [GitHub Issues](https://github.com/ItzEvhyx/Nimble-browser/issues) or [subayhvhan@gmail.com](mailto:subayhvhan@gmail.com).
 
 ![Nimble local-first architecture pillars: Lightweight & Fast, Shields & Local Vault, Keyboard & Dev Ready](assets/readme/nimble-monochrome-pillars.svg)
 
@@ -101,7 +99,7 @@ Configure **On startup**, **Appearance** (Clear Glass Dark & Light previews, wit
 
 ## Installation
 
-> **Terminal installation is currently the only supported installation mode while Nimble is in Beta.** Prebuilt release archives are published on [GitHub Releases](https://github.com/ItzEvhyx/Nimble-browser/releases) and verified via SHA-256 checksums — no Rust or Node.js toolchain required.
+The terminal installers download prebuilt archives from [GitHub Releases](https://github.com/ItzEvhyx/Nimble-browser/releases) and verify their SHA-256 checksums.
 
 ### Linux (x86_64 & ARM64)
 
@@ -139,7 +137,7 @@ Open PowerShell and run:
 irm https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.ps1 | iex
 ```
 
-This installs `nimble.exe` into `%USERPROFILE%\.local\bin`, adds that directory to your user `PATH`, creates a **Nimble** Start Menu shortcut, and registers **Nimble Browser (Beta)** in **Settings → Apps → Installed apps**.
+This installs `nimble.exe` into `%USERPROFILE%\.local\bin`, adds that directory to your user `PATH`, creates a **Nimble** Start Menu shortcut, and registers **Nimble Browser** in **Settings → Apps → Installed apps**.
 
 ### Build from source
 
@@ -175,7 +173,7 @@ Re-run the same terminal command used to install Nimble. The installer replaces 
 To install or pin a specific version tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v0.1.0-beta.1
+curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.0
 ```
 
 ## Uninstalling
@@ -189,7 +187,7 @@ Removing Nimble keeps your local profile safe by default. Pass `--purge` (Linux/
   *(macOS users can also quit Nimble and drag `Nimble.app` from **Applications** to the Trash.)*
 
 - **Windows:**
-  Open **Settings → Apps → Installed apps**, select **Nimble Browser (Beta)**, and click **Uninstall** — or run in PowerShell:
+  Open **Settings → Apps → Installed apps**, select **Nimble Browser**, and click **Uninstall** — or run in PowerShell:
   ```powershell
   Invoke-WebRequest -Uri https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.ps1 -OutFile .\installer.ps1
   .\installer.ps1 -Uninstall

@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::layout::{LogicalRect, compute_content_rect};
+use crate::layout::{LogicalRect, chrome_top_height, compute_content_rect_with_top};
+use crate::preferences::BrowserLayout;
 
 const SPLIT_GUTTER: f64 = 8.0;
 const MIN_PANE_WIDTH: f64 = 180.0;
@@ -16,6 +17,9 @@ pub enum TabUi {
     TaskManager,
     Translate,
     Extension,
+    PasswordModal,
+    CloseConfirm,
+    Wallpaper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -54,15 +58,37 @@ pub fn rail_width(window_width: f64) -> f64 {
     if window_width <= 760.0 { 176.0 } else { 248.0 }
 }
 
+#[cfg(test)]
 pub fn content_rect(width: f64, height: f64, vertical: bool) -> LogicalRect {
     content_rect_for_state(width, height, vertical, false)
 }
 
+#[cfg(test)]
 pub fn content_rect_for_state(
     width: f64,
     height: f64,
     vertical: bool,
     fullscreen: bool,
+) -> LogicalRect {
+    content_rect_for_layout(
+        width,
+        height,
+        BrowserLayout::NimbleFloating,
+        vertical,
+        1,
+        fullscreen,
+        false,
+    )
+}
+
+pub fn content_rect_for_layout(
+    width: f64,
+    height: f64,
+    layout: BrowserLayout,
+    vertical: bool,
+    tab_count: usize,
+    fullscreen: bool,
+    app_mode: bool,
 ) -> LogicalRect {
     if fullscreen {
         return LogicalRect {
@@ -72,7 +98,8 @@ pub fn content_rect_for_state(
             height: height.round().max(1.0),
         };
     }
-    let rect = compute_content_rect(width, height);
+    let top = chrome_top_height(layout, vertical, tab_count, false, app_mode);
+    let rect = compute_content_rect_with_top(width, height, top);
     if vertical {
         let inset = rail_width(width).min(rect.width - 1.0);
         LogicalRect {

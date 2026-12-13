@@ -25,6 +25,67 @@ pub enum AppearanceMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
+pub enum BrowserLayout {
+    #[default]
+    NimbleFloating,
+    Compact,
+    Utility,
+    Workspace,
+    Centered,
+    Classic,
+}
+
+impl BrowserLayout {
+    pub const ALL: [Self; 6] = [
+        Self::NimbleFloating,
+        Self::Compact,
+        Self::Utility,
+        Self::Workspace,
+        Self::Centered,
+        Self::Classic,
+    ];
+
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "nimble-floating" => Ok(Self::NimbleFloating),
+            "compact" => Ok(Self::Compact),
+            "utility" => Ok(Self::Utility),
+            "workspace" => Ok(Self::Workspace),
+            "centered" => Ok(Self::Centered),
+            "classic" => Ok(Self::Classic),
+            other => Err(format!("Unsupported browser layout `{other}`")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NimbleFloating => "nimble-floating",
+            Self::Compact => "compact",
+            Self::Utility => "utility",
+            Self::Workspace => "workspace",
+            Self::Centered => "centered",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub fn is_docked(self) -> bool {
+        !matches!(self, Self::NimbleFloating)
+    }
+}
+
+fn deserialize_browser_layout_lossy<'de, D>(deserializer: D) -> Result<BrowserLayout, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(raw
+        .as_str()
+        .and_then(|s| BrowserLayout::parse_strict(s).ok())
+        .unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum StartupPreference {
     #[default]
     RestoreSession,
@@ -86,6 +147,8 @@ pub struct UserPreferences {
     pub search_provider: SearchProvider,
     #[serde(default)]
     pub appearance: AppearanceMode,
+    #[serde(default, deserialize_with = "deserialize_browser_layout_lossy")]
+    pub browser_layout: BrowserLayout,
     #[serde(default)]
     pub startup: StartupPreference,
     #[serde(default)]
@@ -120,6 +183,8 @@ pub struct UserPreferences {
     pub translate_endpoint: String,
     #[serde(default)]
     pub custom_shortcuts: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub confirm_close_multiple_tabs: bool,
 }
 
 fn default_version() -> u32 {
@@ -235,6 +300,7 @@ impl Default for UserPreferences {
             version: PREFERENCES_VERSION,
             search_provider: SearchProvider::default(),
             appearance: AppearanceMode::default(),
+            browser_layout: BrowserLayout::default(),
             startup: StartupPreference::default(),
             download_behavior: DownloadBehavior::default(),
             download_dir: None,
@@ -252,6 +318,7 @@ impl Default for UserPreferences {
             translate_language: default_translate_language(),
             translate_endpoint: String::new(),
             custom_shortcuts: BTreeMap::new(),
+            confirm_close_multiple_tabs: true,
         }
     }
 }
@@ -276,6 +343,7 @@ pub struct UserPreferencesUpdate {
     pub translate_language: Option<String>,
     pub translate_endpoint: Option<String>,
     pub custom_shortcuts: Option<BTreeMap<String, String>>,
+    pub confirm_close_multiple_tabs: Option<bool>,
 }
 
 impl UserPreferences {
@@ -400,6 +468,9 @@ impl UserPreferences {
         }
         if let Some(shortcuts) = update.custom_shortcuts {
             self.custom_shortcuts = sanitize_custom_shortcuts(shortcuts);
+        }
+        if let Some(confirm) = update.confirm_close_multiple_tabs {
+            self.confirm_close_multiple_tabs = confirm;
         }
         Ok(())
     }
@@ -652,6 +723,60 @@ mod tests {
             unique_download_path(&custom_dl_dir, "README"),
             custom_dl_dir.join("README (2)")
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn browser_layout_defaults_missing_and_obsolete_values_while_retaining_other_prefs() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nimble-layout-prefs-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let prefs_path = temp_dir.join("preferences.json");
+
+        // Missing browserLayout defaults to NimbleFloating while preserving other fields.
+        fs::write(
+            &prefs_path,
+            r#"{"version":1,"appearance":"light","verticalTabs":true,"searchProvider":"brave"}"#,
+        )
+        .unwrap();
+        let missing = UserPreferences::load_from_path(&prefs_path);
+        assert_eq!(missing.browser_layout, BrowserLayout::NimbleFloating);
+        assert_eq!(missing.appearance, AppearanceMode::Light);
+        assert!(missing.vertical_tabs);
+        assert_eq!(missing.search_provider, SearchProvider::Brave);
+
+        // Obsolete / unknown browserLayout value defaults to NimbleFloating while preserving other fields.
+        fs::write(
+            &prefs_path,
+            r#"{"version":1,"appearance":"light","browserLayout":"legacy-ribbon-2024","verticalTabs":true}"#,
+        )
+        .unwrap();
+        let obsolete = UserPreferences::load_from_path(&prefs_path);
+        assert_eq!(obsolete.browser_layout, BrowserLayout::NimbleFloating);
+        assert_eq!(obsolete.appearance, AppearanceMode::Light);
+        assert!(obsolete.vertical_tabs);
+
+        // All six valid layouts round-trip cleanly and invalid save strings are rejected.
+        for layout in BrowserLayout::ALL {
+            let prefs = UserPreferences {
+                appearance: AppearanceMode::Light,
+                browser_layout: layout,
+                ..Default::default()
+            };
+            prefs.save_to_path(&prefs_path).unwrap();
+            let loaded = UserPreferences::load_from_path(&prefs_path);
+            assert_eq!(loaded.browser_layout, layout);
+            assert_eq!(loaded.appearance, AppearanceMode::Light);
+            assert_eq!(BrowserLayout::parse_strict(layout.as_str()), Ok(layout));
+        }
+        assert!(BrowserLayout::parse_strict("obsolete-layout").is_err());
+        assert!(BrowserLayout::parse_strict("").is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

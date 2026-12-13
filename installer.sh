@@ -4,13 +4,13 @@
 #
 # Usage:
 #   Install / Update: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash
-#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v0.1.0-beta.1
+#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.0
 #   Uninstall:        curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --uninstall
 
 set -euo pipefail
 
 REPO="ItzEvhyx/Nimble-browser"
-FALLBACK_VERSION="v0.1.0-beta.2"
+FALLBACK_VERSION="v1.0.0"
 PREFIX="${NIMBLE_PREFIX:-${HOME}/.local}"
 BIN_DIR="${PREFIX}/bin"
 BIN_PATH="${BIN_DIR}/nimble"
@@ -38,13 +38,13 @@ while [ "$#" -gt 0 ]; do
             ;;
         -h|--help)
             cat <<'EOF'
-Nimble Browser Installer (Beta)
+Nimble Browser Installer
 
 Usage:
   installer.sh [options]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g. v0.1.0-beta.1)
+  --version <tag>   Install a specific release tag (e.g. v1.0.0)
   --uninstall       Remove the Nimble binary, desktop launcher, and icons
   --purge           With --uninstall, also delete local Nimble profile data
   -h, --help        Show this help message
@@ -209,7 +209,7 @@ resolve_release_json() {
         json="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/tags/${REQUESTED_VERSION}" 2>/dev/null || true)"
     else
         json="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
-        # During Beta, releases are published as pre-releases which /releases/latest excludes.
+        # The releases list also includes prereleases.
         if [ -z "${json}" ] || ! printf '%s' "${json}" | grep -q '"browser_download_url"'; then
             json="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null || true)"
         fi
@@ -217,7 +217,7 @@ resolve_release_json() {
     printf '%s' "${json}"
 }
 
-echo "Installing Nimble Browser (Beta) for ${OS} (${ARCH})..."
+echo "Installing Nimble Browser for ${OS} (${ARCH})..."
 mkdir -p "${BIN_DIR}"
 
 TMP_DIR="$(mktemp -d)"

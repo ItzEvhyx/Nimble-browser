@@ -59,6 +59,7 @@ export interface PowerControlsOptions {
   alignBackdrop: () => void;
   restoreContentFocus: () => void;
   onBeforeOpenModal: () => void;
+  onResetLayoutRestart?: () => Promise<void>;
 }
 
 export function createPowerControls(options: PowerControlsOptions) {
@@ -113,7 +114,9 @@ export function createPowerControls(options: PowerControlsOptions) {
   const addLoginForm = document.getElementById("settings-add-login-form") as HTMLFormElement;
   const loginOriginInput = document.getElementById("login-add-origin") as HTMLInputElement;
   const loginUserInput = document.getElementById("login-add-username") as HTMLInputElement;
+  const loginEmailInput = document.getElementById("login-add-email") as HTMLInputElement;
   const loginPassInput = document.getElementById("login-add-password") as HTMLInputElement;
+  const loginAddPwEyeBtn = document.getElementById("btn-login-add-pw-eye") as HTMLButtonElement;
   const loginsSearchInput = document.getElementById("settings-logins-search") as HTMLInputElement;
   const loginsList = document.getElementById("settings-logins-list") as HTMLUListElement;
   const loginsEmpty = document.getElementById("settings-logins-empty") as HTMLElement;
@@ -121,9 +124,24 @@ export function createPowerControls(options: PowerControlsOptions) {
   const savePwPromptEl = document.getElementById("save-password-prompt") as HTMLElement;
   const savePwTitleEl = document.getElementById("save-pw-title") as HTMLElement;
   const savePwCopyEl = document.getElementById("save-pw-copy") as HTMLElement;
+  const savePwFormEl = document.getElementById("save-pw-form-body") as HTMLFormElement;
+  const savePwUsernameInput = document.getElementById("save-pw-username") as HTMLInputElement;
+  const savePwEmailRow = document.getElementById("save-pw-email-row") as HTMLElement;
+  const savePwEmailInput = document.getElementById("save-pw-email") as HTMLInputElement;
+  const savePwPasswordInput = document.getElementById("save-pw-password") as HTMLInputElement;
+  const savePwEyeBtn = document.getElementById("btn-save-pw-eye") as HTMLButtonElement;
+  const savePwSiteBodyEl = document.getElementById("save-pw-site-body") as HTMLElement;
+  const savePwSiteListEl = document.getElementById("save-pw-site-list") as HTMLUListElement;
   const savePwConfirmBtn = document.getElementById("btn-save-pw-confirm") as HTMLButtonElement;
   const savePwDismissBtn = document.getElementById("btn-save-pw-dismiss") as HTMLButtonElement;
   const savePwNeverBtn = document.getElementById("btn-save-pw-never") as HTMLButtonElement;
+  const savePwManagerBtn = document.getElementById("btn-save-pw-manager") as HTMLButtonElement;
+
+  let sitePasswordsPopoverOpen = false;
+  let lastRenderedSavePromptKey = "";
+
+  const EYE_OPEN_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  const EYE_OFF_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`;
 
   // Keyboard Shortcuts
   const shortcutsGroupsEl = document.getElementById("settings-shortcuts-groups") as HTMLElement;
@@ -556,14 +574,55 @@ export function createPowerControls(options: PowerControlsOptions) {
     }
   }
 
+  function maskPasswordDots(len: number): string {
+    return "•".repeat(Math.max(8, Math.min(24, len || 12)));
+  }
+
+  function displaySiteHost(urlOrOrigin: string): string {
+    try {
+      const parsed = new URL(urlOrOrigin);
+      return parsed.hostname.replace(/^www\./i, "");
+    } catch {
+      return urlOrOrigin;
+    }
+  }
+
+  function positionPasswordModal(): void {
+    if (savePwPromptEl.hidden) return;
+    const anchor = !autofillBtn.hidden
+      ? autofillBtn
+      : (document.getElementById("btn-shields") as HTMLElement | null);
+    const modalWidth = Math.min(368, Math.max(280, window.innerWidth - 24));
+    savePwPromptEl.style.width = `${modalWidth}px`;
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        // Anchor directly beneath the Key icon (to the left of the Shield icon), matching Brave.
+        const desiredLeft = rect.right - modalWidth + 28;
+        const clampedLeft = Math.max(12, Math.min(desiredLeft, window.innerWidth - modalWidth - 12));
+        const desiredTop = Math.max(rect.bottom + 10, 120);
+        savePwPromptEl.style.left = `${Math.round(clampedLeft)}px`;
+        savePwPromptEl.style.right = "auto";
+        savePwPromptEl.style.top = `${Math.round(desiredTop)}px`;
+        return;
+      }
+    }
+    savePwPromptEl.style.left = "auto";
+    savePwPromptEl.style.right = "24px";
+    savePwPromptEl.style.top = "128px";
+  }
+
   function renderSavedLoginsList(): void {
     const query = loginsSearchInput.value.trim().toLowerCase();
     loginsSearchInput.hidden = cachedLogins.length < 2;
     const filtered = query
       ? cachedLogins.filter(
           (entry) =>
+            entry.siteName.toLowerCase().includes(query) ||
+            entry.url.toLowerCase().includes(query) ||
             entry.origin.toLowerCase().includes(query) ||
-            entry.username.toLowerCase().includes(query),
+            entry.username.toLowerCase().includes(query) ||
+            entry.email.toLowerCase().includes(query),
         )
       : cachedLogins;
 
@@ -581,41 +640,81 @@ export function createPowerControls(options: PowerControlsOptions) {
     loginsList.replaceChildren(
       ...filtered.map((entry) => {
         const li = document.createElement("li");
-        li.className = "settings-permissions-item";
+        li.className = "settings-login-card";
 
-        const meta = document.createElement("div");
-        meta.className = "settings-permissions-item-meta";
-        const originEl = document.createElement("strong");
-        originEl.textContent = entry.origin;
+        // 2-column grid matching:
+        // Left:  Github.com (with clickable link)   | Right: ItzEvhyx (username)
+        //        evhyyy7@gmail.com                  |        **************** [eye] [copy] [del]
+        const leftCol = document.createElement("div");
+        leftCol.className = "settings-login-col-left";
+
+        const siteRow = document.createElement("div");
+        siteRow.className = "settings-login-site-row";
+        const siteTitle = document.createElement("strong");
+        siteTitle.className = "settings-login-site-name";
+        siteTitle.textContent = entry.siteName || displaySiteHost(entry.origin);
+
+        const linkBtn = document.createElement("button");
+        linkBtn.type = "button";
+        linkBtn.className = "settings-login-link";
+        linkBtn.textContent = entry.url || entry.origin;
+        linkBtn.title = `Open ${entry.url || entry.origin}`;
+        linkBtn.addEventListener("click", () => {
+          void invoke("navigate_address", { input: entry.url || entry.origin }).catch(() => {});
+        });
+        siteRow.append(siteTitle, linkBtn);
+
+        const emailEl = document.createElement("span");
+        emailEl.className = "settings-login-email";
+        const displayEmail = entry.email || (entry.username.includes("@") ? entry.username : entry.origin);
+        emailEl.textContent = displayEmail;
+        emailEl.title = displayEmail;
+
+        leftCol.append(siteRow, emailEl);
+
+        const rightCol = document.createElement("div");
+        rightCol.className = "settings-login-col-right";
+
         const userEl = document.createElement("span");
-        userEl.textContent = entry.username;
-        const pwPreview = document.createElement("code");
-        pwPreview.className = "settings-login-pw-preview";
-        pwPreview.hidden = true;
-        meta.append(originEl, userEl, pwPreview);
+        userEl.className = "settings-login-username";
+        userEl.textContent = entry.username || entry.email || "—";
+        userEl.title = entry.username || entry.email || "";
 
-        const actions = document.createElement("div");
-        actions.className = "settings-login-actions";
+        const pwRow = document.createElement("div");
+        pwRow.className = "settings-login-pw-row";
+
+        const pwValue = document.createElement("code");
+        pwValue.className = "settings-login-pw-mask";
+        pwValue.textContent = maskPasswordDots(entry.passwordLen);
 
         let revealed = false;
-        const revealBtn = document.createElement("button");
-        revealBtn.type = "button";
-        revealBtn.className = "settings-dir-btn is-subtle";
-        revealBtn.textContent = "Show";
-        revealBtn.addEventListener("click", async () => {
+        const eyeBtn = document.createElement("button");
+        eyeBtn.type = "button";
+        eyeBtn.className = "pw-eye-btn is-inline";
+        eyeBtn.setAttribute("aria-label", "Show password");
+        eyeBtn.setAttribute("aria-pressed", "false");
+        eyeBtn.title = "Show password";
+        eyeBtn.innerHTML = EYE_OPEN_SVG;
+        eyeBtn.addEventListener("click", async () => {
           if (revealed) {
             revealed = false;
-            pwPreview.textContent = "";
-            pwPreview.hidden = true;
-            revealBtn.textContent = "Show";
+            pwValue.textContent = maskPasswordDots(entry.passwordLen);
+            pwValue.classList.remove("is-revealed");
+            eyeBtn.innerHTML = EYE_OPEN_SVG;
+            eyeBtn.setAttribute("aria-label", "Show password");
+            eyeBtn.setAttribute("aria-pressed", "false");
+            eyeBtn.title = "Show password";
             return;
           }
           try {
             const pw = await invoke<string>("reveal_login_password", { id: entry.id });
             revealed = true;
-            pwPreview.textContent = pw;
-            pwPreview.hidden = false;
-            revealBtn.textContent = "Hide";
+            pwValue.textContent = pw;
+            pwValue.classList.add("is-revealed");
+            eyeBtn.innerHTML = EYE_OFF_SVG;
+            eyeBtn.setAttribute("aria-label", "Hide password");
+            eyeBtn.setAttribute("aria-pressed", "true");
+            eyeBtn.title = "Hide password";
           } catch (err) {
             options.showToast(String(err));
           }
@@ -623,7 +722,7 @@ export function createPowerControls(options: PowerControlsOptions) {
 
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
-        copyBtn.className = "settings-dir-btn is-subtle";
+        copyBtn.className = "settings-dir-btn is-subtle is-compact";
         copyBtn.textContent = "Copy";
         copyBtn.addEventListener("click", async () => {
           try {
@@ -636,7 +735,7 @@ export function createPowerControls(options: PowerControlsOptions) {
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
-        delBtn.className = "settings-dir-btn is-subtle";
+        delBtn.className = "settings-dir-btn is-subtle is-compact";
         delBtn.textContent = "Delete";
         delBtn.addEventListener("click", async () => {
           delBtn.disabled = true;
@@ -644,8 +743,9 @@ export function createPowerControls(options: PowerControlsOptions) {
           void refreshSavedLogins();
         });
 
-        actions.append(revealBtn, copyBtn, delBtn);
-        li.append(meta, actions);
+        pwRow.append(pwValue, eyeBtn, copyBtn, delBtn);
+        rightCol.append(userEl, pwRow);
+        li.append(leftCol, rightCol);
         return li;
       }),
     );
@@ -655,31 +755,209 @@ export function createPowerControls(options: PowerControlsOptions) {
     try {
       cachedLogins = await invoke<SavedLoginSummary[]>("list_saved_logins");
       renderSavedLoginsList();
+      if (sitePasswordsPopoverOpen) {
+        renderSitePasswordsList();
+      }
     } catch {
       // Private mode or unavailable
     }
   }
 
+  function activeSiteOrigin(state: ShellSnapshot | null): string | null {
+    if (!state || state.activePage.kind !== "web" || !state.navigation.url) return null;
+    try {
+      const parsed = new URL(state.navigation.url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return parsed.origin;
+    } catch {
+      return null;
+    }
+  }
+
+  function renderSitePasswordsList(): void {
+    const state = options.state();
+    const origin = activeSiteOrigin(state);
+    const matching = origin ? cachedLogins.filter((l) => l.origin === origin) : [];
+    savePwTitleEl.textContent = "Saved passwords";
+    savePwCopyEl.textContent = origin ? displaySiteHost(origin) : "Current site";
+
+    if (matching.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "save-pw-site-empty";
+      empty.textContent = "No saved passwords for this site yet.";
+      savePwSiteListEl.replaceChildren(empty);
+      return;
+    }
+
+    savePwSiteListEl.replaceChildren(
+      ...matching.map((entry) => {
+        const li = document.createElement("li");
+        li.className = "save-pw-site-item";
+
+        const top = document.createElement("div");
+        top.className = "save-pw-site-top";
+        const nameEl = document.createElement("strong");
+        nameEl.textContent = entry.siteName || displaySiteHost(entry.origin);
+        const userEl = document.createElement("span");
+        userEl.className = "save-pw-site-user";
+        userEl.textContent = entry.username || entry.email;
+        top.append(nameEl, userEl);
+
+        const bottom = document.createElement("div");
+        bottom.className = "save-pw-site-bottom";
+        const emailEl = document.createElement("span");
+        emailEl.className = "save-pw-site-email";
+        emailEl.textContent = entry.email || entry.origin;
+
+        const pwWrap = document.createElement("div");
+        pwWrap.className = "save-pw-site-pw";
+        const pwCode = document.createElement("code");
+        pwCode.textContent = maskPasswordDots(entry.passwordLen);
+        let shown = false;
+        const eyeBtn = document.createElement("button");
+        eyeBtn.type = "button";
+        eyeBtn.className = "pw-eye-btn is-inline";
+        eyeBtn.setAttribute("aria-label", "Show password");
+        eyeBtn.setAttribute("aria-pressed", "false");
+        eyeBtn.innerHTML = EYE_OPEN_SVG;
+        eyeBtn.addEventListener("click", async () => {
+          if (shown) {
+            shown = false;
+            pwCode.textContent = maskPasswordDots(entry.passwordLen);
+            eyeBtn.innerHTML = EYE_OPEN_SVG;
+            eyeBtn.setAttribute("aria-pressed", "false");
+            return;
+          }
+          try {
+            const pw = await invoke<string>("reveal_login_password", { id: entry.id });
+            shown = true;
+            pwCode.textContent = pw;
+            eyeBtn.innerHTML = EYE_OFF_SVG;
+            eyeBtn.setAttribute("aria-pressed", "true");
+          } catch (err) {
+            options.showToast(String(err));
+          }
+        });
+        pwWrap.append(pwCode, eyeBtn);
+        bottom.append(emailEl, pwWrap);
+
+        const actions = document.createElement("div");
+        actions.className = "save-pw-site-actions";
+        const fillBtn = document.createElement("button");
+        fillBtn.type = "button";
+        fillBtn.className = "save-pw-btn is-primary is-sm";
+        fillBtn.textContent = "Autofill";
+        fillBtn.addEventListener("click", async () => {
+          try {
+            const filled = await invoke<boolean>("autofill_active_tab", { loginId: entry.id });
+            closeSitePasswordsPopover();
+            options.showToast(filled ? "Login autofilled" : "No password field found on this page");
+          } catch (err) {
+            options.showToast(String(err));
+          }
+        });
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "save-pw-btn is-sm";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await invoke("copy_login_password", { id: entry.id });
+            options.showToast("Password copied to clipboard");
+          } catch (err) {
+            options.showToast(String(err));
+          }
+        });
+        actions.append(copyBtn, fillBtn);
+
+        li.append(top, bottom, actions);
+        return li;
+      }),
+    );
+  }
+
+  function closeSitePasswordsPopover(): void {
+    if (!sitePasswordsPopoverOpen) return;
+    sitePasswordsPopoverOpen = false;
+    const state = options.state();
+    if (!state?.savePasswordPrompt) {
+      savePwPromptEl.hidden = true;
+    }
+    autofillBtn.classList.remove("is-active");
+    autofillBtn.setAttribute("aria-expanded", "false");
+    options.syncInput();
+  }
+
   function renderSavePasswordPrompt(prompt: PendingSavePasswordPrompt | null): boolean {
     const wasVisible = !savePwPromptEl.hidden;
-    if (!prompt) {
-      savePwPromptEl.hidden = true;
-      return wasVisible;
+    if (prompt) {
+      sitePasswordsPopoverOpen = false;
+      const key = `${prompt.tabId}\0${prompt.origin}\0${prompt.username}\0${prompt.email}\0${prompt.password}\0${prompt.isUpdate}`;
+      if (key !== lastRenderedSavePromptKey) {
+        lastRenderedSavePromptKey = key;
+        savePwTitleEl.textContent = prompt.isUpdate ? "Update password?" : "Save password?";
+        savePwCopyEl.textContent = prompt.siteName || displaySiteHost(prompt.origin);
+        savePwUsernameInput.value = prompt.username;
+        savePwEmailInput.value = prompt.email && prompt.email !== prompt.username ? prompt.email : "";
+        savePwEmailRow.hidden = !prompt.email || prompt.email === prompt.username;
+        savePwPasswordInput.value = prompt.password;
+        savePwPasswordInput.type = "password";
+        savePwEyeBtn.innerHTML = EYE_OPEN_SVG;
+        savePwEyeBtn.setAttribute("aria-pressed", "false");
+        savePwEyeBtn.setAttribute("aria-label", "Show password");
+        savePwConfirmBtn.textContent = prompt.isUpdate ? "Update" : "Save";
+      }
+      savePwFormEl.hidden = false;
+      savePwSiteBodyEl.hidden = true;
+      savePwPromptEl.hidden = false;
+      autofillBtn.classList.add("is-active");
+      autofillBtn.setAttribute("aria-expanded", "true");
+      requestAnimationFrame(() => positionPasswordModal());
+      positionPasswordModal();
+      return !wasVisible;
     }
-    savePwTitleEl.textContent = prompt.isUpdate ? "Update saved password?" : "Save password?";
-    savePwCopyEl.textContent = `${prompt.username} · ${prompt.origin}`;
-    savePwConfirmBtn.textContent = prompt.isUpdate ? "Update" : "Save";
-    savePwPromptEl.hidden = false;
-    return !wasVisible;
+
+    lastRenderedSavePromptKey = "";
+    if (sitePasswordsPopoverOpen) {
+      const state = options.state();
+      if (!state || !state.toolsVisible || state.activePage.kind !== "web" || state.privateMode) {
+        sitePasswordsPopoverOpen = false;
+        savePwPromptEl.hidden = true;
+        autofillBtn.classList.remove("is-active");
+        autofillBtn.setAttribute("aria-expanded", "false");
+        return wasVisible;
+      }
+      savePwFormEl.hidden = true;
+      savePwSiteBodyEl.hidden = false;
+      savePwPromptEl.hidden = false;
+      autofillBtn.classList.add("is-active");
+      autofillBtn.setAttribute("aria-expanded", "true");
+      renderSitePasswordsList();
+      requestAnimationFrame(() => positionPasswordModal());
+      positionPasswordModal();
+      return !wasVisible;
+    }
+
+    savePwPromptEl.hidden = true;
+    autofillBtn.classList.remove("is-active");
+    autofillBtn.setAttribute("aria-expanded", "false");
+    return wasVisible;
   }
 
   function renderAutofillTrigger(state: ShellSnapshot, editingAddress: boolean): void {
+    const hasPrompt = Boolean(state.savePasswordPrompt);
     const show =
       state.activePage.kind === "web" &&
       !state.privateMode &&
-      Boolean(state.hasSavedLoginForActiveSite) &&
-      !editingAddress;
+      (hasPrompt || Boolean(state.hasSavedLoginForActiveSite)) &&
+      (!editingAddress || hasPrompt);
     autofillBtn.hidden = !show;
+    autofillBtn.classList.toggle("is-active", hasPrompt || sitePasswordsPopoverOpen);
+    autofillBtn.setAttribute("aria-expanded", String(hasPrompt || sitePasswordsPopoverOpen));
+    if (!show && sitePasswordsPopoverOpen) {
+      sitePasswordsPopoverOpen = false;
+      savePwPromptEl.hidden = true;
+    }
   }
 
   function normalizeProcRoleGroup(role: string): Exclude<TmProcFilter, "all"> {
@@ -1499,17 +1777,39 @@ export function createPowerControls(options: PowerControlsOptions) {
     void options.patchPreferences({ translateEndpoint: translateEndpointInput.value.trim() });
   });
 
+  loginAddPwEyeBtn.addEventListener("click", () => {
+    const showing = loginPassInput.type === "text";
+    loginPassInput.type = showing ? "password" : "text";
+    loginAddPwEyeBtn.innerHTML = showing ? EYE_OPEN_SVG : EYE_OFF_SVG;
+    loginAddPwEyeBtn.setAttribute("aria-pressed", String(!showing));
+    loginAddPwEyeBtn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+  });
+
+  savePwEyeBtn.addEventListener("click", () => {
+    const showing = savePwPasswordInput.type === "text";
+    savePwPasswordInput.type = showing ? "password" : "text";
+    savePwEyeBtn.innerHTML = showing ? EYE_OPEN_SVG : EYE_OFF_SVG;
+    savePwEyeBtn.setAttribute("aria-pressed", String(!showing));
+    savePwEyeBtn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+  });
+
   addLoginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
       await invoke("save_login_credential", {
         origin: loginOriginInput.value.trim(),
         username: loginUserInput.value.trim(),
+        email: loginEmailInput.value.trim() || null,
+        siteName: null,
         password: loginPassInput.value,
       });
       loginOriginInput.value = "";
       loginUserInput.value = "";
+      loginEmailInput.value = "";
       loginPassInput.value = "";
+      loginPassInput.type = "password";
+      loginAddPwEyeBtn.innerHTML = EYE_OPEN_SVG;
+      loginAddPwEyeBtn.setAttribute("aria-pressed", "false");
       options.flashSettingsSaved("Login saved");
       void refreshSavedLogins();
     } catch (err) {
@@ -1518,26 +1818,102 @@ export function createPowerControls(options: PowerControlsOptions) {
   });
 
   autofillBtn.addEventListener("click", async () => {
+    const state = options.state();
+    if (!state || state.privateMode) return;
+    if (state.savePasswordPrompt) {
+      if (savePwPromptEl.hidden) {
+        savePwPromptEl.hidden = false;
+        positionPasswordModal();
+      } else {
+        savePwPromptEl.hidden = true;
+      }
+      options.syncInput();
+      return;
+    }
+    if (sitePasswordsPopoverOpen) {
+      closeSitePasswordsPopover();
+      return;
+    }
+    sitePasswordsPopoverOpen = true;
+    await refreshSavedLogins();
+    renderSavePasswordPrompt(null);
+    options.syncInput();
+  });
+
+  savePwFormEl.addEventListener("submit", async (event) => {
+    event.preventDefault();
     try {
-      const filled = await invoke<boolean>("autofill_active_tab");
-      options.showToast(filled ? "Login autofilled" : "No password field found on this page");
+      const next = await invoke<ShellSnapshot>("respond_save_password_prompt", {
+        save: true,
+        never: false,
+        username: savePwUsernameInput.value.trim() || null,
+        email: savePwEmailInput.value.trim() || null,
+        password: savePwPasswordInput.value || null,
+        siteName: null,
+      });
+      lastRenderedSavePromptKey = "";
+      options.render(next);
+      options.showToast("Password saved to Nimble Password Manager");
+      void refreshSavedLogins();
     } catch (err) {
       options.showToast(String(err));
     }
   });
 
-  savePwConfirmBtn.addEventListener("click", async () => {
-    const next = await invoke<ShellSnapshot>("respond_save_password_prompt", { save: true });
-    options.render(next);
-    options.showToast("Login saved to encrypted vault");
-    void refreshSavedLogins();
-  });
-  for (const btn of [savePwDismissBtn, savePwNeverBtn]) {
-    btn.addEventListener("click", async () => {
-      const next = await invoke<ShellSnapshot>("respond_save_password_prompt", { save: false });
+  savePwNeverBtn.addEventListener("click", async () => {
+    try {
+      const next = await invoke<ShellSnapshot>("respond_save_password_prompt", {
+        save: false,
+        never: true,
+        username: null,
+        email: null,
+        password: null,
+        siteName: null,
+      });
+      lastRenderedSavePromptKey = "";
       options.render(next);
-    });
-  }
+      options.showToast("Nimble won't ask to save passwords for this site");
+    } catch (err) {
+      options.showToast(String(err));
+    }
+  });
+
+  savePwDismissBtn.addEventListener("click", async () => {
+    if (sitePasswordsPopoverOpen && !options.state()?.savePasswordPrompt) {
+      closeSitePasswordsPopover();
+      return;
+    }
+    try {
+      const next = await invoke<ShellSnapshot>("respond_save_password_prompt", {
+        save: false,
+        never: false,
+        username: null,
+        email: null,
+        password: null,
+        siteName: null,
+      });
+      lastRenderedSavePromptKey = "";
+      options.render(next);
+    } catch (err) {
+      options.showToast(String(err));
+    }
+  });
+
+  savePwManagerBtn.addEventListener("click", async () => {
+    closeSitePasswordsPopover();
+    try {
+      const next = await invoke<ShellSnapshot>("open_settings_tab");
+      options.render(next);
+      selectSettingsCategory("passwords");
+      void refreshSavedLogins();
+    } catch (err) {
+      options.showToast(String(err));
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (!savePwPromptEl.hidden) positionPasswordModal();
+  });
 
   setDefaultBrowserBtn.addEventListener("click", async () => {
     setDefaultBrowserBtn.disabled = true;
@@ -1565,6 +1941,11 @@ export function createPowerControls(options: PowerControlsOptions) {
     resetArmed = false;
     window.clearTimeout(resetArmedTimer);
     resetAllSettingsBtn.textContent = "Reset to defaults";
+    const currentLayout = options.state()?.browserLayout ?? "nimble-floating";
+    if (currentLayout !== "nimble-floating" && options.onResetLayoutRestart) {
+      await options.onResetLayoutRestart();
+      return;
+    }
     try {
       const next = await invoke<ShellSnapshot>("reset_preferences_to_defaults");
       options.render(next);
@@ -1751,6 +2132,8 @@ export function createPowerControls(options: PowerControlsOptions) {
 
   return {
     savePwPromptEl,
+    isPasswordModalOpen: () => !savePwPromptEl.hidden,
+    closePasswordPopover: closeSitePasswordsPopover,
     isTaskManagerOpen: () => taskManagerDialog.open,
     isTranslateOpen: () => translateDialog.open,
     isRecordingShortcut: () => recordingShortcutId !== null,

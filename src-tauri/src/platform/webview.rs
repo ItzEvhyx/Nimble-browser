@@ -5,7 +5,59 @@
 use crate::ShellSnapshot;
 use crate::layout::{
     INITIAL_WINDOW_HEIGHT, INITIAL_WINDOW_WIDTH, LogicalRect, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    ViewportMetrics, physical_to_logical,
 };
+
+/// Computes the shell chrome zoom factor on Windows so 1080p/HiDPI Windows displays
+/// (which commonly default to 125% or 150% OS scaling, reducing a 1920x1080 display
+/// to 1536x864 or 1280x720 logical pixels) match Nimble's 1:1 Linux 1920x1080 layout.
+pub fn compute_windows_chrome_scale(monitor_physical_w: u32, scale_factor: f64) -> f64 {
+    if !scale_factor.is_finite() || scale_factor <= 1.01 || monitor_physical_w == 0 {
+        return 1.0;
+    }
+    let phys_w = f64::from(monitor_physical_w);
+    let logical_w = phys_w / scale_factor;
+    let target_logical_w = phys_w.min(1920.0);
+    if logical_w >= target_logical_w - 1.0 {
+        return 1.0;
+    }
+    (logical_w / target_logical_w).clamp(0.60, 1.0)
+}
+
+/// Converts a shell CSS-pixel rect into native Tauri logical coordinates when the
+/// chrome webview is zoomed by `chrome_scale` (1.0 on Linux/macOS, <= 1.0 on HiDPI Windows).
+pub fn scale_rect_for_window(rect: LogicalRect, chrome_scale: f64) -> LogicalRect {
+    if !chrome_scale.is_finite() || chrome_scale <= 0.0 || (chrome_scale - 1.0).abs() < 0.0001 {
+        return rect;
+    }
+    LogicalRect {
+        x: rect.x * chrome_scale,
+        y: rect.y * chrome_scale,
+        width: (rect.width * chrome_scale).max(1.0),
+        height: (rect.height * chrome_scale).max(1.0),
+    }
+}
+
+/// Converts physical window dimensions into the effective CSS viewport seen inside
+/// `shell-topbar` after applying `chrome_scale`.
+pub fn effective_shell_viewport(
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    chrome_scale: f64,
+) -> ViewportMetrics {
+    let logical = physical_to_logical(width, height, scale_factor);
+    let safe_chrome = if chrome_scale.is_finite() && chrome_scale > 0.0 {
+        chrome_scale
+    } else {
+        1.0
+    };
+    ViewportMetrics {
+        width: (logical.width / safe_chrome).max(1.0),
+        height: (logical.height / safe_chrome).max(1.0),
+        scale_factor: logical.scale_factor,
+    }
+}
 
 /// Compact top-strip height on Windows when ONLY the floating toolbar is open over
 /// a web page (tab strip 48px + toolbar 66..112px + shadow padding), keeping the
@@ -105,10 +157,32 @@ pub fn compute_non_linux_chrome_mode(
         || snapshot.qr_dialog.is_some()
         || snapshot.tab_ui.is_some()
         || snapshot.permission_prompt.is_some()
-        || snapshot.save_password_prompt.is_some();
+        || snapshot.save_password_prompt.is_some()
+        || snapshot.close_window_prompt.is_some();
 
     if has_full_overlay {
         return NonLinuxChromeMode::AboveFullViewport;
+    }
+
+    if snapshot.browser_layout.is_docked() && !snapshot.app_mode {
+        if suggestions_open {
+            if is_windows && !snapshot.preferences.vertical_tabs {
+                return NonLinuxChromeMode::AboveTopStrip {
+                    height: WINDOWS_SUGGESTIONS_STRIP_HEIGHT.min(vh).max(1.0),
+                };
+            }
+            return NonLinuxChromeMode::AboveFullViewport;
+        }
+        if snapshot.find_in_page.visible {
+            if is_windows && !snapshot.preferences.vertical_tabs {
+                let find_h = (snapshot.content_rect.y + 72.0).max(WINDOWS_FIND_BAR_STRIP_HEIGHT);
+                return NonLinuxChromeMode::AboveTopStrip {
+                    height: find_h.min(vh).max(1.0),
+                };
+            }
+            return NonLinuxChromeMode::AboveFullViewport;
+        }
+        return NonLinuxChromeMode::BelowContent;
     }
 
     if snapshot.tools_visible {
@@ -223,7 +297,7 @@ pub fn windows_vk_to_key_name(vk: u32) -> Option<&'static str> {
         0x28 => Some("Down"),
         0xBC => Some("comma"),
         0xBE => Some("period"),
-        0xBF => Some("slash"),
+        0xBF | 0x6F => Some("slash"),
         0xBB | 0x6B => Some("equal"),
         0xBD | 0x6D => Some("minus"),
         0xDB => Some("bracketleft"),
@@ -386,7 +460,8 @@ pub mod windows {
     use tauri::{AppHandle, Webview};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, ICoreWebView2_8,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        ICoreWebView2_8,
     };
     use webview2_com::{AcceleratorKeyPressedEventHandler, FocusChangedEventHandler};
     use windows::Win32::Foundation::HWND;
@@ -528,8 +603,15 @@ pub mod windows {
                         return Ok(());
                     }
                     let Some(key_name) = windows_vk_to_key_name(vk) else {
+                        crate::reset_non_linux_slash_tap(&app_keys, &win_keys);
                         return Ok(());
                     };
+                    if key_name == "slash" {
+                        let mut phys = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                        if args.PhysicalKeyStatus(&mut phys).is_ok() && phys.WasKeyDown.as_bool() {
+                            return Ok(());
+                        }
+                    }
                     let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
                     let shift = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
                     let alt = (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
@@ -759,6 +841,35 @@ mod tests {
         let desktop = compute_floating_window_size(2560.0, 1440.0);
         assert_eq!(desktop.width, INITIAL_WINDOW_WIDTH);
         assert_eq!(desktop.height, INITIAL_WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn windows_chrome_scale_normalizes_1080p_hidpi_to_1_to_1_linux_layout() {
+        // 1920x1080 @ 150% Windows DPI -> zoom = 1/1.5 -> exact 1920x1080 CSS chrome
+        let scale_150 = compute_windows_chrome_scale(1920, 1.5);
+        assert!((scale_150 - (2.0 / 3.0)).abs() < 1e-6);
+        let vp_150 = effective_shell_viewport(1920, 1080, 1.5, scale_150);
+        assert!((vp_150.width - 1920.0).abs() < 0.01);
+        assert!((vp_150.height - 1080.0).abs() < 0.01);
+
+        // 1920x1080 @ 125% Windows DPI -> zoom = 0.8 -> exact 1920x1080 CSS chrome
+        let scale_125 = compute_windows_chrome_scale(1920, 1.25);
+        assert!((scale_125 - 0.8).abs() < 1e-6);
+        let vp_125 = effective_shell_viewport(1920, 1080, 1.25, scale_125);
+        assert!((vp_125.width - 1920.0).abs() < 0.01);
+        assert!((vp_125.height - 1080.0).abs() < 0.01);
+
+        // 1920x1080 @ 100% and 4K @ 200% are already 1920x1080 logical -> 1.0
+        assert_eq!(compute_windows_chrome_scale(1920, 1.0), 1.0);
+        assert_eq!(compute_windows_chrome_scale(3840, 2.0), 1.0);
+        assert_eq!(compute_windows_chrome_scale(2560, 1.25), 1.0);
+
+        // Scaling a 48px CSS PAGE_TOP rect by 2/3 produces 32.0 logical px (= 48 physical px @ 1.5x)
+        let content = compute_content_rect(1920.0, 1080.0);
+        let win_rect = scale_rect_for_window(content, scale_150);
+        assert!((win_rect.y - 32.0).abs() < 1e-6);
+        assert!((win_rect.width - 1280.0).abs() < 1e-6);
+        assert!((win_rect.height - 688.0).abs() < 1e-6);
     }
 
     #[test]

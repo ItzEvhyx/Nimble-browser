@@ -72,20 +72,20 @@ use crate::inspector::{
 };
 use crate::layout::{
     ActiveOverlay, INITIAL_WINDOW_HEIGHT, INITIAL_WINDOW_WIDTH, LogicalRect, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH, ViewportMetrics, compute_content_rect, compute_find_bar_rect,
+    MIN_WINDOW_WIDTH, ViewportMetrics, compute_content_rect, compute_find_bar_rect_with_top,
     compute_panel_input_rect, compute_popup_rect, compute_sidebar_rect, compute_toolbar_input_rect,
-    compute_topbar_rect, physical_to_logical, toggle_overlay as compute_toggled_overlay,
+    compute_topbar_rect_for_layout, physical_to_logical, toggle_overlay as compute_toggled_overlay,
 };
 use crate::navigation::{
     ConnectionSecurity, SearchProvider, classify_url_security, parse_address_bar_input,
 };
 #[cfg(target_os = "linux")]
-use crate::navigation::{render_load_error_html, render_tls_error_html};
+use crate::navigation::{render_load_error_html_with_hosts, render_tls_error_html};
 use crate::passwords::{PasswordVault, PendingSavePasswordPrompt, SavedLoginSummary};
 use crate::pinned_projects::{PinnedProject, PinnedProjectStore};
 use crate::preferences::{
-    AppearanceMode, DEFAULT_ZOOM_PERCENT, DownloadBehavior, StartupPreference, UserPreferences,
-    UserPreferencesUpdate, ZoomAction, step_zoom, unique_download_path_excluding,
+    AppearanceMode, BrowserLayout, DEFAULT_ZOOM_PERCENT, DownloadBehavior, StartupPreference,
+    UserPreferences, UserPreferencesUpdate, ZoomAction, step_zoom, unique_download_path_excluding,
     zoom_level_from_percent,
 };
 use crate::qr::{QrDialogState, generate_qr_for_url, suggested_qr_filename};
@@ -412,7 +412,6 @@ fn handle_ctrl_scroll_zoom(
 
 #[cfg(target_os = "linux")]
 const SUPER_DOUBLE_TAP: Duration = Duration::from_millis(400);
-#[cfg(target_os = "linux")]
 const SLASH_DOUBLE_TAP: Duration = Duration::from_millis(350);
 
 #[cfg(target_os = "linux")]
@@ -536,12 +535,23 @@ enum FindAction {
     Close,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseWindowPrompt {
+    pub tab_count: usize,
+    pub active_downloads: usize,
+    pub is_private: bool,
+    pub restores_session: bool,
+    pub can_disable_prompt: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellSnapshot {
     pub revision: u64,
     pub private_mode: bool,
     pub app_mode: bool,
+    pub browser_layout: BrowserLayout,
     pub fullscreen: bool,
     pub block_third_party_cookies: bool,
     pub tools_visible: bool,
@@ -583,6 +593,7 @@ pub struct ShellSnapshot {
     pub site_permissions: Vec<SitePermissionsEntry>,
     pub permission_prompt: Option<PendingPermissionPrompt>,
     pub save_password_prompt: Option<PendingSavePasswordPrompt>,
+    pub close_window_prompt: Option<CloseWindowPrompt>,
     pub has_saved_login_for_active_site: bool,
     #[serde(skip)]
     tab_ui: Option<TabUi>,
@@ -754,6 +765,12 @@ struct ShellInner {
     inspector_state: Option<InspectorWindowState>,
     pending_permission_prompts: Vec<PendingPermissionPrompt>,
     pending_save_password_prompt: Option<PendingSavePasswordPrompt>,
+    pending_close_prompt: Option<CloseWindowPrompt>,
+    close_confirmed: bool,
+    #[allow(dead_code)]
+    last_slash_tap: Option<Instant>,
+    #[allow(dead_code)]
+    chrome_scale: f64,
 }
 
 struct BrowserState {
@@ -772,6 +789,7 @@ struct BrowserState {
     passwords: PasswordVault,
     bettermarks: BetterMarksStore,
     shortcut_recording: bool,
+    restart_in_progress: bool,
     cpu_sampler: CpuSampler,
     windows: HashMap<String, ShellInner>,
 }
@@ -931,6 +949,7 @@ struct ShellState {
     site_permissions_path: PathBuf,
     content_filters_dir: PathBuf,
     persist_session: bool,
+    effective_browser_layout: BrowserLayout,
     wallpaper_count: usize,
     browser: Mutex<BrowserState>,
 }
@@ -1400,17 +1419,43 @@ fn lower_non_linux_webview(webview: &Webview) {
     platform::webview::macos::lower_webview_to_bottom(webview);
 }
 
+#[cfg(not(target_os = "linux"))]
+fn resolve_windows_chrome_scale(window: &tauri::Window) -> f64 {
+    #[cfg(target_os = "windows")]
+    {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let monitor = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.primary_monitor().ok().flatten());
+        if let Some(mon) = monitor {
+            return platform::webview::compute_windows_chrome_scale(mon.size().width, scale);
+        }
+        1.0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        1.0
+    }
+}
+
 /// Synchronizes `shell-topbar` bounds, content WebView visibility/bounds (including split
 /// view), and exact native Win32/AppKit Z-order on Windows and macOS.
 #[cfg(not(target_os = "linux"))]
 fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     let state = app.state::<ShellState>();
-    let (snapshot, suggestions_open) = {
+    let (snapshot, suggestions_open, chrome_scale) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let Some(inner) = browser.windows.get(win) else {
             return;
         };
-        (inner.snapshot.clone(), inner.suggestions_open)
+        (
+            inner.snapshot.clone(),
+            inner.suggestions_open,
+            inner.chrome_scale,
+        )
     };
 
     let mode = platform::webview::compute_non_linux_chrome_mode(
@@ -1418,10 +1463,13 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
         suggestions_open,
         cfg!(target_os = "windows"),
     );
-    let chrome_rect = platform::webview::non_linux_chrome_bounds(
-        &snapshot,
-        suggestions_open,
-        cfg!(target_os = "windows"),
+    let chrome_rect = platform::webview::scale_rect_for_window(
+        platform::webview::non_linux_chrome_bounds(
+            &snapshot,
+            suggestions_open,
+            cfg!(target_os = "windows"),
+        ),
+        chrome_scale,
     );
 
     let topbar_label = topbar_label_for_window(win);
@@ -1448,7 +1496,8 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
         for (tab_id, rect) in &visible_web {
             let label = content_label(*tab_id);
             if let Some(view) = app.get_webview(&label) {
-                let _ = apply_webview_bounds(app, &label, *rect);
+                let scaled = platform::webview::scale_rect_for_window(*rect, chrome_scale);
+                let _ = apply_webview_bounds(app, &label, scaled);
                 let _ = view.show();
             }
         }
@@ -1498,6 +1547,15 @@ pub(crate) fn dismiss_tools_when_content_focused(app: &AppHandle, win: &str) {
         .is_some_and(|s| s.tools_visible || s.active_overlay.is_some());
     if should_dismiss {
         let _ = dismiss_tools_and_overlays(app, &state, win);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn reset_non_linux_slash_tap(app: &AppHandle, win: &str) {
+    let state = app.state::<ShellState>();
+    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+    if let Some(inner) = browser.windows.get_mut(win) {
+        inner.last_slash_tap = None;
     }
 }
 
@@ -1610,6 +1668,48 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
 
     if tab_ui_open {
         return false;
+    }
+
+    // Double-tap `/` without modifiers reveals floating browser controls & focuses the address bar
+    // from any focused content webpage (matching Linux GTK's `//` shortcut behavior).
+    if !ctrl_held && !shift_held && !alt_held && !super_held && key_str == "slash" {
+        let should_focus = {
+            let mut browser = state.browser.lock().expect("shell state lock poisoned");
+            if let Some(inner) = browser.windows.get_mut(win) {
+                if !inner.snapshot.tools_visible {
+                    if inner
+                        .last_slash_tap
+                        .take()
+                        .is_some_and(|tap| tap.elapsed() <= SLASH_DOUBLE_TAP)
+                    {
+                        true
+                    } else {
+                        inner.last_slash_tap = Some(Instant::now());
+                        false
+                    }
+                } else {
+                    inner.last_slash_tap = None;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_focus {
+            let app_h = app.clone();
+            let w = win.to_string();
+            tauri::async_runtime::spawn(async move {
+                focus_address_bar(&app_h, &w);
+            });
+            return true;
+        }
+        return false;
+    }
+    {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        if let Some(inner) = browser.windows.get_mut(win) {
+            inner.last_slash_tap = None;
+        }
     }
 
     // Back / Forward navigation (Alt+Left/Right on Windows, Cmd+[/] on macOS)
@@ -3339,14 +3439,41 @@ fn recompute_layout_and_visibility(
     let active_overlay = inner.snapshot.active_overlay;
     let sidebar_open = active_overlay == Some(ActiveOverlay::Sidebar);
     let active_popup = active_overlay.filter(|o| o.is_toolbar_popup());
-    let tools_visible = inner.tools_requested || active_overlay.is_some();
+    let layout = inner.snapshot.browser_layout;
+    let app_mode = inner.snapshot.app_mode;
+    let is_docked = layout.is_docked() && !app_mode;
+    let tab_count = inner.snapshot.tabs.len();
     let vw = inner.snapshot.viewport.width;
     let vh = inner.snapshot.viewport.height;
     let fullscreen = inner.snapshot.fullscreen;
-    let next_topbar = compute_topbar_rect(vw, vh, tools_visible);
-    let base_content =
-        tab_layout::content_rect_for_state(vw, vh, preferences.vertical_tabs, fullscreen);
-    let y_shift = if fullscreen { layout::PAGE_TOP } else { 0.0 };
+    let tools_visible =
+        (is_docked && !fullscreen) || inner.tools_requested || active_overlay.is_some();
+    let next_topbar = compute_topbar_rect_for_layout(
+        vw,
+        vh,
+        layout,
+        preferences.vertical_tabs,
+        tab_count,
+        tools_visible,
+        app_mode,
+    );
+    let base_content = tab_layout::content_rect_for_layout(
+        vw,
+        vh,
+        layout,
+        preferences.vertical_tabs,
+        tab_count,
+        fullscreen,
+        app_mode,
+    );
+    let target_panel_top = layout::panel_top_for_layout(
+        layout,
+        preferences.vertical_tabs,
+        tab_count,
+        fullscreen,
+        app_mode,
+    );
+    let y_shift = 128.0 - target_panel_top;
     let place_above_content = |rect: LogicalRect| LogicalRect {
         x: base_content.x + rect.x,
         y: (rect.y - y_shift).max(0.0),
@@ -3617,6 +3744,9 @@ fn recompute_layout_and_visibility(
         None
     };
 
+    let prev_close_prompt_visible = inner.snapshot.close_window_prompt.is_some();
+    inner.snapshot.close_window_prompt = inner.pending_close_prompt.clone();
+
     if sidebar_open {
         inner.snapshot.sidebar_surface_visible = true;
     }
@@ -3629,6 +3759,7 @@ fn recompute_layout_and_visibility(
     let next_qr_visible = inner.snapshot.qr_dialog.is_some();
     let next_prompt_visible = inner.snapshot.permission_prompt.is_some();
     let next_save_pw_visible = inner.snapshot.save_password_prompt.is_some();
+    let next_close_prompt_visible = inner.snapshot.close_window_prompt.is_some();
     let next_active_unloaded = inner
         .snapshot
         .tabs
@@ -3644,6 +3775,7 @@ fn recompute_layout_and_visibility(
         || prev_qr_visible != next_qr_visible
         || prev_prompt_visible != next_prompt_visible
         || prev_save_pw_visible != next_save_pw_visible
+        || prev_close_prompt_visible != next_close_prompt_visible
         || chrome_bounds_changed
         || content_bounds_changed
         || orientation_changed
@@ -4608,10 +4740,12 @@ fn nimble_spell_and_a11y_user_script(
     if (document.getElementById("__nimble-spell-style")) return;
     var st = document.createElement("style");
     st.id = "__nimble-spell-style";
+    var waveSvg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3' viewBox='0 0 6 3'%3E%3Cpath d='M0 2.2 Q 1.5 0.2 3 2.2 T 6 2.2' fill='none' stroke='%23ef4444' stroke-width='1.15' stroke-linecap='round'/%3E%3C/svg%3E";
     st.textContent =
-      "::highlight(nimble-spelling) {{ text-decoration: wavy underline #ef4444; text-decoration-thickness: 1.5px; text-underline-offset: 2px; }}\n" +
-      ".__nimble-spell-mirror {{ position: fixed; pointer-events: none; z-index: 2147483640; overflow: hidden; color: transparent !important; background: transparent !important; border-color: transparent !important; box-sizing: border-box; }}\n" +
-      ".__nimble-spell-mirror .__nimble-bad {{ color: transparent !important; text-decoration: wavy underline #ef4444; text-decoration-thickness: 1.5px; text-underline-offset: 2px; }}";
+      "::highlight(nimble-spelling) {{ text-decoration: underline wavy #ef4444; text-decoration-thickness: 1.4px; text-underline-offset: 1px; text-decoration-skip-ink: none; }}\n" +
+      ".__nimble-spell-mirror {{ position: fixed; pointer-events: none; z-index: 2147483640; overflow: hidden; color: transparent !important; background: transparent !important; border-color: transparent !important; box-sizing: border-box; margin: 0 !important; }}\n" +
+      ".__nimble-spell-mirror .__nimble-spell-inner {{ display: inline-block; min-width: 100%; color: transparent !important; will-change: transform; }}\n" +
+      ".__nimble-spell-mirror .__nimble-bad {{ color: transparent !important; text-decoration: none !important; background-image: url(\"" + waveSvg + "\"); background-repeat: repeat-x; background-position: 0 100%; background-size: 6px 3px; padding-bottom: 1px; }}";
     (document.head || document.documentElement).appendChild(st);
   }}
   ensureSpellStyle();
@@ -4649,6 +4783,35 @@ fn nimble_spell_and_a11y_user_script(
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }}
 
+  function syncMirrorPosition() {{
+    if (!mirrorEl || !activeCheckEl || document.activeElement !== activeCheckEl) return;
+    var rect = activeCheckEl.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) {{
+      mirrorEl.style.visibility = "hidden";
+      return;
+    }}
+    var cs = window.getComputedStyle(activeCheckEl);
+    var isTextarea = activeCheckEl.tagName === "TEXTAREA";
+    var bl = parseFloat(cs.borderLeftWidth) || 0;
+    var br = parseFloat(cs.borderRightWidth) || 0;
+    var bt = parseFloat(cs.borderTopWidth) || 0;
+    var bb = parseFloat(cs.borderBottomWidth) || 0;
+    mirrorEl.style.visibility = "visible";
+    mirrorEl.style.left = rect.left + "px";
+    mirrorEl.style.top = rect.top + "px";
+    mirrorEl.style.width = (isTextarea ? (activeCheckEl.clientWidth + bl + br) : rect.width) + "px";
+    mirrorEl.style.height = (isTextarea ? (activeCheckEl.clientHeight + bt + bb) : rect.height) + "px";
+    if (isTextarea) {{
+      mirrorEl.scrollTop = activeCheckEl.scrollTop;
+      mirrorEl.scrollLeft = activeCheckEl.scrollLeft;
+    }} else {{
+      var inner = mirrorEl.firstElementChild;
+      if (inner) {{
+        inner.style.transform = "translate3d(" + (-activeCheckEl.scrollLeft) + "px, 0, 0)";
+      }}
+    }}
+  }}
+
   function renderInputMirror(el, badSet) {{
     if (!badSet.size || !document.body || document.activeElement !== el) {{
       if (mirrorEl && mirrorEl.parentNode) mirrorEl.parentNode.removeChild(mirrorEl);
@@ -4658,34 +4821,60 @@ fn nimble_spell_and_a11y_user_script(
     var rect = el.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
     var cs = window.getComputedStyle(el);
+    var isTextarea = el.tagName === "TEXTAREA";
     if (!mirrorEl) {{
       mirrorEl = document.createElement("div");
       mirrorEl.className = "__nimble-spell-mirror";
       document.body.appendChild(mirrorEl);
     }}
     var s = mirrorEl.style;
+    var bl = parseFloat(cs.borderLeftWidth) || 0;
+    var br = parseFloat(cs.borderRightWidth) || 0;
+    var bt = parseFloat(cs.borderTopWidth) || 0;
+    var bb = parseFloat(cs.borderBottomWidth) || 0;
     s.left = rect.left + "px";
     s.top = rect.top + "px";
-    s.width = rect.width + "px";
-    s.height = rect.height + "px";
-    s.font = cs.font;
+    s.width = (isTextarea ? (el.clientWidth + bl + br) : rect.width) + "px";
+    s.height = (isTextarea ? (el.clientHeight + bt + bb) : rect.height) + "px";
     s.fontFamily = cs.fontFamily;
     s.fontSize = cs.fontSize;
     s.fontWeight = cs.fontWeight;
     s.fontStyle = cs.fontStyle;
+    s.fontVariant = cs.fontVariant;
+    s.fontStretch = cs.fontStretch;
     s.letterSpacing = cs.letterSpacing;
-    s.lineHeight = cs.lineHeight;
+    s.wordSpacing = cs.wordSpacing;
+    s.tabSize = cs.tabSize;
+    s.textTransform = cs.textTransform;
     s.textAlign = cs.textAlign;
     s.textIndent = cs.textIndent;
+    s.direction = cs.direction;
     s.paddingTop = cs.paddingTop;
     s.paddingRight = cs.paddingRight;
     s.paddingBottom = cs.paddingBottom;
     s.paddingLeft = cs.paddingLeft;
-    s.borderWidth = cs.borderWidth;
+    s.borderTopWidth = cs.borderTopWidth;
+    s.borderRightWidth = cs.borderRightWidth;
+    s.borderBottomWidth = cs.borderBottomWidth;
+    s.borderLeftWidth = cs.borderLeftWidth;
     s.borderStyle = "solid";
-    s.whiteSpace = el.tagName === "TEXTAREA" ? "pre-wrap" : "pre";
-    s.wordWrap = el.tagName === "TEXTAREA" ? "break-word" : "normal";
-    s.overflowWrap = cs.overflowWrap;
+    if (isTextarea) {{
+      s.display = "block";
+      s.alignItems = "";
+      s.lineHeight = cs.lineHeight;
+      s.whiteSpace = "pre-wrap";
+      s.wordWrap = "break-word";
+      s.overflowWrap = cs.overflowWrap || "break-word";
+      s.wordBreak = cs.wordBreak;
+    }} else {{
+      s.display = "flex";
+      s.alignItems = "center";
+      s.lineHeight = "normal";
+      s.whiteSpace = "pre";
+      s.wordWrap = "normal";
+      s.overflowWrap = "normal";
+      s.wordBreak = "normal";
+    }}
 
     var val = el.value || "";
     var html = "";
@@ -4703,10 +4892,18 @@ fn nimble_spell_and_a11y_user_script(
       last = m.index + w.length;
     }}
     html += escapeHtml(val.slice(last));
-    if (el.tagName === "TEXTAREA") html += "\n";
-    mirrorEl.innerHTML = html;
-    mirrorEl.scrollTop = el.scrollTop;
-    mirrorEl.scrollLeft = el.scrollLeft;
+    if (isTextarea) {{
+      html += "\n";
+      mirrorEl.innerHTML = html;
+      mirrorEl.scrollTop = el.scrollTop;
+      mirrorEl.scrollLeft = el.scrollLeft;
+    }} else {{
+      mirrorEl.innerHTML = '<span class="__nimble-spell-inner">' + html + "</span>";
+      var inner = mirrorEl.firstElementChild;
+      if (inner) {{
+        inner.style.transform = "translate3d(" + (-el.scrollLeft) + "px, 0, 0)";
+      }}
+    }}
   }}
 
   function applyHighlightsToEditable(el, badWords) {{
@@ -4902,11 +5099,11 @@ fn nimble_spell_and_a11y_user_script(
     if (mirrorEl && mirrorEl.parentNode) mirrorEl.parentNode.removeChild(mirrorEl);
     mirrorEl = null;
   }}, true);
-  document.addEventListener("scroll", function(ev) {{
-    if (mirrorEl && activeCheckEl && ev.target === activeCheckEl) {{
-      mirrorEl.scrollTop = activeCheckEl.scrollTop;
-      mirrorEl.scrollLeft = activeCheckEl.scrollLeft;
-    }}
+  document.addEventListener("scroll", function() {{
+    syncMirrorPosition();
+  }}, true);
+  window.addEventListener("resize", function() {{
+    syncMirrorPosition();
   }}, true);
   document.addEventListener("mousedown", function(ev) {{
     if (ev.button === 2) captureContextTarget(ev);
@@ -5198,35 +5395,112 @@ fn nimble_auth_user_script() -> webkit2gtk::UserScript {
   window.__nimbleAuthHooked = true;
   var lastKey = "";
   var lastTs = 0;
-  function findUsername(scope, pwInput) {
+  var STORAGE_KEY = "__nimbleLastLoginIdentity";
+
+  function isEmailStr(v) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+  }
+  function isVisibleInput(el) {
+    if (!el || el.disabled) return false;
+    var t = (el.type || "text").toLowerCase();
+    return t !== "hidden" && t !== "submit" && t !== "button" && t !== "checkbox" && t !== "radio" && t !== "password" && t !== "search";
+  }
+  function rememberIdentity(username, email) {
+    try {
+      if (username || email) {
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ username: username || "", email: email || "" }));
+      }
+    } catch (_) {}
+  }
+  function loadRememberedIdentity() {
+    try {
+      var raw = sessionStorage.getItem(STORAGE_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch (_) {}
+    return { username: "", email: "" };
+  }
+  function collectIdentity(scope, pwInput) {
     var root = scope || document;
-    var userInput = root.querySelector('input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="mail" i], input[id*="user" i], input[id*="mail" i], input[type="text"]');
-    if (userInput && userInput !== pwInput && userInput.value && userInput.value.trim()) {
-      return userInput.value.trim();
+    var username = "";
+    var email = "";
+
+    var emailEl = root.querySelector('input[type="email"], input[autocomplete="email"], input[name*="email" i], input[id*="email" i], input[name*="mail" i]');
+    if (emailEl && isVisibleInput(emailEl) && emailEl.value && emailEl.value.trim()) {
+      email = emailEl.value.trim();
     }
-    var inputs = root.querySelectorAll("input");
-    for (var i = 0; i < inputs.length; i++) {
-      var el = inputs[i];
-      if (el !== pwInput && el.type !== "hidden" && el.type !== "submit" && el.type !== "checkbox" && el.type !== "radio" && el.type !== "password" && el.value && el.value.trim()) {
-        return el.value.trim();
+
+    var userEl = root.querySelector('input[autocomplete="username"], input[name*="user" i], input[name*="login" i], input[id*="user" i], input[id*="login" i]');
+    if (userEl && userEl !== pwInput && isVisibleInput(userEl) && userEl.value && userEl.value.trim()) {
+      var uv = userEl.value.trim();
+      if (isEmailStr(uv) && !email) {
+        email = uv;
+      } else {
+        username = uv;
       }
     }
-    return "";
+
+    if (!username && !email) {
+      var inputs = root.querySelectorAll("input");
+      for (var i = 0; i < inputs.length; i++) {
+        var el = inputs[i];
+        if (el !== pwInput && isVisibleInput(el) && el.value && el.value.trim()) {
+          var v = el.value.trim();
+          if (isEmailStr(v)) {
+            if (!email) email = v;
+          } else if (!username) {
+            username = v;
+          }
+        }
+      }
+    }
+
+    if (!username && !email && root !== document) {
+      return collectIdentity(document, pwInput);
+    }
+    if (!username && !email) {
+      var saved = loadRememberedIdentity();
+      username = saved.username || "";
+      email = saved.email || "";
+    }
+    if (!username && email) {
+      username = email;
+    }
+    return { username: username, email: email };
   }
+
+  document.addEventListener("change", function(ev) {
+    var t = ev.target;
+    if (!t || t.tagName !== "INPUT" || !isVisibleInput(t) || !t.value) return;
+    var v = t.value.trim();
+    if (!v || v.length > 160) return;
+    var hint = ((t.type || "") + " " + (t.name || "") + " " + (t.id || "") + " " + (t.autocomplete || "")).toLowerCase();
+    if (isEmailStr(v) || hint.indexOf("mail") !== -1) {
+      var prev = loadRememberedIdentity();
+      rememberIdentity(prev.username, v);
+    } else if (hint.indexOf("user") !== -1 || hint.indexOf("login") !== -1 || hint.indexOf("account") !== -1) {
+      var prev2 = loadRememberedIdentity();
+      rememberIdentity(v, prev2.email);
+    }
+  }, true);
+
   function report(scope, pwInput) {
     try {
       if (!pwInput || !pwInput.value) return;
-      var username = findUsername(scope, pwInput) || findUsername(document, pwInput);
-      if (!username) return;
-      var key = username + "\0" + pwInput.value;
+      var id = collectIdentity(scope, pwInput);
+      if (!id.username && !id.email) return;
+      rememberIdentity(id.username, id.email);
+      var key = id.username + "\0" + id.email + "\0" + pwInput.value;
       var now = Date.now();
       if (key === lastKey && now - lastTs < 2500) return;
       lastKey = key;
       lastTs = now;
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleAuth) {
         window.webkit.messageHandlers.nimbleAuth.postMessage(JSON.stringify({
-          username: username,
-          password: pwInput.value
+          username: id.username,
+          email: id.email,
+          password: pwInput.value,
+          url: window.location.href || "",
+          siteName: ""
         }));
       }
     } catch (_) {}
@@ -5294,9 +5568,17 @@ fn create_tab_user_content_manager(
             };
             let raw = val.to_string();
             #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
             struct CapturedCred {
+                #[serde(default)]
                 username: String,
+                #[serde(default)]
+                email: String,
                 password: String,
+                #[serde(default)]
+                url: String,
+                #[serde(default)]
+                site_name: String,
             }
             let Ok(cred) = serde_json::from_str::<CapturedCred>(&raw) else {
                 return;
@@ -5307,26 +5589,41 @@ fn create_tab_user_content_manager(
                 if browser.profile_for(&win_auth).ok().flatten().is_some() {
                     None
                 } else {
-                    let page_url = browser
-                        .windows
-                        .get(&win_auth)
-                        .filter(|inner| inner.snapshot.active_tab == id)
-                        .map(|inner| inner.snapshot.navigation.url.clone())
-                        .unwrap_or_default();
+                    let page_url = if !cred.url.trim().is_empty() {
+                        cred.url.clone()
+                    } else {
+                        browser
+                            .windows
+                            .get(&win_auth)
+                            .filter(|inner| inner.snapshot.active_tab == id)
+                            .map(|inner| inner.snapshot.navigation.url.clone())
+                            .unwrap_or_default()
+                    };
                     if let Some(origin) = site_origin(&page_url)
+                        && !browser.passwords.is_never_save(&origin)
                         && !browser.passwords.has_exact_credential(
                             &origin,
                             &cred.username,
+                            &cred.email,
                             &cred.password,
                         )
                     {
-                        let is_update = browser
-                            .passwords
-                            .has_username_for_origin(&origin, &cred.username);
+                        let is_update = browser.passwords.has_username_for_origin(
+                            &origin,
+                            &cred.username,
+                            &cred.email,
+                        );
+                        let site_name = passwords::format_site_name(
+                            &origin,
+                            (!cred.site_name.trim().is_empty()).then_some(cred.site_name.as_str()),
+                        );
                         Some(PendingSavePasswordPrompt {
                             tab_id: id,
+                            site_name,
+                            url: page_url,
                             origin,
                             username: cred.username,
+                            email: cred.email,
                             password: cred.password,
                             is_update,
                         })
@@ -5338,6 +5635,8 @@ fn create_tab_user_content_manager(
             if let Some(prompt) = prompt_opt {
                 let _ = sync_shell_after_mutation(&app_auth, &state, &win_auth, |inner| {
                     inner.pending_save_password_prompt = Some(prompt);
+                    inner.tools_requested = true;
+                    inner.snapshot.active_overlay = None;
                 });
             }
         });
@@ -6742,10 +7041,14 @@ fn handle_inspector_open_or_attach(
             .inspector_state
             .filter(|s| s.tab_id == tab_id)
             .and_then(|s| s.responsive);
-        let base_content = tab_layout::content_rect(
+        let base_content = tab_layout::content_rect_for_layout(
             inner.snapshot.viewport.width,
             inner.snapshot.viewport.height,
+            inner.snapshot.browser_layout,
             vertical_tabs,
+            inner.snapshot.tabs.len(),
+            inner.snapshot.fullscreen,
+            inner.snapshot.app_mode,
         );
         let can_dock = want_dock
             && can_dock_in_content(base_content, inner.snapshot.visible_split().is_some());
@@ -7497,7 +7800,32 @@ fn attach_webkit_content_signals_on_view(
                 navigation.error_summary = Some(detail.clone());
             });
 
-            let html = render_load_error_html(failing_uri, &detail);
+            let (extra_hosts, dark_theme): (Vec<String>, bool) = {
+                let state = app_h.state::<ShellState>();
+                let browser = state.browser.lock().expect("shell state lock poisoned");
+                let mut hosts = Vec::new();
+                for entry in browser.history.entries().iter().take(120) {
+                    if let Some(h) = host_from_url(&entry.url) {
+                        hosts.push(h);
+                    }
+                }
+                for site in &browser.quick_sites_store.sites {
+                    if let Some(h) = host_from_url(&site.url) {
+                        hosts.push(h);
+                    }
+                }
+                let is_private = browser
+                    .windows
+                    .get(&w)
+                    .is_some_and(|win| win.snapshot.private_mode);
+                let is_dark = matches!(
+                    effective_window_appearance(browser.preferences.appearance, is_private),
+                    AppearanceMode::Dark
+                );
+                (hosts, is_dark)
+            };
+            let html =
+                render_load_error_html_with_hosts(failing_uri, &detail, &extra_hosts, dark_theme);
             view.load_alternate_html(&html, failing_uri, None);
             true
         });
@@ -7869,9 +8197,22 @@ fn attach_webkit_content_signals_on_view(
                 .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(15));
             last_crash.set(Some(now));
             if recent_crash {
-                let html = render_load_error_html(
+                let dark_theme = {
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    let is_private = browser
+                        .windows
+                        .get(&w)
+                        .is_some_and(|win| win.snapshot.private_mode);
+                    matches!(
+                        effective_window_appearance(browser.preferences.appearance, is_private),
+                        AppearanceMode::Dark
+                    )
+                };
+                let html = render_load_error_html_with_hosts(
                     url.as_str(),
                     "This page's renderer process exited unexpectedly.",
+                    &[],
+                    dark_theme,
                 );
                 view.load_alternate_html(&html, url.as_str(), None);
             } else {
@@ -8254,11 +8595,21 @@ fn create_content_with_session(
             builder = builder.accept_first_mouse(true);
         }
 
+        let chrome_scale = {
+            let state = app.state::<ShellState>();
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            browser
+                .windows
+                .get(win)
+                .map(|inner| inner.chrome_scale)
+                .unwrap_or(1.0)
+        };
+        let win_bounds = platform::webview::scale_rect_for_window(bounds, chrome_scale);
         let view = window
             .add_child(
                 builder,
-                LogicalPosition::new(bounds.x, bounds.y),
-                LogicalSize::new(bounds.width, bounds.height),
+                LogicalPosition::new(win_bounds.x, win_bounds.y),
+                LogicalSize::new(win_bounds.width, win_bounds.height),
             )
             .map_err(|error| format!("failed to create tab: {error}"))?;
 
@@ -8793,7 +9144,9 @@ fn attach_browser_window_chrome(
         let _ = window.set_icon(icon.clone());
     }
 
-    if let Some(side) = side {
+    if cfg!(target_os = "linux")
+        && let Some(side) = side
+    {
         apply_window_side_placement(window, side);
     }
 
@@ -8823,9 +9176,14 @@ fn attach_browser_window_chrome(
         .transparent(true)
         .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)));
 
+    #[cfg(not(target_os = "linux"))]
+    let initial_chrome_scale = resolve_windows_chrome_scale(window);
+    #[cfg(target_os = "linux")]
+    let initial_chrome_scale = 1.0;
+
     let chrome_surface = {
         let state = app.state::<ShellState>();
-        state
+        let raw = state
             .snapshot_for(win)
             .map(|s| chrome_surface_bounds(&s))
             .unwrap_or(LogicalRect {
@@ -8833,7 +9191,16 @@ fn attach_browser_window_chrome(
                 y: 0.0,
                 width: initial_viewport.width,
                 height: initial_viewport.height,
-            })
+            });
+        #[cfg(not(target_os = "linux"))]
+        {
+            platform::webview::scale_rect_for_window(raw, initial_chrome_scale)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = initial_chrome_scale;
+            raw
+        }
     };
 
     let topbar = window
@@ -8843,6 +9210,13 @@ fn attach_browser_window_chrome(
             LogicalSize::new(chrome_surface.width, chrome_surface.height),
         )
         .map_err(|err| format!("failed to attach shell webview `{topbar_label}`: {err}"))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        if (initial_chrome_scale - 1.0).abs() > 0.0001 {
+            let _ = topbar.set_zoom(initial_chrome_scale);
+        }
+    }
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -8896,8 +9270,88 @@ fn attach_browser_window_chrome(
     let app_handle_for_events = app.clone();
     let win_for_events = win.to_string();
     window.on_window_event(move |event| {
-        if matches!(event, WindowEvent::CloseRequested { .. }) {
+        if let WindowEvent::CloseRequested { api, .. } = event {
             let state = app_handle_for_events.state::<ShellState>();
+            let prompt_needed = {
+                let browser = state.browser.lock().expect("shell state lock poisoned");
+                if let Some(inner) = browser.windows.get(&win_for_events) {
+                    if inner.close_confirmed {
+                        None
+                    } else {
+                        let tab_count = inner.snapshot.tabs.len();
+                        let is_private = inner.private_session_id.is_some();
+                        let has_non_empty_tab =
+                            inner.snapshot.tabs.iter().any(|t| t.page_kind != "new-tab");
+                        let regular_windows = browser
+                            .windows
+                            .values()
+                            .filter(|w| w.private_session_id.is_none())
+                            .count();
+                        let active_downloads = if !is_private && regular_windows <= 1 {
+                            browser
+                                .downloads
+                                .items()
+                                .iter()
+                                .filter(|d| d.status == downloads::DownloadStatus::InProgress)
+                                .count()
+                        } else if is_private {
+                            browser
+                                .private_session
+                                .as_ref()
+                                .map(|s| {
+                                    s.downloads
+                                        .items()
+                                        .iter()
+                                        .filter(|d| {
+                                            d.status == downloads::DownloadStatus::InProgress
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let prefs = browser.preferences_for(&win_for_events);
+                        let should_confirm = active_downloads > 0
+                            || (is_private && (tab_count > 1 || has_non_empty_tab))
+                            || (prefs.confirm_close_multiple_tabs && tab_count > 1);
+                        if should_confirm {
+                            Some(CloseWindowPrompt {
+                                tab_count,
+                                active_downloads,
+                                is_private,
+                                restores_session: !is_private
+                                    && matches!(
+                                        prefs.startup,
+                                        preferences::StartupPreference::RestoreSession
+                                    ),
+                                can_disable_prompt: !is_private && active_downloads == 0,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(prompt) = prompt_needed {
+                api.prevent_close();
+                let app_h = app_handle_for_events.clone();
+                let w = win_for_events.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_h.state::<ShellState>();
+                    let _ = sync_shell_after_mutation(&app_h, &st, &w, |inner| {
+                        inner.pending_close_prompt = Some(prompt);
+                    });
+                    if let Some(topbar) = app_h.get_webview(&topbar_label_for_window(&w)) {
+                        let _ = topbar.set_focus();
+                    }
+                });
+                return;
+            }
+
             if is_primary_browser_window(&win_for_events) {
                 persist_session_if_enabled(&state);
                 #[cfg(target_os = "linux")]
@@ -8918,34 +9372,106 @@ fn attach_browser_window_chrome(
         }
         #[cfg(not(target_os = "linux"))]
         match event {
-            WindowEvent::Resized(size) => update_shell_viewport(
-                &app_handle_for_events,
-                &win_for_events,
-                physical_to_logical(
-                    size.width,
-                    size.height,
-                    window_for_events.scale_factor().unwrap_or(1.0),
-                ),
-            ),
+            WindowEvent::Resized(size) => {
+                let scale = window_for_events.scale_factor().unwrap_or(1.0);
+                let chrome_scale = resolve_windows_chrome_scale(&window_for_events);
+                let changed_scale = {
+                    let state = app_handle_for_events.state::<ShellState>();
+                    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                    if let Some(inner) = browser.windows.get_mut(&win_for_events) {
+                        let diff = (inner.chrome_scale - chrome_scale).abs() > 0.0001;
+                        inner.chrome_scale = chrome_scale;
+                        diff
+                    } else {
+                        false
+                    }
+                };
+                if changed_scale
+                    && let Some(tb) =
+                        app_handle_for_events.get_webview(&topbar_label_for_window(&win_for_events))
+                {
+                    let _ = tb.set_zoom(chrome_scale);
+                }
+                update_shell_viewport(
+                    &app_handle_for_events,
+                    &win_for_events,
+                    platform::webview::effective_shell_viewport(
+                        size.width,
+                        size.height,
+                        scale,
+                        chrome_scale,
+                    ),
+                );
+            }
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 new_inner_size,
                 ..
-            } => update_shell_viewport(
-                &app_handle_for_events,
-                &win_for_events,
-                physical_to_logical(new_inner_size.width, new_inner_size.height, *scale_factor),
-            ),
+            } => {
+                let chrome_scale = {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let monitor = window_for_events
+                            .current_monitor()
+                            .ok()
+                            .flatten()
+                            .or_else(|| window_for_events.primary_monitor().ok().flatten());
+                        monitor
+                            .map(|mon| {
+                                platform::webview::compute_windows_chrome_scale(
+                                    mon.size().width,
+                                    *scale_factor,
+                                )
+                            })
+                            .unwrap_or(1.0)
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        1.0
+                    }
+                };
+                {
+                    let state = app_handle_for_events.state::<ShellState>();
+                    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                    if let Some(inner) = browser.windows.get_mut(&win_for_events) {
+                        inner.chrome_scale = chrome_scale;
+                    }
+                }
+                if let Some(tb) =
+                    app_handle_for_events.get_webview(&topbar_label_for_window(&win_for_events))
+                {
+                    let _ = tb.set_zoom(chrome_scale);
+                }
+                update_shell_viewport(
+                    &app_handle_for_events,
+                    &win_for_events,
+                    platform::webview::effective_shell_viewport(
+                        new_inner_size.width,
+                        new_inner_size.height,
+                        *scale_factor,
+                        chrome_scale,
+                    ),
+                );
+            }
             _ => {}
         }
     });
 
     if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+        #[cfg(not(target_os = "linux"))]
+        let metrics = platform::webview::effective_shell_viewport(
+            size.width,
+            size.height,
+            scale,
+            initial_chrome_scale,
+        );
+        #[cfg(target_os = "linux")]
         let metrics = physical_to_logical(size.width, size.height, scale);
         let state = app.state::<ShellState>();
         let snapshot = {
             let mut browser = state.browser.lock().expect("shell state lock poisoned");
             if let Some(inner) = browser.windows.get_mut(win) {
+                inner.chrome_scale = initial_chrome_scale;
                 inner.snapshot.viewport = metrics;
             }
             recompute_window_in_browser(&mut browser, win, &state.home_url).map(|(snap, _)| snap)
@@ -9086,7 +9612,7 @@ fn open_browser_window(
         _ => (ShellPage::NewTab, None),
     };
 
-    let initial_viewport = if side.is_some() {
+    let initial_viewport = if cfg!(target_os = "linux") && side.is_some() {
         ViewportMetrics {
             width: (INITIAL_WINDOW_WIDTH * 0.5).max(MIN_WINDOW_WIDTH),
             height: INITIAL_WINDOW_HEIGHT,
@@ -9204,20 +9730,23 @@ fn open_browser_window(
         );
         let initial_wallpaper = wallpaper_state.snapshot(wallpapers);
 
+        let effective_layout = state.effective_browser_layout;
+        let initial_docked = effective_layout.is_docked();
         let inner = ShellInner {
             private_session_id,
             tab_drop_slots: Vec::new(),
             snapshot: ShellSnapshot {
                 private_mode,
                 app_mode: false,
+                browser_layout: effective_layout,
                 fullscreen: false,
                 block_third_party_cookies: false,
                 split_view: None,
                 inspector: None,
                 tab_ui: None,
                 revision: 0,
-                tools_visible: false,
-                tools_surface_visible: false,
+                tools_visible: initial_docked,
+                tools_surface_visible: initial_docked,
                 active_tab: id,
                 is_new_tab: matches!(page, ShellPage::NewTab),
                 active_page: page.clone(),
@@ -9234,15 +9763,23 @@ fn open_browser_window(
                 active_popup: None,
                 popup_surface_visible: false,
                 viewport: initial_viewport,
-                topbar_rect: compute_topbar_rect(
+                topbar_rect: compute_topbar_rect_for_layout(
                     initial_viewport.width,
                     initial_viewport.height,
+                    effective_layout,
+                    preferences.vertical_tabs,
+                    1,
+                    initial_docked,
                     false,
                 ),
-                content_rect: tab_layout::content_rect(
+                content_rect: tab_layout::content_rect_for_layout(
                     initial_viewport.width,
                     initial_viewport.height,
+                    effective_layout,
                     preferences.vertical_tabs,
+                    1,
+                    false,
+                    false,
                 ),
                 sidebar_rect: compute_sidebar_rect(initial_viewport.width, initial_viewport.height),
                 popup_rect: compute_popup_rect(
@@ -9265,6 +9802,7 @@ fn open_browser_window(
                 site_permissions: Vec::new(),
                 permission_prompt: None,
                 save_password_prompt: None,
+                close_window_prompt: None,
                 has_saved_login_for_active_site: false,
             },
             tools_requested: false,
@@ -9287,6 +9825,10 @@ fn open_browser_window(
             inspector_state: None,
             pending_permission_prompts: Vec::new(),
             pending_save_password_prompt: None,
+            pending_close_prompt: None,
+            close_confirmed: false,
+            last_slash_tap: None,
+            chrome_scale: 1.0,
         };
         let global_appearance = preferences.appearance;
         browser.windows.insert(target_win.clone(), inner);
@@ -9325,10 +9867,8 @@ fn open_browser_window(
         let floating = resolve_floating_window_size(app);
         win_builder = win_builder
             .inner_size(floating.width, floating.height)
-            .shadow(true);
-        if side.is_none() {
-            win_builder = win_builder.center();
-        }
+            .shadow(true)
+            .center();
     }
 
     let window = win_builder.build().map_err(|err| {
@@ -11883,7 +12423,9 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
     let viewport = snapshot.viewport;
     let page_top = snapshot.content_rect.y;
     let split = snapshot.visible_split();
-    let modal = snapshot.qr_dialog.is_some() || snapshot.tab_ui.is_some();
+    let modal = snapshot.qr_dialog.is_some()
+        || snapshot.tab_ui.is_some()
+        || snapshot.close_window_prompt.is_some();
     let active_unloaded = snapshot
         .tabs
         .iter()
@@ -11892,18 +12434,22 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
         let _ = set_native_chrome_input(&topbar, viewport, page_top, None);
         return;
     }
-    let base_content = tab_layout::content_rect_for_state(
+    let base_content = tab_layout::content_rect_for_layout(
         viewport.width,
         viewport.height,
+        snapshot.browser_layout,
         snapshot.preferences.vertical_tabs,
+        snapshot.tabs.len(),
         snapshot.fullscreen,
+        snapshot.app_mode,
     );
     let y_shift = if snapshot.fullscreen {
         layout::PAGE_TOP
     } else {
         0.0
     };
-    if rects.is_empty() && snapshot.tools_visible {
+    let is_docked = snapshot.browser_layout.is_docked() && !snapshot.app_mode;
+    if rects.is_empty() && snapshot.tools_visible && (!is_docked || snapshot.fullscreen) {
         let toolbar = compute_toolbar_input_rect(base_content.width);
         rects.push(LogicalRect {
             x: base_content.x + toolbar.x,
@@ -11930,8 +12476,10 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
         });
     }
     if snapshot.find_in_page.visible {
-        let mut find_rect = compute_find_bar_rect(viewport.width);
-        find_rect.y = (find_rect.y - y_shift).max(8.0);
+        let mut find_rect = compute_find_bar_rect_with_top(viewport.width, base_content.y);
+        if snapshot.fullscreen {
+            find_rect.y = 8.0;
+        }
         rects.push(find_rect);
     }
     if snapshot.preferences.vertical_tabs && !snapshot.fullscreen {
@@ -12687,6 +13235,20 @@ fn get_shell_state(
     state: State<'_, ShellState>,
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
+    #[cfg(target_os = "windows")]
+    {
+        let chrome_scale = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            browser
+                .windows
+                .get(&win)
+                .map(|inner| inner.chrome_scale)
+                .unwrap_or(1.0)
+        };
+        if (chrome_scale - 1.0).abs() > 0.0001 {
+            let _ = webview.set_zoom(chrome_scale);
+        }
+    }
     state
         .snapshot_for(&win)
         .ok_or_else(|| "window is unavailable".to_string())
@@ -14467,6 +15029,144 @@ fn update_preferences(
         .ok_or_else(|| "window is unavailable".to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+enum LayoutRestartResponse {
+    Unchanged,
+    #[serde(rename_all = "camelCase")]
+    NeedsConfirmation {
+        active_downloads: usize,
+        private_windows: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    Restarting {
+        layout: BrowserLayout,
+    },
+}
+
+fn count_restart_safeguards(browser: &BrowserState) -> (usize, usize) {
+    let regular_active_downloads = browser
+        .downloads
+        .items()
+        .iter()
+        .filter(|d| d.status == downloads::DownloadStatus::InProgress)
+        .count();
+    let private_active_downloads = browser
+        .private_session
+        .as_ref()
+        .map(|s| {
+            s.downloads
+                .items()
+                .iter()
+                .filter(|d| d.status == downloads::DownloadStatus::InProgress)
+                .count()
+        })
+        .unwrap_or(0);
+    let private_windows = browser
+        .windows
+        .values()
+        .filter(|w| w.private_session_id.is_some())
+        .count();
+    (
+        regular_active_downloads + private_active_downloads,
+        private_windows,
+    )
+}
+
+#[cfg(target_os = "linux")]
+static OWNS_EXTERNAL_OPEN_SOCKET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn flush_all_state_and_schedule_restart(app: &AppHandle, state: &ShellState) {
+    persist_session_if_enabled(state);
+    #[cfg(target_os = "linux")]
+    storage::linux::flush_session_cookies_sync(app);
+    {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        for win in browser.windows.values_mut() {
+            win.close_confirmed = true;
+            win.pending_close_prompt = None;
+        }
+        let _ = browser.shields.save_to_path(&state.shields_path);
+        let _ = browser.history.save_to_path(&state.history_path);
+        let _ = browser.downloads.save_to_path(&state.downloads_path);
+        let _ = browser
+            .quick_sites_store
+            .save_to_path(&state.quick_sites_path);
+        let _ = browser
+            .pinned_projects
+            .save_to_path(&state.pinned_projects_path);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if OWNS_EXTERNAL_OPEN_SOCKET.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let _ = fs::remove_file(external_open_socket_path());
+        }
+    }
+
+    let app_for_restart = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        app_for_restart.request_restart();
+    });
+}
+
+#[tauri::command]
+fn save_browser_layout_and_restart(
+    layout: String,
+    confirm_safeguards: Option<bool>,
+    reset_all_preferences: Option<bool>,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<LayoutRestartResponse, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    let target_layout = BrowserLayout::parse_strict(&layout)?;
+    let reset_all = reset_all_preferences.unwrap_or(false);
+    let confirmed = confirm_safeguards.unwrap_or(false);
+
+    {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        if browser.restart_in_progress {
+            return Err("A restart is already in progress.".to_string());
+        }
+        if !reset_all
+            && target_layout == state.effective_browser_layout
+            && browser.preferences.browser_layout == target_layout
+        {
+            return Ok(LayoutRestartResponse::Unchanged);
+        }
+
+        let (active_downloads, private_windows) = count_restart_safeguards(&browser);
+        if !confirmed && (active_downloads > 0 || private_windows > 0) {
+            return Ok(LayoutRestartResponse::NeedsConfirmation {
+                active_downloads,
+                private_windows,
+            });
+        }
+
+        browser.restart_in_progress = true;
+        let previous_prefs = browser.preferences.clone();
+        if reset_all {
+            browser.preferences.reset_to_defaults();
+            browser.preferences.browser_layout = target_layout;
+        } else {
+            browser.preferences.browser_layout = target_layout;
+        }
+        if let Err(err) = browser.preferences.save_to_path(&state.preferences_path) {
+            browser.preferences = previous_prefs;
+            browser.restart_in_progress = false;
+            return Err(format!("Failed to save layout preference: {err}"));
+        }
+    }
+
+    flush_all_state_and_schedule_restart(&app, &state);
+    Ok(LayoutRestartResponse::Restarting {
+        layout: target_layout,
+    })
+}
+
 #[tauri::command]
 fn reset_preferences_to_defaults(
     webview: Webview,
@@ -14475,14 +15175,27 @@ fn reset_preferences_to_defaults(
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
     state.require_regular(&win)?;
-    let (next_appearance, restore_session, next_prefs) = {
+    let (next_appearance, restore_session, next_prefs, layout_changed) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        if browser.restart_in_progress {
+            return Err("A restart is already in progress.".to_string());
+        }
+        let prev_layout = state.effective_browser_layout;
+        let previous_prefs = browser.preferences.clone();
         browser.preferences.reset_to_defaults();
-        browser.preferences.save_to_path(&state.preferences_path)?;
+        if let Err(err) = browser.preferences.save_to_path(&state.preferences_path) {
+            browser.preferences = previous_prefs;
+            return Err(err);
+        }
+        let changed = prev_layout != browser.preferences.browser_layout;
+        if changed {
+            browser.restart_in_progress = true;
+        }
         (
             browser.preferences.appearance,
             browser.preferences.startup == StartupPreference::RestoreSession,
             browser.preferences.clone(),
+            changed,
         )
     };
 
@@ -14493,8 +15206,12 @@ fn reset_preferences_to_defaults(
         apply_preferences_to_open_webviews(&app, &next_prefs);
     }
 
-    sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
-        .ok_or_else(|| "window is unavailable".to_string())
+    let snapshot = sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())?;
+    if layout_changed {
+        flush_all_state_and_schedule_restart(&app, &state);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -14659,9 +15376,12 @@ fn list_saved_logins(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn save_login_credential(
     origin: String,
     username: String,
+    email: Option<String>,
+    site_name: Option<String>,
     password: String,
     webview: Webview,
     app: AppHandle,
@@ -14674,7 +15394,7 @@ fn save_login_credential(
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser
             .passwords
-            .upsert(origin, username, password, now_ms)?
+            .upsert(origin, username, email, site_name, password, now_ms)?
     };
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {});
     Ok(created)
@@ -14748,8 +15468,14 @@ fn copy_login_password(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn respond_save_password_prompt(
     save: bool,
+    never: Option<bool>,
+    username: Option<String>,
+    email: Option<String>,
+    password: Option<String>,
+    site_name: Option<String>,
     webview: Webview,
     app: AppHandle,
     state: State<'_, ShellState>,
@@ -14762,19 +15488,89 @@ fn respond_save_password_prompt(
             .get_mut(&win)
             .and_then(|inner| inner.pending_save_password_prompt.take())
     };
-    if save && let Some(p) = prompt {
-        let now_ms = now_epoch_ms();
-        let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        browser
-            .passwords
-            .upsert(p.origin, p.username, p.password, now_ms)?;
+    if let Some(p) = prompt {
+        if save {
+            let now_ms = now_epoch_ms();
+            let final_user = username
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(p.username);
+            let final_email = email
+                .map(|s| s.trim().to_string())
+                .or_else(|| (!p.email.trim().is_empty()).then_some(p.email));
+            let final_pass = password.filter(|s| !s.is_empty()).unwrap_or(p.password);
+            let final_site = site_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!p.site_name.trim().is_empty()).then_some(p.site_name));
+            let target_url = if p.url.trim().is_empty() {
+                p.origin
+            } else {
+                p.url
+            };
+            let mut browser = state.browser.lock().expect("shell state lock poisoned");
+            browser.passwords.upsert(
+                target_url,
+                final_user,
+                final_email,
+                final_site,
+                final_pass,
+                now_ms,
+            )?;
+        } else if never.unwrap_or(false) {
+            let mut browser = state.browser.lock().expect("shell state lock poisoned");
+            let _ = browser.passwords.mark_never_save(&p.origin);
+        }
     }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
 }
 
 #[tauri::command]
+fn respond_close_window_prompt(
+    confirm: bool,
+    dont_ask_again: Option<bool>,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    let (is_private, should_close) = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let is_priv = browser
+            .windows
+            .get(&win)
+            .is_some_and(|inner| inner.private_session_id.is_some());
+        if let Some(inner) = browser.windows.get_mut(&win) {
+            inner.pending_close_prompt = None;
+            if confirm {
+                inner.close_confirmed = true;
+            }
+        }
+        if dont_ask_again.unwrap_or(false) && !is_priv {
+            browser.preferences.confirm_close_multiple_tabs = false;
+            let _ = browser.preferences.save_to_path(&state.preferences_path);
+        }
+        (is_priv, confirm)
+    };
+    let _ = is_private;
+    let snapshot = sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())?;
+    if should_close {
+        let app_h = app.clone();
+        let w = win.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(window) = app_h.get_window(&w) {
+                let _ = window.close();
+            }
+        });
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
 fn autofill_active_tab(
+    login_id: Option<u64>,
     webview: Webview,
     app: AppHandle,
     state: State<'_, ShellState>,
@@ -14792,39 +15588,59 @@ fn autofill_active_tab(
         }
         let origin = site_origin(&inner.snapshot.navigation.url)
             .ok_or_else(|| "No active web origin".to_string())?;
-        let first = browser
-            .passwords
-            .matching_for_origin(&origin)
-            .into_iter()
-            .next()
-            .cloned();
-        (inner.snapshot.active_tab, first)
+        let chosen = if let Some(id) = login_id {
+            browser
+                .passwords
+                .get_by_id(id)
+                .filter(|l| l.origin == origin)
+                .cloned()
+        } else {
+            browser
+                .passwords
+                .matching_for_origin(&origin)
+                .into_iter()
+                .next()
+                .cloned()
+        };
+        (inner.snapshot.active_tab, chosen)
     };
     let Some(login) = cred else {
         return Ok(false);
     };
     let user_json = serde_json::to_string(&login.username).unwrap_or_default();
+    let email_json = serde_json::to_string(&login.email).unwrap_or_default();
     let pass_json = serde_json::to_string(&login.password).unwrap_or_default();
     let js = format!(
         r#"(function(){{
-  var u = {user_json}, p = {pass_json};
+  var u = {user_json}, e = {email_json}, p = {pass_json};
   var pw = document.querySelector('input[type="password"]');
-  if (!pw) return "0";
-  var scope = pw.form || document;
-  var usr = scope.querySelector('input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="mail" i], input[id*="user" i], input[id*="mail" i], input[type="text"]');
-  if (!usr || usr === pw) {{
-    usr = document.querySelector('input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="mail" i], input[type="text"]');
+  var scope = (pw && pw.form) || document;
+  var emailEl = scope.querySelector('input[type="email"], input[autocomplete="email"], input[name*="email" i], input[id*="email" i]');
+  var usrEl = scope.querySelector('input[autocomplete="username"], input[name*="user" i], input[name*="login" i], input[id*="user" i], input[id*="login" i], input[type="text"]');
+  if (!usrEl || usrEl === pw) {{
+    usrEl = document.querySelector('input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="mail" i], input[id*="user" i], input[id*="mail" i], input[type="text"]');
   }}
   function setVal(el, val) {{
-    if (!el) return;
+    if (!el || !val) return false;
     var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
     if (desc && desc.set) desc.set.call(el, val); else el.value = val;
     el.dispatchEvent(new Event("input", {{ bubbles: true }}));
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    return true;
   }}
-  if (usr && usr !== pw) setVal(usr, u);
-  setVal(pw, p);
-  return "1";
+  var filled = false;
+  if (emailEl && emailEl !== pw && e) {{
+    filled = setVal(emailEl, e) || filled;
+  }}
+  if (usrEl && usrEl !== pw && usrEl !== emailEl) {{
+    filled = setVal(usrEl, u || e) || filled;
+  }} else if (usrEl && usrEl !== pw && !e) {{
+    filled = setVal(usrEl, u) || filled;
+  }}
+  if (pw) {{
+    filled = setVal(pw, p) || filled;
+  }}
+  return filled ? "1" : "0";
 }})();"#
     );
 
@@ -15802,10 +16618,14 @@ fn open_inspector_for_active_tab(
             return Err("Web Inspector is available on website tabs.".to_string());
         }
         let tab_id = inner.snapshot.active_tab;
-        let base_content = tab_layout::content_rect(
+        let base_content = tab_layout::content_rect_for_layout(
             inner.snapshot.viewport.width,
             inner.snapshot.viewport.height,
+            inner.snapshot.browser_layout,
             inner.snapshot.preferences.vertical_tabs,
+            inner.snapshot.tabs.len(),
+            inner.snapshot.fullscreen,
+            inner.snapshot.app_mode,
         );
         let can_dock = cfg!(target_os = "linux")
             && can_dock_in_content(base_content, inner.snapshot.visible_split().is_some());
@@ -15915,10 +16735,14 @@ fn apply_inspector_action(
             {
                 return Ok(current);
             }
-            let base = tab_layout::content_rect(
+            let base = tab_layout::content_rect_for_layout(
                 current.viewport.width,
                 current.viewport.height,
+                current.browser_layout,
                 current.preferences.vertical_tabs,
+                current.tabs.len(),
+                current.fullscreen,
+                current.app_mode,
             );
             let max_width =
                 inspector::max_dock_width_in_content(base, current.visible_split().is_some());
@@ -16449,6 +17273,204 @@ fn show_download_in_folder(
         .ok_or_else(|| "window is unavailable".to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PdfTextWord {
+    x_min: f64,
+    y_min: f64,
+    x_max: f64,
+    y_max: f64,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PdfTextLine {
+    words: Vec<PdfTextWord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PdfPageTextLayer {
+    page_width: f64,
+    page_height: f64,
+    lines: Vec<PdfTextLine>,
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            break;
+        };
+        let entity = &rest[..semi];
+        rest = &rest[semi + 1..];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Ok(code) = u32::from_str_radix(&entity[2..], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Ok(code) = entity[1..].parse::<u32>()
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_xml_attr(tag_attrs: &str, attr_name: &str) -> Option<f64> {
+    let pattern = format!("{attr_name}=\"");
+    let idx = tag_attrs.find(&pattern)?;
+    let start = idx + pattern.len();
+    let tail = &tag_attrs[start..];
+    let end = tail.find('"')?;
+    tail[..end].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_pdftotext_bbox_xml(xml: &str) -> PdfPageTextLayer {
+    let mut layer = PdfPageTextLayer::default();
+    if let Some(page_pos) = xml.find("<page ") {
+        let after = &xml[page_pos..];
+        if let Some(end) = after.find('>') {
+            let tag = &after[..end];
+            layer.page_width = extract_xml_attr(tag, "width").unwrap_or(0.0);
+            layer.page_height = extract_xml_attr(tag, "height").unwrap_or(0.0);
+        }
+    }
+    if layer.page_width <= 0.0 || layer.page_height <= 0.0 {
+        return layer;
+    }
+
+    let parse_words_in = |slice: &str| -> Vec<PdfTextWord> {
+        let mut words = Vec::new();
+        let mut cur = slice;
+        while let Some(w_start) = cur.find("<word ") {
+            let after_open = &cur[w_start + 6..];
+            let Some(gt) = after_open.find('>') else {
+                break;
+            };
+            let attrs = &after_open[..gt];
+            let content_start = &after_open[gt + 1..];
+            let Some(close) = content_start.find("</word>") else {
+                break;
+            };
+            let raw_text = &content_start[..close];
+            cur = &content_start[close + 7..];
+            if let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) = (
+                extract_xml_attr(attrs, "xMin"),
+                extract_xml_attr(attrs, "yMin"),
+                extract_xml_attr(attrs, "xMax"),
+                extract_xml_attr(attrs, "yMax"),
+            ) {
+                let text = decode_xml_entities(raw_text);
+                if !text.is_empty() && x_max > x_min && y_max > y_min {
+                    words.push(PdfTextWord {
+                        x_min,
+                        y_min,
+                        x_max,
+                        y_max,
+                        text,
+                    });
+                }
+            }
+        }
+        words
+    };
+
+    if xml.contains("<line ") {
+        let mut cur = xml;
+        while let Some(l_start) = cur.find("<line ") {
+            let after_open = &cur[l_start + 6..];
+            let Some(gt) = after_open.find('>') else {
+                break;
+            };
+            let body = &after_open[gt + 1..];
+            let Some(close) = body.find("</line>") else {
+                break;
+            };
+            let words = parse_words_in(&body[..close]);
+            if !words.is_empty() {
+                layer.lines.push(PdfTextLine { words });
+            }
+            cur = &body[close + 7..];
+        }
+    } else {
+        let words = parse_words_in(xml);
+        if !words.is_empty() {
+            layer.lines.push(PdfTextLine { words });
+        }
+    }
+
+    layer
+}
+
+#[tauri::command]
+async fn extract_pdf_page_text(
+    path: String,
+    page: u32,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<PdfPageTextLayer, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    let target = PathBuf::from(&path);
+    let allowed = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.can_access_document(&win, &target)
+    };
+    if !allowed || !is_pdf_path(&target) || !target.is_file() {
+        return Err("PDF document is unavailable".to_string());
+    }
+
+    let safe_page = page.max(1);
+    let layer = tauri::async_runtime::spawn_blocking(move || -> PdfPageTextLayer {
+        let Ok(output) = Command::new("pdftotext")
+            .args([
+                "-bbox-layout",
+                "-f",
+                &safe_page.to_string(),
+                "-l",
+                &safe_page.to_string(),
+            ])
+            .arg(&target)
+            .arg("-")
+            .output()
+        else {
+            return PdfPageTextLayer::default();
+        };
+        if !output.status.success() || output.stdout.is_empty() {
+            return PdfPageTextLayer::default();
+        }
+        let xml = String::from_utf8_lossy(&output.stdout);
+        parse_pdftotext_bbox_xml(&xml)
+    })
+    .await
+    .map_err(|err| format!("PDF text worker failed: {err}"))?;
+
+    Ok(layer)
+}
+
 #[tauri::command]
 async fn render_pdf_page(
     path: String,
@@ -16779,6 +17801,7 @@ fn start_external_open_listener(app: AppHandle) {
     let Ok(listener) = UnixListener::bind(&sock_path) else {
         return;
     };
+    OWNS_EXTERNAL_OPEN_SOCKET.store(true, std::sync::atomic::Ordering::Release);
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
 
     let _ = std::thread::Builder::new()
@@ -17447,18 +18470,13 @@ pub fn run() {
             let wallpaper_count = loaded_wallpapers.defaults_count();
             let home_url = format!("{}new-tab", fixture_server.url());
 
+            let effective_browser_layout = initial_preferences.browser_layout;
+            let initial_docked = effective_browser_layout.is_docked() && !startup.app_mode;
             let initial_viewport = ViewportMetrics {
                 width: INITIAL_WINDOW_WIDTH,
                 height: INITIAL_WINDOW_HEIGHT,
                 scale_factor: 1.0,
             };
-            let initial_topbar =
-                compute_topbar_rect(initial_viewport.width, initial_viewport.height, false);
-            let initial_content = tab_layout::content_rect(
-                initial_viewport.width,
-                initial_viewport.height,
-                initial_preferences.vertical_tabs,
-            );
             let initial_sidebar =
                 compute_sidebar_rect(initial_viewport.width, initial_viewport.height);
             let initial_popup = compute_popup_rect(
@@ -17781,6 +18799,26 @@ pub fn run() {
             );
             let initial_wallpaper = initial_wallpaper_state.snapshot(&loaded_wallpapers);
 
+            let initial_tab_count = initial_tabs.len();
+            let initial_topbar = compute_topbar_rect_for_layout(
+                initial_viewport.width,
+                initial_viewport.height,
+                effective_browser_layout,
+                initial_preferences.vertical_tabs,
+                initial_tab_count,
+                initial_docked,
+                startup.app_mode,
+            );
+            let initial_content = tab_layout::content_rect_for_layout(
+                initial_viewport.width,
+                initial_viewport.height,
+                effective_browser_layout,
+                initial_preferences.vertical_tabs,
+                initial_tab_count,
+                false,
+                startup.app_mode,
+            );
+
             let mut windows_map = HashMap::new();
             windows_map.insert(
                 MAIN_WINDOW_LABEL.to_string(),
@@ -17790,14 +18828,15 @@ pub fn run() {
                     snapshot: ShellSnapshot {
                         private_mode: false,
                         app_mode: startup.app_mode,
+                        browser_layout: effective_browser_layout,
                         fullscreen: false,
                         block_third_party_cookies: false,
                         split_view: None,
                         inspector: None,
                         tab_ui: None,
                         revision: 0,
-                        tools_visible: false,
-                        tools_surface_visible: false,
+                        tools_visible: initial_docked,
+                        tools_surface_visible: initial_docked,
                         active_tab: initial_active_tab,
                         is_new_tab: matches!(initial_page, ShellPage::NewTab),
                         active_page: initial_page,
@@ -17833,6 +18872,7 @@ pub fn run() {
                         site_permissions: initial_site_permissions,
                         permission_prompt: None,
                         save_password_prompt: None,
+            close_window_prompt: None,
                         has_saved_login_for_active_site: false,
                     },
                     tools_requested: false,
@@ -17855,6 +18895,10 @@ pub fn run() {
                     inspector_state: None,
                     pending_permission_prompts: Vec::new(),
                     pending_save_password_prompt: None,
+            pending_close_prompt: None,
+            close_confirmed: false,
+            last_slash_tap: None,
+            chrome_scale: 1.0,
                 },
             );
 
@@ -17877,6 +18921,7 @@ pub fn run() {
                 site_permissions_path,
                 content_filters_dir,
                 persist_session,
+                effective_browser_layout,
                 wallpaper_count,
                 browser: Mutex::new(BrowserState {
                     private_session: None,
@@ -17894,6 +18939,7 @@ pub fn run() {
                     passwords: loaded_passwords,
                     bettermarks: loaded_bettermarks,
                     shortcut_recording: false,
+                    restart_in_progress: false,
                     cpu_sampler: CpuSampler::default(),
                     windows: windows_map,
                 }),
@@ -17929,10 +18975,8 @@ pub fn run() {
                 let floating = resolve_floating_window_size(app.handle());
                 main_win_builder = main_win_builder
                     .inner_size(floating.width, floating.height)
-                    .shadow(true);
-                if startup.window_side.is_none() {
-                    main_win_builder = main_win_builder.center();
-                }
+                    .shadow(true)
+                    .center();
             }
 
             let window = main_win_builder.build()?;
@@ -18062,6 +19106,7 @@ pub fn run() {
             clear_history,
             set_page_zoom,
             update_preferences,
+            save_browser_layout_and_restart,
             inspect_active_page,
             inspector_action,
             find_in_page,
@@ -18069,6 +19114,7 @@ pub fn run() {
             remove_pinned_project,
             open_pinned_project,
             render_pdf_page,
+            extract_pdf_page_text,
             update_site_shields,
             update_shields_defaults,
             update_shields_custom_rules,
@@ -18097,6 +19143,7 @@ pub fn run() {
             reveal_login_password,
             copy_login_password,
             respond_save_password_prompt,
+            respond_close_window_prompt,
             autofill_active_tab,
             translate_text,
             copy_plain_text,
@@ -18148,6 +19195,7 @@ mod tests {
             snapshot: ShellSnapshot {
                 private_mode: false,
                 app_mode: false,
+                browser_layout: BrowserLayout::NimbleFloating,
                 fullscreen: false,
                 block_third_party_cookies: false,
                 split_view: None,
@@ -18184,7 +19232,7 @@ mod tests {
                 active_popup: None,
                 popup_surface_visible: false,
                 viewport,
-                topbar_rect: compute_topbar_rect(viewport.width, viewport.height, false),
+                topbar_rect: layout::compute_topbar_rect(viewport.width, viewport.height, false),
                 content_rect: compute_content_rect(viewport.width, viewport.height),
                 sidebar_rect: compute_sidebar_rect(viewport.width, viewport.height),
                 popup_rect: compute_popup_rect(
@@ -18207,6 +19255,7 @@ mod tests {
                 site_permissions: Vec::new(),
                 permission_prompt: None,
                 save_password_prompt: None,
+                close_window_prompt: None,
                 has_saved_login_for_active_site: false,
             },
             tools_requested: false,
@@ -18229,6 +19278,10 @@ mod tests {
             inspector_state: None,
             pending_permission_prompts: Vec::new(),
             pending_save_password_prompt: None,
+            pending_close_prompt: None,
+            close_confirmed: false,
+            last_slash_tap: None,
+            chrome_scale: 1.0,
         }
     }
 
@@ -18750,6 +19803,7 @@ mod tests {
                 std::env::temp_dir().join("nimble-test-bm-1"),
             ),
             shortcut_recording: false,
+            restart_in_progress: false,
             cpu_sampler: CpuSampler::default(),
             windows: HashMap::new(),
         };
@@ -18814,6 +19868,7 @@ mod tests {
                 std::env::temp_dir().join("nimble-test-bm-2"),
             ),
             shortcut_recording: false,
+            restart_in_progress: false,
             cpu_sampler: CpuSampler::default(),
             windows: [
                 (MAIN_WINDOW_LABEL.to_string(), regular),
@@ -19446,5 +20501,88 @@ mod tests {
         filter.begin();
         filter.feed_update(1.40);
         assert_eq!(filter.finish(true), None);
+    }
+
+    #[test]
+    fn docked_browser_layouts_reserve_top_chrome_and_keep_tools_visible() {
+        let mut workspace_store = WorkspaceStore::default();
+        let quick_sites = QuickSiteStore::default();
+        let pinned_projects = PinnedProjectStore::default();
+        let downloads = DownloadStore::default();
+        let history = HistoryStore::default();
+        let wallpapers = test_wallpaper_store();
+        let shields = ShieldsStore::default();
+        let site_permissions = SitePermissionsStore::default();
+
+        for layout in BrowserLayout::ALL {
+            let mut inner = test_shell_inner();
+            inner.snapshot.browser_layout = layout;
+            let mut prefs = UserPreferences {
+                browser_layout: layout,
+                ..Default::default()
+            };
+
+            let _ = recompute_layout_and_visibility(
+                &mut inner,
+                &mut workspace_store,
+                &quick_sites,
+                &pinned_projects,
+                &downloads,
+                &history,
+                &prefs,
+                &wallpapers,
+                &shields,
+                &site_permissions,
+                "http://127.0.0.1/new-tab",
+            );
+
+            assert_eq!(inner.snapshot.tools_visible, layout.is_docked());
+            let expected_y = layout::chrome_top_height(layout, false, 1, false, false);
+            assert_eq!(inner.snapshot.content_rect.y, expected_y);
+            assert_eq!(inner.snapshot.content_rect.x, 0.0);
+
+            // Opening a second tab expands Centered's shallow tab shelf from 50 -> 82.
+            inner.snapshot.tabs.push(inner.snapshot.tabs[0].clone());
+            let _ = recompute_layout_and_visibility(
+                &mut inner,
+                &mut workspace_store,
+                &quick_sites,
+                &pinned_projects,
+                &downloads,
+                &history,
+                &prefs,
+                &wallpapers,
+                &shields,
+                &site_permissions,
+                "http://127.0.0.1/new-tab",
+            );
+            let expected_y_multi = layout::chrome_top_height(layout, false, 2, false, false);
+            assert_eq!(inner.snapshot.content_rect.y, expected_y_multi);
+            if layout == BrowserLayout::Centered {
+                assert_eq!(expected_y, 50.0);
+                assert_eq!(expected_y_multi, 82.0);
+            }
+
+            // Enabling vertical tabs keeps docked toolbar height and reserves left rail.
+            prefs.vertical_tabs = true;
+            let _ = recompute_layout_and_visibility(
+                &mut inner,
+                &mut workspace_store,
+                &quick_sites,
+                &pinned_projects,
+                &downloads,
+                &history,
+                &prefs,
+                &wallpapers,
+                &shields,
+                &site_permissions,
+                "http://127.0.0.1/new-tab",
+            );
+            assert!(inner.snapshot.content_rect.x > 0.0);
+            assert_eq!(
+                inner.snapshot.content_rect.y,
+                layout::chrome_top_height(layout, true, 2, false, false)
+            );
+        }
     }
 }

@@ -1,7 +1,15 @@
 import "@fontsource/dm-sans/latin-400.css";
 import "@fontsource/rubik/latin-700.css";
+import { version as appVersion } from "../package.json";
 import "./styles.css";
 import { binaryPayloadLength, imageSrcFromBytes } from "./binaryImage";
+import { computeInlineAutocomplete, type InlineAutocompleteMatch } from "./addressAutocomplete";
+import {
+  canCommitBrowserLayout,
+  computeChromeTopHeight,
+  isDockedBrowserLayout,
+  normalizeBrowserLayout,
+} from "./browserLayout";
 import { alignBackdrop } from "./glassBackdrop";
 import { createInspectorControls } from "./inspectorControls";
 import { isBackdropClick } from "./dialog";
@@ -174,6 +182,8 @@ const privateCookieSwitch = document.getElementById("private-cookie-switch") as 
 const privateCookieStatus = document.getElementById("private-cookie-status") as HTMLElement;
 const menuNewTabBtn = document.getElementById("btn-menu-new-tab") as HTMLButtonElement;
 const menuDownloadsBtn = document.getElementById("btn-menu-downloads") as HTMLButtonElement;
+const menuWorkspacesBtn = document.getElementById("btn-menu-workspaces") as HTMLButtonElement;
+const menuExtensionsBtn = document.getElementById("btn-menu-extensions") as HTMLButtonElement;
 const menuHistoryBtn = document.getElementById("btn-menu-history") as HTMLButtonElement;
 const menuDeleteDataBtn = document.getElementById("btn-menu-delete-data") as HTMLButtonElement;
 const menuZoomRow = document.getElementById("menu-zoom-row") as HTMLElement;
@@ -188,6 +198,19 @@ const menuWebappBtn = document.getElementById("btn-menu-webapp") as HTMLButtonEl
 const menuTaskManagerBtn = document.getElementById("btn-menu-task-manager") as HTMLButtonElement;
 const pageQrBtn = document.getElementById("btn-page-qr") as HTMLButtonElement;
 const webappDialog = document.getElementById("webapp-dialog") as HTMLDialogElement;
+const closeConfirmDialog = document.getElementById("close-confirm-dialog") as HTMLDialogElement;
+const closeConfirmTitle = document.getElementById("close-confirm-title") as HTMLElement;
+const closeConfirmBody = document.getElementById("close-confirm-body") as HTMLElement;
+const closeConfirmDontAskRow = document.getElementById("close-confirm-dont-ask-row") as HTMLElement;
+const closeConfirmDontAsk = document.getElementById("close-confirm-dont-ask") as HTMLInputElement;
+const closeConfirmCancelBtn = document.getElementById("btn-close-confirm-cancel") as HTMLButtonElement;
+const closeConfirmOkBtn = document.getElementById("btn-close-confirm-ok") as HTMLButtonElement;
+const prefConfirmCloseTabsBtn = document.getElementById("pref-confirm-close-tabs") as HTMLButtonElement;
+const browserLayoutGrid = document.getElementById("browser-layout-grid") as HTMLElement;
+const saveBrowserLayoutBtn = document.getElementById("btn-save-browser-layout") as HTMLButtonElement;
+const browserLayoutStatus = document.getElementById("browser-layout-status") as HTMLElement;
+const browserLayoutStatusText = document.getElementById("browser-layout-status-text") as HTMLElement;
+const retryBrowserLayoutBtn = document.getElementById("btn-retry-browser-layout") as HTMLButtonElement;
 const closeWebappBtn = document.getElementById("btn-close-webapp") as HTMLButtonElement;
 const cancelWebappBtn = document.getElementById("btn-cancel-webapp") as HTMLButtonElement;
 const webappForm = document.getElementById("webapp-form") as HTMLFormElement;
@@ -318,6 +341,9 @@ let addressQueryGeneration = 0;
 let currentAddressQuery: string | null = null;
 let addressSuggestionItems: AddressSuggestion[] = [];
 let activeAddressSuggestion = -1;
+let addressTypedPrefix = "";
+let addressAllowInlineAutocomplete = false;
+let inlineAutocomplete: InlineAutocompleteMatch | null = null;
 let lastRenderedPopupKind: ActiveOverlay | null = null;
 let previousInputRegion = "";
 let chromeInputUpdate = Promise.resolve();
@@ -326,7 +352,7 @@ const wallpaperControls = createWallpaperControls(reducedMotionQuery, async () =
   if (latestSnapshot?.toolsVisible || latestSnapshot?.activeOverlay) {
     render(await invoke<ShellSnapshot>("dismiss_tools_outside"));
   }
-}, render);
+}, render, syncChromeInput);
 const qrDialog = createQrDialog(render);
 const privacyControls = createPrivacyControls({
   state: () => latestSnapshot,
@@ -390,6 +416,9 @@ const powerControls = createPowerControls({
       void invoke<ShellSnapshot>("dismiss_tools_outside").then(render).catch(() => {});
     }
   },
+  onResetLayoutRestart: async () => {
+    await commitBrowserLayoutRestart("nimble-floating", { resetAllPreferences: true });
+  },
 });
 async function copyUrlAsQr(url: string): Promise<void> {
   try {
@@ -413,6 +442,7 @@ const tabLayout = createTabLayout({
     wallpaperControls.isOpen()
     || qrDialog.isOpen()
     || webappDialog.open
+    || closeConfirmDialog.open
     || privacyControls.isDeleteDataOpen()
     || powerControls.isTaskManagerOpen()
     || powerControls.isTranslateOpen()
@@ -463,10 +493,30 @@ let historySearchQuery = "";
 let settingsSavedTimer: number | undefined;
 
 // Built-in PDF document viewer state
+interface PdfTextWord {
+  xMin: number;
+  yMin: number;
+  xMax: number;
+  yMax: number;
+  text: string;
+}
+
+interface PdfTextLine {
+  words: PdfTextWord[];
+}
+
+interface PdfPageTextLayer {
+  pageWidth: number;
+  pageHeight: number;
+  lines: PdfTextLine[];
+}
+
 interface PdfPageSlot {
   page: number;
   frame: HTMLDivElement;
   img: HTMLImageElement | null;
+  textLayer: HTMLDivElement | null;
+  textLoaded: boolean;
   baseWidth: number;
   baseHeight: number;
   renderedDpi: number;
@@ -583,10 +633,15 @@ function syncChromeInput(force = false): void {
   if (!latestSnapshot) return;
   const rects: LogicalRect[] = [];
   const suggestionsOpen = !addressSuggestions.hidden;
+  const dockedNow =
+    isDockedBrowserLayout(latestSnapshot.browserLayout, Boolean(latestSnapshot.appMode)) &&
+    !latestSnapshot.fullscreen;
   if (!isInternalPage(latestSnapshot.activePage)) {
-    if (!topRowEl.hidden && toolsController.isOpen()) {
-      const bar = layoutRectOf(topRowEl);
-      if (bar) rects.push(bar);
+    if (!topRowEl.hidden && (dockedNow || toolsController.isOpen())) {
+      if (!dockedNow) {
+        const bar = layoutRectOf(topRowEl);
+        if (bar) rects.push(bar);
+      }
       const suggestions = layoutRectOf(addressSuggestions);
       if (suggestions) rects.push(suggestions);
     }
@@ -626,17 +681,23 @@ function syncChromeInput(force = false): void {
   const region = {
     rects,
     suggestionsOpen,
-    tabUi: extensionHost.isOpen()
-      ? "extension"
-      : powerControls.isTaskManagerOpen()
-        ? "task-manager"
-        : powerControls.isTranslateOpen()
-          ? "translate"
-          : privacyControls.isDeleteDataOpen() || webappDialog.open
-            ? "delete-data"
-            : tabSearch.isOpen()
-              ? "search"
-              : tabLayout.surface(),
+    tabUi: closeConfirmDialog.open
+      ? "close-confirm"
+      : extensionHost.isOpen()
+        ? "extension"
+        : powerControls.isTaskManagerOpen()
+          ? "task-manager"
+          : powerControls.isTranslateOpen()
+            ? "translate"
+            : powerControls.isPasswordModalOpen()
+              ? "password-modal"
+              : privacyControls.isDeleteDataOpen() || webappDialog.open
+                ? "delete-data"
+                : wallpaperControls.isOpen()
+                  ? "wallpaper"
+                  : tabSearch.isOpen()
+                    ? "search"
+                    : tabLayout.surface(),
     tabDropSlots,
   };
   const key = JSON.stringify(region);
@@ -705,6 +766,9 @@ const popupController = new DrawerController({
     popupPanelEl.dataset.phase = phase;
     popupPanelEl.dataset.reducedMotion = String(reducedMotion);
     popupPanelEl.setAttribute("aria-hidden", String(phase === "closed"));
+    if ((phase === "opening" || (phase === "open" && reducedMotion)) && popupPanelEl.dataset.kind === "menu") {
+      quickSettingsMenu.querySelector(".menu-scroll")?.scrollTo(0, 0);
+    }
     if (phase === "closed") {
       popupPanelEl.hidden = true;
     }
@@ -1179,6 +1243,38 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
     if (label.textContent !== tab.title) label.textContent = tab.title;
   }
 
+  const scrollTabIntoView = (tabEl: HTMLElement, smooth = false) => {
+    if (!tabEl.isConnected) return;
+    if (vertical) {
+      tabEl.scrollIntoView({ block: "nearest", inline: "nearest", behavior: smooth ? "smooth" : "auto" });
+      return;
+    }
+    const stripWidth = tabStrip.clientWidth;
+    if (stripWidth <= 0) return;
+    const tabLeft = tabEl.offsetLeft;
+    const tabWidth = Math.max(tabEl.offsetWidth, 132);
+    const tabRight = tabLeft + tabWidth;
+    const viewLeft = tabStrip.scrollLeft;
+    const viewRight = viewLeft + stripWidth;
+    if (tabRight > viewRight) {
+      tabStrip.scrollTo({
+        left: Math.max(0, tabRight - stripWidth + 8),
+        behavior: smooth ? "smooth" : "auto",
+      });
+    } else if (tabLeft < viewLeft) {
+      tabStrip.scrollTo({
+        left: Math.max(0, tabLeft - 8),
+        behavior: smooth ? "smooth" : "auto",
+      });
+    }
+  };
+
+  const activeChanged =
+    latestSnapshot?.activeTab !== state.activeTab ||
+    latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs;
+  const activeTabEl = tabItems.get(state.activeTab) ?? null;
+  const activeWasNewlyCreated = Boolean(activeTabEl && newlyCreated.includes(activeTabEl));
+
   if (shouldAnimate && (newlyCreated.length > 0 || hadRemovals)) {
     for (const item of newlyCreated) {
       const targetRect = item.getBoundingClientRect();
@@ -1196,7 +1292,12 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
         duration: 210,
         easing: "cubic-bezier(0.22, 1, 0.36, 1)",
       });
-      const cleanup = () => item.classList.remove("is-entering");
+      const cleanup = () => {
+        item.classList.remove("is-entering");
+        if (item === tabItems.get(latestSnapshot?.activeTab ?? state.activeTab)) {
+          scrollTabIntoView(item, false);
+        }
+      };
       anim.addEventListener("finish", cleanup, { once: true });
       anim.addEventListener("cancel", cleanup, { once: true });
     }
@@ -1220,9 +1321,15 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
   }
   hasRenderedTabs = true;
 
-  if (latestSnapshot?.activeTab !== state.activeTab || latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs) {
-    const active = tabItems.get(state.activeTab);
-    active?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (activeChanged || activeWasNewlyCreated) {
+    if (activeTabEl) {
+      scrollTabIntoView(activeTabEl, false);
+      requestAnimationFrame(() => {
+        if (activeTabEl.isConnected) {
+          scrollTabIntoView(activeTabEl, false);
+        }
+      });
+    }
   }
 }
 
@@ -2125,10 +2232,104 @@ function guardPdfProgrammaticScroll(): void {
   });
 }
 
+let pdfTextMeasureCtx: CanvasRenderingContext2D | null = null;
+function measurePdfWordRatio(text: string, boxAspect: number): number {
+  if (!text || !Number.isFinite(boxAspect) || boxAspect <= 0) return 1;
+  if (!pdfTextMeasureCtx) {
+    const canvas = document.createElement("canvas");
+    pdfTextMeasureCtx = canvas.getContext("2d");
+  }
+  if (!pdfTextMeasureCtx) return 1;
+  pdfTextMeasureCtx.font = "100px sans-serif";
+  const measured = pdfTextMeasureCtx.measureText(text).width;
+  if (!Number.isFinite(measured) || measured <= 0) return 1;
+  const targetWidthAt100 = boxAspect * 100;
+  return Math.max(0.45, Math.min(2.4, targetWidthAt100 / measured));
+}
+
+function buildPdfTextLayerElement(layer: PdfPageTextLayer): HTMLDivElement | null {
+  if (!layer.pageWidth || !layer.pageHeight || layer.lines.length === 0) {
+    return null;
+  }
+  const container = document.createElement("div");
+  container.className = "pdf-text-layer";
+  const frag = document.createDocumentFragment();
+  const pw = layer.pageWidth;
+  const ph = layer.pageHeight;
+
+  for (let li = 0; li < layer.lines.length; li += 1) {
+    const line = layer.lines[li];
+    if (!line.words.length) continue;
+    const lineEl = document.createElement("span");
+    lineEl.className = "pdf-text-line";
+    for (let wi = 0; wi < line.words.length; wi += 1) {
+      const w = line.words[wi];
+      const boxW = Math.max(0.5, w.xMax - w.xMin);
+      const boxH = Math.max(1, w.yMax - w.yMin);
+      const fontSizeRatio = (boxH * 0.86) / ph;
+      const boxAspect = boxW / (boxH * 0.86);
+      const scaleX = measurePdfWordRatio(w.text, boxAspect);
+
+      const wordEl = document.createElement("span");
+      wordEl.className = "pdf-text-word";
+      wordEl.textContent = wi < line.words.length - 1 ? `${w.text} ` : w.text;
+      wordEl.style.left = `${(w.xMin / pw) * 100}%`;
+      wordEl.style.top = `${(w.yMin / ph) * 100}%`;
+      wordEl.style.width = `${(boxW / pw) * 100}%`;
+      wordEl.style.height = `${(boxH / ph) * 100}%`;
+      wordEl.style.fontSize = `calc(var(--pdf-page-h) * ${fontSizeRatio.toFixed(6)})`;
+      if (Math.abs(scaleX - 1) > 0.04) {
+        wordEl.style.transform = `scaleX(${scaleX.toFixed(3)})`;
+      }
+      lineEl.append(wordEl);
+    }
+    if (li < layer.lines.length - 1) {
+      const nl = document.createElement("span");
+      nl.className = "pdf-text-nl";
+      nl.textContent = "\n";
+      lineEl.append(nl);
+    }
+    frag.append(lineEl);
+  }
+  container.append(frag);
+  return container;
+}
+
+function loadPdfSlotTextLayer(
+  slot: PdfPageSlot,
+  path: string,
+  entry: PdfRenderCacheEntry<PdfCachedDom>,
+): void {
+  if (slot.textLoaded) return;
+  slot.textLoaded = true;
+  void invoke<PdfPageTextLayer>("extract_pdf_page_text", {
+    path,
+    page: slot.page,
+  })
+    .then((layer) => {
+      if (!slot.frame.isConnected && mountedPdfEntry !== entry) return;
+      const el = buildPdfTextLayerElement(layer);
+      if (!el) return;
+      if (slot.textLayer) {
+        slot.textLayer.replaceWith(el);
+      } else {
+        slot.frame.append(el);
+      }
+      slot.textLayer = el;
+    })
+    .catch(() => {
+      // Non-fatal: PDF image remains visible even if pdftotext is unavailable.
+    });
+}
+
 function applyPdfSlotSize(slot: PdfPageSlot, zoomPercent: number): void {
   const scale = clampPdfZoom(zoomPercent) / 100;
-  slot.frame.style.width = `${Math.max(1, Math.round(slot.baseWidth * scale))}px`;
-  slot.frame.style.height = `${Math.max(1, Math.round(slot.baseHeight * scale))}px`;
+  const w = Math.max(1, Math.round(slot.baseWidth * scale));
+  const h = Math.max(1, Math.round(slot.baseHeight * scale));
+  slot.frame.style.width = `${w}px`;
+  slot.frame.style.height = `${h}px`;
+  slot.frame.style.setProperty("--pdf-page-w", `${w}px`);
+  slot.frame.style.setProperty("--pdf-page-h", `${h}px`);
 }
 
 function applyPdfEntryZoomLayout(
@@ -2161,6 +2362,8 @@ function ensurePdfSlots(
       page,
       frame,
       img: null,
+      textLayer: null,
+      textLoaded: false,
       baseWidth,
       baseHeight,
       renderedDpi: 0,
@@ -2765,11 +2968,18 @@ async function renderPdfDocument(
         }
 
         const previousUrl = slot.objectUrl;
-        slot.frame.replaceChildren(img);
+        if (slot.img && slot.img.parentElement === slot.frame) {
+          slot.img.replaceWith(img);
+        } else if (slot.textLayer && slot.textLayer.parentElement === slot.frame) {
+          slot.frame.insertBefore(img, slot.textLayer);
+        } else {
+          slot.frame.replaceChildren(img);
+        }
         slot.frame.classList.remove("is-placeholder");
         slot.img = img;
         slot.renderedDpi = desiredDpi;
         slot.objectUrl = isObjectUrl ? url : null;
+        loadPdfSlotTextLayer(slot, path, entry);
         if (isObjectUrl) {
           entry.objectUrls.push(url);
         }
@@ -3010,6 +3220,148 @@ function renderHistoryPage(entries: HistoryEntry[]): void {
   historyPageGroups.replaceChildren(...groupNodes);
 }
 
+let browserLayoutDraft: import("./types").BrowserLayout | null = null;
+let browserLayoutSaving = false;
+let browserLayoutError = "";
+let pendingLayoutRestartConfirm: {
+  layout: import("./types").BrowserLayout;
+  resetAllPreferences: boolean;
+} | null = null;
+
+function renderBrowserLayoutSettings(state: ShellSnapshot): void {
+  const applied = normalizeBrowserLayout(state.browserLayout ?? state.preferences.browserLayout);
+  const draft = browserLayoutDraft ?? applied;
+  const isPrivate = Boolean(state.privateMode);
+
+  for (const btn of browserLayoutGrid.querySelectorAll<HTMLButtonElement>("[data-pref-layout]")) {
+    const presetId = normalizeBrowserLayout(btn.dataset.prefLayout);
+    const isApplied = presetId === applied;
+    const isDraft = presetId === draft;
+    btn.setAttribute("aria-checked", String(isDraft));
+    btn.tabIndex = isDraft ? 0 : -1;
+    btn.disabled = browserLayoutSaving || isPrivate;
+    btn.classList.toggle("is-applied", isApplied);
+    btn.classList.toggle("is-draft", isDraft && !isApplied);
+    const badge = btn.querySelector<HTMLElement>("[data-layout-badge]");
+    if (badge) {
+      if (isApplied) {
+        badge.textContent = "Current";
+        badge.dataset.badgeKind = "current";
+        badge.hidden = false;
+      } else if (isDraft) {
+        badge.textContent = "Selected";
+        badge.dataset.badgeKind = "draft";
+        badge.hidden = false;
+      } else {
+        badge.textContent = "";
+        badge.dataset.badgeKind = "";
+        badge.hidden = true;
+      }
+    }
+  }
+
+  saveBrowserLayoutBtn.disabled =
+    isPrivate || !canCommitBrowserLayout(applied, draft, browserLayoutSaving);
+  saveBrowserLayoutBtn.textContent = browserLayoutSaving
+    ? "Restarting Nimble…"
+    : "Save and restart";
+
+  if (browserLayoutError) {
+    browserLayoutStatus.hidden = false;
+    browserLayoutStatus.classList.add("is-error");
+    browserLayoutStatusText.textContent = browserLayoutError;
+    retryBrowserLayoutBtn.hidden = false;
+    retryBrowserLayoutBtn.disabled = browserLayoutSaving;
+  } else if (browserLayoutSaving) {
+    browserLayoutStatus.hidden = false;
+    browserLayoutStatus.classList.remove("is-error");
+    browserLayoutStatusText.textContent = "Saving layout and restarting Nimble…";
+    retryBrowserLayoutBtn.hidden = true;
+  } else if (isPrivate) {
+    browserLayoutStatus.hidden = false;
+    browserLayoutStatus.classList.remove("is-error");
+    browserLayoutStatusText.textContent = "Switch to a regular window to change Browser layout.";
+    retryBrowserLayoutBtn.hidden = true;
+  } else {
+    browserLayoutStatus.hidden = true;
+    browserLayoutStatus.classList.remove("is-error");
+    browserLayoutStatusText.textContent = "";
+    retryBrowserLayoutBtn.hidden = true;
+  }
+}
+
+async function commitBrowserLayoutRestart(
+  targetLayout: import("./types").BrowserLayout,
+  opts: { confirmSafeguards?: boolean; resetAllPreferences?: boolean } = {},
+): Promise<void> {
+  if (browserLayoutSaving) return;
+  browserLayoutSaving = true;
+  browserLayoutError = "";
+  if (latestSnapshot) renderBrowserLayoutSettings(latestSnapshot);
+  try {
+    const res = await invoke<import("./types").LayoutRestartResponse>(
+      "save_browser_layout_and_restart",
+      {
+        layout: targetLayout,
+        confirmSafeguards: opts.confirmSafeguards ?? false,
+        resetAllPreferences: opts.resetAllPreferences ?? false,
+      },
+    );
+    if (res.status === "unchanged") {
+      browserLayoutSaving = false;
+      browserLayoutDraft = null;
+      if (latestSnapshot) renderBrowserLayoutSettings(latestSnapshot);
+      return;
+    }
+    if (res.status === "needs-confirmation") {
+      browserLayoutSaving = false;
+      pendingLayoutRestartConfirm = {
+        layout: targetLayout,
+        resetAllPreferences: opts.resetAllPreferences ?? false,
+      };
+      if (latestSnapshot) renderBrowserLayoutSettings(latestSnapshot);
+      openLayoutRestartSafeguardDialog(res.activeDownloads, res.privateWindows);
+      return;
+    }
+    // status === "restarting" — keep controls disabled while Tauri restarts the process.
+    showShellToast("Restarting Nimble…");
+  } catch (err) {
+    browserLayoutSaving = false;
+    browserLayoutError = String(err);
+    if (latestSnapshot) renderBrowserLayoutSettings(latestSnapshot);
+    showShellToast(browserLayoutError);
+  }
+}
+
+function openLayoutRestartSafeguardDialog(activeDownloads: number, privateWindows: number): void {
+  closeConfirmSubmitting = false;
+  closeConfirmDontAsk.checked = false;
+  closeConfirmDontAskRow.hidden = true;
+  closeConfirmCancelBtn.disabled = false;
+  closeConfirmOkBtn.disabled = false;
+
+  const parts: string[] = [];
+  if (activeDownloads > 0) {
+    parts.push(
+      `${activeDownloads} active ${activeDownloads === 1 ? "download" : "downloads"} will be canceled`,
+    );
+  }
+  if (privateWindows > 0) {
+    parts.push(
+      `${privateWindows} private ${privateWindows === 1 ? "window" : "windows"} and private browsing data will be cleared`,
+    );
+  }
+  closeConfirmTitle.textContent = "Restart Nimble to apply layout?";
+  closeConfirmBody.textContent = `${parts.join(", and ")}. Your regular tabs and workspaces will be saved before restarting.`;
+  closeConfirmOkBtn.textContent = "Save and restart";
+  if (!closeConfirmDialog.open) {
+    closeConfirmDialog.showModal();
+    closeConfirmCancelBtn.focus({ preventScroll: true });
+    alignBackdrop();
+    syncChromeInput(true);
+  }
+}
+
 function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): void {
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-appearance]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.prefAppearance === prefs.appearance));
@@ -3020,6 +3372,10 @@ function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): 
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-startup]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.prefStartup === prefs.startup));
   }
+  prefConfirmCloseTabsBtn.setAttribute(
+    "aria-checked",
+    String(prefs.confirmCloseMultipleTabs ?? true),
+  );
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-download]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.prefDownload === prefs.downloadBehavior));
   }
@@ -3165,6 +3521,7 @@ async function patchPreferences(update: {
   startup?: StartupPreference;
   downloadBehavior?: DownloadBehavior;
   downloadDir?: string;
+  confirmCloseMultipleTabs?: boolean;
 }): Promise<boolean> {
   try {
     settingsDlDirError.hidden = true;
@@ -3391,9 +3748,61 @@ function renderAddressSuggestions(items: AddressSuggestion[]): void {
   syncChromeInput();
 }
 
+function hasActiveInlineAutocomplete(): boolean {
+  if (!inlineAutocomplete) return false;
+  const start = addressInput.selectionStart ?? -1;
+  const end = addressInput.selectionEnd ?? -1;
+  return (
+    addressInput.value === inlineAutocomplete.completedText &&
+    start === inlineAutocomplete.typedPrefix.length &&
+    end === inlineAutocomplete.completedText.length &&
+    end > start
+  );
+}
+
+function clearInlineAutocomplete(restoreTyped = false): void {
+  if (restoreTyped && hasActiveInlineAutocomplete() && inlineAutocomplete) {
+    const typed = inlineAutocomplete.typedPrefix;
+    addressInput.value = typed;
+    addressInput.setSelectionRange(typed.length, typed.length);
+  }
+  inlineAutocomplete = null;
+}
+
+function acceptInlineAutocomplete(): boolean {
+  if (!hasActiveInlineAutocomplete() || !inlineAutocomplete) return false;
+  const accepted = inlineAutocomplete.completedText;
+  inlineAutocomplete = null;
+  addressAllowInlineAutocomplete = false;
+  addressTypedPrefix = accepted;
+  addressInput.value = accepted;
+  addressInput.setSelectionRange(accepted.length, accepted.length);
+  void queryAddressSuggestions();
+  return true;
+}
+
+function applyInlineAutocomplete(typed: string, items: AddressSuggestion[]): void {
+  if (!addressAllowInlineAutocomplete) return;
+  if (document.activeElement !== addressInput) return;
+  if (addressInput.value !== typed) return;
+  const caret = addressInput.selectionStart ?? -1;
+  if (caret !== typed.length || addressInput.selectionEnd !== typed.length) return;
+
+  const match = computeInlineAutocomplete(typed, items);
+  if (!match) {
+    inlineAutocomplete = null;
+    return;
+  }
+  inlineAutocomplete = match;
+  addressInput.value = match.completedText;
+  addressInput.setSelectionRange(typed.length, match.completedText.length);
+  setAddressIcon(addressLeadingIcon, match.suggestion.faviconDataUrl);
+}
+
 function closeAddressSuggestions(): void {
   addressQueryGeneration += 1;
   currentAddressQuery = null;
+  inlineAutocomplete = null;
   if (!addressSuggestions.hidden) renderAddressSuggestions([]);
 }
 
@@ -3405,6 +3814,7 @@ async function queryAddressSuggestions(): Promise<void> {
   if (!query || !latestSnapshot?.toolsVisible || document.activeElement !== addressInput) return;
 
   currentAddressQuery = draft;
+  addressTypedPrefix = draft;
   const generation = addressQueryGeneration;
   try {
     const result = await invoke<AddressSuggestionsResult>("query_address_suggestions", {
@@ -3419,6 +3829,7 @@ async function queryAddressSuggestions(): Promise<void> {
       && latestSnapshot.activeTab === result.tabId
       && latestSnapshot.activeWorkspaceId === result.workspaceId) {
       renderAddressSuggestions(result.items);
+      applyInlineAutocomplete(draft, result.items);
     }
   } catch {
     // Address navigation remains available if local suggestions could not be loaded.
@@ -3426,7 +3837,13 @@ async function queryAddressSuggestions(): Promise<void> {
 }
 
 async function submitAddress(suggestion?: AddressSuggestion): Promise<void> {
-  const input = suggestion?.url ?? suggestion?.searchQuery ?? addressInput.value;
+  const inlineMatch = !suggestion && hasActiveInlineAutocomplete() ? inlineAutocomplete : null;
+  const input =
+    suggestion?.url ??
+    suggestion?.searchQuery ??
+    inlineMatch?.resolvedUrl ??
+    inlineMatch?.completedText ??
+    addressInput.value;
   closeAddressSuggestions();
   const generation = addressQueryGeneration;
   try {
@@ -3461,6 +3878,95 @@ function resetAddressEditing(state: ShellSnapshot | null): void {
   if (state) {
     addressInput.value = addressDisplayFor(state);
     privacyControls.renderSiteInfoTrigger(state);
+  }
+}
+
+let lastCloseConfirmKey = "";
+let closeConfirmSubmitting = false;
+
+function renderCloseConfirmDialog(prompt: import("./types").CloseWindowPrompt | null): boolean {
+  const wasOpen = closeConfirmDialog.open;
+  if (!prompt) {
+    if (pendingLayoutRestartConfirm) {
+      return false;
+    }
+    lastCloseConfirmKey = "";
+    closeConfirmSubmitting = false;
+    if (wasOpen) {
+      closeConfirmDialog.close();
+      return true;
+    }
+    return false;
+  }
+  pendingLayoutRestartConfirm = null;
+
+  const key = `${prompt.tabCount}:${prompt.activeDownloads}:${prompt.isPrivate}:${prompt.restoresSession}`;
+  if (key !== lastCloseConfirmKey) {
+    lastCloseConfirmKey = key;
+    closeConfirmDontAsk.checked = false;
+    closeConfirmDontAskRow.hidden = !prompt.canDisablePrompt;
+    closeConfirmCancelBtn.disabled = false;
+    closeConfirmOkBtn.disabled = false;
+
+    if (prompt.activeDownloads > 0) {
+      const dlPlural = prompt.activeDownloads === 1 ? "download" : "downloads";
+      closeConfirmTitle.textContent = "Exit Nimble with active downloads?";
+      const tabNote =
+        prompt.tabCount > 1 ? ` You also have ${prompt.tabCount} open tabs in this window.` : "";
+      closeConfirmBody.textContent = `${prompt.activeDownloads} active ${dlPlural} will be canceled if you close now.${tabNote}`;
+      closeConfirmOkBtn.textContent = "Close & cancel downloads";
+    } else if (prompt.isPrivate) {
+      closeConfirmTitle.textContent = "Close private window?";
+      const tabWord = prompt.tabCount === 1 ? "1 private tab" : `${prompt.tabCount} private tabs`;
+      closeConfirmBody.textContent = `Leaving now will close ${tabWord} and immediately clear this private session's cookies and browsing data.`;
+      closeConfirmOkBtn.textContent = "Close private window";
+    } else {
+      closeConfirmTitle.textContent = `Close all ${prompt.tabCount} tabs?`;
+      closeConfirmBody.textContent = prompt.restoresSession
+        ? `You have ${prompt.tabCount} tabs open in this window. Your session will be saved so you can continue where you left off.`
+        : `You have ${prompt.tabCount} tabs open in this window. Leaving now will close all of them.`;
+      closeConfirmOkBtn.textContent = "Close all tabs";
+    }
+  }
+
+  if (!wasOpen) {
+    closeConfirmDialog.showModal();
+    closeConfirmCancelBtn.focus({ preventScroll: true });
+    return true;
+  }
+  return false;
+}
+
+async function submitCloseConfirmResponse(confirm: boolean): Promise<void> {
+  if (pendingLayoutRestartConfirm) {
+    const pending = pendingLayoutRestartConfirm;
+    pendingLayoutRestartConfirm = null;
+    if (closeConfirmDialog.open) {
+      closeConfirmDialog.close();
+    }
+    if (confirm) {
+      await commitBrowserLayoutRestart(pending.layout, {
+        confirmSafeguards: true,
+        resetAllPreferences: pending.resetAllPreferences,
+      });
+    }
+    return;
+  }
+  if (closeConfirmSubmitting) return;
+  closeConfirmSubmitting = true;
+  closeConfirmCancelBtn.disabled = true;
+  closeConfirmOkBtn.disabled = true;
+  try {
+    const next = await invoke<ShellSnapshot>("respond_close_window_prompt", {
+      confirm,
+      dontAskAgain: confirm && !closeConfirmDontAskRow.hidden ? closeConfirmDontAsk.checked : false,
+    });
+    render(next);
+  } catch (err) {
+    closeConfirmSubmitting = false;
+    closeConfirmCancelBtn.disabled = false;
+    closeConfirmOkBtn.disabled = false;
+    console.error(err);
   }
 }
 
@@ -3505,14 +4011,45 @@ function render(state: ShellSnapshot): void {
   }
 
   const privateMode = Boolean(state.privateMode);
+  const effectiveBrowserLayout = normalizeBrowserLayout(
+    state.browserLayout ?? state.preferences.browserLayout,
+  );
+  const isDockedChrome = isDockedBrowserLayout(effectiveBrowserLayout, Boolean(state.appMode));
+  const centeredShelfCollapsed =
+    effectiveBrowserLayout === "centered" &&
+    (state.preferences.verticalTabs || state.tabs.length <= 1);
   document.documentElement.dataset.appearance = privateMode
     ? "dark"
     : state.preferences.appearance;
+  document.documentElement.dataset.browserLayout = effectiveBrowserLayout;
+  document.documentElement.dataset.dockedChrome = String(isDockedChrome);
+  document.documentElement.dataset.centeredShelf = centeredShelfCollapsed
+    ? "collapsed"
+    : "visible";
+  document.body.dataset.browserLayout = effectiveBrowserLayout;
+  document.body.dataset.dockedChrome = String(isDockedChrome);
+  document.body.dataset.centeredShelf = centeredShelfCollapsed ? "collapsed" : "visible";
   document.body.dataset.private = String(privateMode);
   document.body.dataset.appMode = String(Boolean(state.appMode));
   const wasFullscreen = Boolean(previous?.fullscreen);
   const isFullscreen = Boolean(state.fullscreen);
   document.body.dataset.fullscreen = String(isFullscreen);
+  const chromeTopPx = computeChromeTopHeight(
+    effectiveBrowserLayout,
+    state.preferences.verticalTabs,
+    state.tabs.length,
+    isFullscreen,
+    Boolean(state.appMode),
+  );
+  document.documentElement.style.setProperty("--chrome-page-top", `${chromeTopPx}px`);
+  const panelTopPx = isDockedChrome
+    ? isFullscreen
+      ? 56
+      : chromeTopPx + 6
+    : isFullscreen
+      ? 80
+      : 128;
+  document.documentElement.style.setProperty("--floating-panel-top", `${panelTopPx}px`);
   fullscreenBtn.setAttribute("aria-pressed", String(isFullscreen));
   if (!wasFullscreen && isFullscreen) {
     showShellToast("Fullscreen — press Alt+F to exit");
@@ -3645,8 +4182,18 @@ function render(state: ShellSnapshot): void {
   );
   qrDialog.render(state.qrDialog ?? null);
 
-  const toolsVisibilityChanged = toolsController.isOpen() !== state.toolsVisible;
-  toolsController.setOpen(state.toolsVisible);
+  const toolsVisibilityChanged = isDockedChrome && !isFullscreen
+    ? false
+    : toolsController.isOpen() !== state.toolsVisible;
+  if (isDockedChrome && !isFullscreen) {
+    topRowEl.hidden = false;
+    topRowEl.inert = false;
+    topRowEl.dataset.phase = "open";
+    toolsScrimEl.hidden = true;
+    toolsScrimEl.dataset.phase = "closed";
+  } else {
+    toolsController.setOpen(state.toolsVisible);
+  }
 
   const setTriggerState = (btn: HTMLButtonElement, active: boolean) => {
     btn.setAttribute("aria-expanded", String(active));
@@ -3668,11 +4215,79 @@ function render(state: ShellSnapshot): void {
     : 0;
   downloadsProgressFill.style.transform = `scaleY(${fillScale})`;
 
-  if (popupMoved) {
-    popupPanelEl.style.setProperty("--popup-surface-x", `${state.popupRect.x}px`);
-  }
-  if (sidebarMoved) {
-    sidebarDrawerEl.style.setProperty("--sidebar-surface-x", `${state.sidebarRect.x}px`);
+  const positionDockedOverlays = (snap: ShellSnapshot): void => {
+    const pad = 22;
+    const vw = window.innerWidth || snap.viewport.width;
+    const clampLeft = (anchorRect: DOMRect, panelWidth: number, alignRight: boolean): number => {
+      const preferred = alignRight
+        ? anchorRect.right - panelWidth
+        : anchorRect.left;
+      return Math.round(Math.max(10, Math.min(vw - panelWidth - 10, preferred)));
+    };
+    const visibleRect = (el: HTMLElement | null): DOMRect | null => {
+      if (!el || el.hidden) return null;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? r : null;
+    };
+
+    if (snap.sidebarOpen) {
+      const anchor = visibleRect(sidebarToggleBtn) ?? visibleRect(menuBtn);
+      if (anchor) {
+        const left = clampLeft(anchor, 252, anchor.left > vw / 2);
+        sidebarDrawerEl.style.setProperty("--sidebar-surface-x", `${left - pad}px`);
+      }
+    }
+
+    if (snap.activePopup) {
+      const widthMap: Record<string, number> = {
+        "site-info": 356,
+        shields: 336,
+        downloads: 338,
+        extensions: 292,
+        menu: 324,
+      };
+      const panelWidth = widthMap[snap.activePopup] ?? 324;
+      let anchor: DOMRect | null = null;
+      let alignRight = true;
+      switch (snap.activePopup) {
+        case "site-info":
+          anchor =
+            visibleRect(document.getElementById("btn-site-info")) ?? visibleRect(omniboxPill);
+          alignRight = false;
+          break;
+        case "shields":
+          anchor = visibleRect(shieldsBtn) ?? visibleRect(omniboxPill);
+          alignRight = true;
+          break;
+        case "downloads":
+          anchor = visibleRect(downloadsBtn) ?? visibleRect(menuBtn);
+          alignRight = true;
+          break;
+        case "extensions":
+          anchor = visibleRect(extensionsBtn) ?? visibleRect(menuBtn);
+          alignRight = true;
+          break;
+        case "menu":
+          anchor = visibleRect(menuBtn);
+          alignRight = true;
+          break;
+      }
+      if (anchor) {
+        const left = clampLeft(anchor, panelWidth, alignRight);
+        popupPanelEl.style.setProperty("--popup-surface-x", `${left - pad}px`);
+      }
+    }
+  };
+
+  if (isDockedChrome) {
+    positionDockedOverlays(state);
+  } else {
+    if (popupMoved) {
+      popupPanelEl.style.setProperty("--popup-surface-x", `${state.popupRect.x}px`);
+    }
+    if (sidebarMoved) {
+      sidebarDrawerEl.style.setProperty("--sidebar-surface-x", `${state.sidebarRect.x}px`);
+    }
   }
   renderPopupKind(state.activePopup);
   if (state.activePopup === "site-info") {
@@ -3695,7 +4310,8 @@ function render(state: ShellSnapshot): void {
   const findVisibilityChanged = renderFindBar(state.findInPage);
   const promptVisibilityChanged =
     privacyControls.renderPermissionPrompt(state.permissionPrompt ?? null) ||
-    powerControls.renderSavePasswordPrompt(state.savePasswordPrompt ?? null);
+    powerControls.renderSavePasswordPrompt(state.savePasswordPrompt ?? null) ||
+    renderCloseConfirmDialog(state.closeWindowPrompt ?? null);
   if (state.activePopup === "downloads") {
     renderRecentDownloadsPopup(state.downloads);
   } else {
@@ -3713,6 +4329,7 @@ function render(state: ShellSnapshot): void {
   }
   if (state.activePage.kind === "settings") {
     renderSettingsPage(state.preferences, state.shields);
+    renderBrowserLayoutSettings(state);
     privacyControls.renderSettingsPrivacy(state.sitePermissions);
     powerControls.renderSettingsControls(state.preferences);
     if (previous?.activePage.kind !== "settings") {
@@ -3883,6 +4500,17 @@ async function init(): Promise<void> {
   };
   dragArea.addEventListener("mousedown", handleWindowTitlebarDrag);
   tabBarEl.addEventListener("mousedown", handleWindowTitlebarDrag);
+  topRowEl.addEventListener("mousedown", (event) => {
+    if (event.target === topRowEl) {
+      handleWindowTitlebarDrag(event);
+    }
+  });
+  const browserChromeEl = document.getElementById("browser-chrome");
+  browserChromeEl?.addEventListener("mousedown", (event) => {
+    if (event.target === browserChromeEl) {
+      handleWindowTitlebarDrag(event);
+    }
+  });
 
   topRowEl.addEventListener("transitionend", (event) => {
     if (event.target === topRowEl) {
@@ -4149,6 +4777,10 @@ async function init(): Promise<void> {
     const onWallpaperTrigger = Boolean(target.closest("#btn-choose-wallpaper"));
     const inPermissionPrompt = Boolean(target.closest("#permission-prompt"));
     const inSavePasswordPrompt = Boolean(target.closest("#save-password-prompt"));
+    const onAutofillBtn = Boolean(target.closest("#btn-autofill"));
+    if (powerControls.isPasswordModalOpen() && !inSavePasswordPrompt && !onAutofillBtn) {
+      powerControls.closePasswordPopover();
+    }
     const inFindBar = Boolean(target.closest("#find-bar"));
     const inExtensionHost = Boolean(target.closest("#extension-overlay-host"));
     const inOpenDialog = Boolean(target.closest("dialog[open]"));
@@ -4176,7 +4808,10 @@ async function init(): Promise<void> {
       !inOpenDialog;
 
     if (outsideFloatingChrome) {
-      if (latestSnapshot.toolsVisible || latestSnapshot.activeOverlay !== null) {
+      const dockedNow =
+        isDockedBrowserLayout(latestSnapshot.browserLayout, Boolean(latestSnapshot.appMode)) &&
+        !latestSnapshot.fullscreen;
+      if ((!dockedNow && latestSnapshot.toolsVisible) || latestSnapshot.activeOverlay !== null) {
         const returnFocusToWeb = !isInternalPage(latestSnapshot.activePage);
         resetAddressEditing(latestSnapshot);
         void invoke<ShellSnapshot>("dismiss_tools_outside")
@@ -4187,6 +4822,8 @@ async function init(): Promise<void> {
             }
           })
           .catch(console.error);
+      } else if (isEditingAddress) {
+        resetAddressEditing(latestSnapshot);
       }
       return;
     }
@@ -4434,6 +5071,14 @@ async function init(): Promise<void> {
   });
 
   menuNewTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
+  menuWorkspacesBtn.addEventListener("click", async () => {
+    const next = await invoke<ShellSnapshot>("toggle_overlay", { overlay: "sidebar" });
+    render(next);
+  });
+  menuExtensionsBtn.addEventListener("click", async () => {
+    const next = await invoke<ShellSnapshot>("toggle_overlay", { overlay: "extensions" });
+    render(next);
+  });
   menuDownloadsBtn.addEventListener("click", async () => {
     const next = await invoke<ShellSnapshot>("open_downloads_tab");
     render(next);
@@ -4528,6 +5173,91 @@ async function init(): Promise<void> {
       void invoke("focus_content").catch(() => {});
     }
   });
+  closeConfirmCancelBtn.addEventListener("click", () => {
+    void submitCloseConfirmResponse(false);
+  });
+  closeConfirmOkBtn.addEventListener("click", () => {
+    void submitCloseConfirmResponse(true);
+  });
+  closeConfirmDialog.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const button = event.key === "ArrowLeft" ? closeConfirmCancelBtn : closeConfirmOkBtn;
+    if (button.disabled) return;
+    event.preventDefault();
+    button.focus({ preventScroll: true });
+  });
+  closeConfirmDialog.addEventListener("click", (event) => {
+    if (isBackdropClick(closeConfirmDialog, event)) {
+      void submitCloseConfirmResponse(false);
+    }
+  });
+  closeConfirmDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    void submitCloseConfirmResponse(false);
+  });
+  closeConfirmDialog.addEventListener("close", () => {
+    alignBackdrop();
+    syncChromeInput(true);
+    if (latestSnapshot?.activePage.kind === "web") {
+      void invoke("focus_content").catch(() => {});
+    }
+  });
+  prefConfirmCloseTabsBtn.addEventListener("click", () => {
+    const on = prefConfirmCloseTabsBtn.getAttribute("aria-checked") === "true";
+    void patchPreferences({ confirmCloseMultipleTabs: !on });
+  });
+  const layoutPresetButtons = Array.from(
+    browserLayoutGrid.querySelectorAll<HTMLButtonElement>("[data-pref-layout]"),
+  );
+  const selectLayoutDraft = (presetId: import("./types").BrowserLayout) => {
+    if (browserLayoutSaving || latestSnapshot?.privateMode) return;
+    browserLayoutDraft = presetId;
+    browserLayoutError = "";
+    if (latestSnapshot) renderBrowserLayoutSettings(latestSnapshot);
+  };
+  for (let idx = 0; idx < layoutPresetButtons.length; idx += 1) {
+    const btn = layoutPresetButtons[idx];
+    btn.addEventListener("click", () => {
+      selectLayoutDraft(normalizeBrowserLayout(btn.dataset.prefLayout));
+    });
+    btn.addEventListener("keydown", (event) => {
+      if (browserLayoutSaving || latestSnapshot?.privateMode) return;
+      let nextIdx = -1;
+      if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+        nextIdx = (idx + 1) % layoutPresetButtons.length;
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+        nextIdx = (idx - 1 + layoutPresetButtons.length) % layoutPresetButtons.length;
+      } else if (event.key === "Home") {
+        nextIdx = 0;
+      } else if (event.key === "End") {
+        nextIdx = layoutPresetButtons.length - 1;
+      }
+      if (nextIdx >= 0) {
+        event.preventDefault();
+        const targetBtn = layoutPresetButtons[nextIdx];
+        selectLayoutDraft(normalizeBrowserLayout(targetBtn.dataset.prefLayout));
+        targetBtn.focus();
+      }
+    });
+  }
+  saveBrowserLayoutBtn.addEventListener("click", () => {
+    if (!latestSnapshot || browserLayoutSaving) return;
+    const applied = normalizeBrowserLayout(
+      latestSnapshot.browserLayout ?? latestSnapshot.preferences.browserLayout,
+    );
+    const target = browserLayoutDraft ?? applied;
+    if (!canCommitBrowserLayout(applied, target, browserLayoutSaving)) return;
+    void commitBrowserLayoutRestart(target);
+  });
+  retryBrowserLayoutBtn.addEventListener("click", () => {
+    if (!latestSnapshot || browserLayoutSaving) return;
+    const applied = normalizeBrowserLayout(
+      latestSnapshot.browserLayout ?? latestSnapshot.preferences.browserLayout,
+    );
+    const target = browserLayoutDraft ?? applied;
+    void commitBrowserLayoutRestart(target);
+  });
   webappForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     confirmWebappBtn.disabled = true;
@@ -4576,7 +5306,7 @@ async function init(): Promise<void> {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const focusables = Array.from(
       quickSettingsMenu.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
-    );
+    ).filter((button) => button.offsetWidth > 0);
     if (focusables.length === 0) return;
     event.preventDefault();
     const currentIdx = focusables.indexOf(document.activeElement as HTMLButtonElement);
@@ -4761,6 +5491,17 @@ async function init(): Promise<void> {
   });
 
   addressInput.addEventListener("input", (event) => {
+    clearInlineAutocomplete(false);
+    const inputType = event instanceof InputEvent ? event.inputType : "";
+    const isForwardInsert =
+      inputType === "insertText" || inputType === "insertCompositionText";
+    const caretAtEnd =
+      addressInput.selectionStart === addressInput.value.length &&
+      addressInput.selectionEnd === addressInput.value.length;
+    addressAllowInlineAutocomplete =
+      isForwardInsert && caretAtEnd && addressInput.value.trim().length > 0;
+    addressTypedPrefix = addressInput.value;
+
     if (inlineInputError) {
       inlineInputError = null;
       if (latestSnapshot) {
@@ -4774,6 +5515,7 @@ async function init(): Promise<void> {
 
   addressInput.addEventListener("compositionstart", () => {
     addressCompositionStartValue = addressInput.value;
+    addressAllowInlineAutocomplete = false;
     closeAddressSuggestions();
   });
 
@@ -4788,25 +5530,49 @@ async function init(): Promise<void> {
       if (event.key === "Escape") event.stopPropagation();
       return;
     }
+    if (
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.key === "ArrowRight" || event.key === "End") &&
+      hasActiveInlineAutocomplete()
+    ) {
+      event.preventDefault();
+      acceptInlineAutocomplete();
+      return;
+    }
     if (addressSuggestions.hidden) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
+      clearInlineAutocomplete(true);
       closeAddressSuggestions();
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
+      clearInlineAutocomplete(false);
+      addressAllowInlineAutocomplete = false;
       const count = addressSuggestionItems.length;
+      if (count === 0) return;
       const next = event.key === "ArrowDown"
         ? (activeAddressSuggestion + 1) % count
         : activeAddressSuggestion <= 0 ? count - 1 : activeAddressSuggestion - 1;
       selectAddressSuggestion(next);
+      const chosen = addressSuggestionItems[next];
+      if (chosen) {
+        const preview = chosen.searchQuery ?? chosen.displayUrl ?? chosen.url ?? addressTypedPrefix;
+        addressInput.value = preview;
+        addressInput.setSelectionRange(preview.length, preview.length);
+      }
     }
   });
 
   addressInput.addEventListener("blur", () => {
+    clearInlineAutocomplete(false);
+    addressAllowInlineAutocomplete = false;
     closeAddressSuggestions();
     addressCompositionStartValue = null;
     isEditingAddress = false;
@@ -4884,6 +5650,7 @@ async function init(): Promise<void> {
       wallpaperControls.isOpen() ||
       qrDialog.isOpen() ||
       webappDialog.open ||
+      closeConfirmDialog.open ||
       privacyControls.isDeleteDataOpen() ||
       powerControls.isTaskManagerOpen() ||
       powerControls.isTranslateOpen() ||
@@ -5207,6 +5974,13 @@ async function init(): Promise<void> {
   } catch {
     document.documentElement.dataset.os = "linux";
   }
+  const engines = { linux: "WebKitGTK 4.1", windows: "WebView2", macos: "WKWebView" };
+  const settingsVersion = document.getElementById("settings-footer-version");
+  const aboutVersion = document.getElementById("about-version-primary");
+  const aboutEngine = document.getElementById("about-version-secondary");
+  if (settingsVersion) settingsVersion.textContent = `v ${appVersion}`;
+  if (aboutVersion) aboutVersion.textContent = `Nimble ${appVersion} (${platformInfo.arch})`;
+  if (aboutEngine) aboutEngine.textContent = `Tauri 2 · ${engines[platformInfo.os]} · Rust`;
 
   const initial = await invoke<ShellSnapshot>("get_shell_state");
   render(initial);
