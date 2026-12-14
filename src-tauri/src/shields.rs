@@ -10,7 +10,7 @@ const MAX_CUSTOM_RULES: usize = 2000;
 const MAX_BLOCKED_DOMAINS_PER_TAB: usize = 32;
 
 // Bump version suffixes whenever bundled rules change so cached WebKit DFAs recompile cleanly.
-pub const FILTER_ID_STANDARD: &str = "nimble-shields-standard-v2";
+pub const FILTER_ID_STANDARD: &str = "nimble-shields-standard-v3";
 pub const FILTER_ID_STRICT: &str = "nimble-shields-strict-v2";
 pub const FILTER_ID_HTTPS: &str = "nimble-shields-https-v1";
 pub const FILTER_ID_SCRIPTS: &str = "nimble-shields-scripts-v1";
@@ -586,7 +586,6 @@ const STANDARD_URL_PATTERNS: &[&str] = &[
     "^https?://([a-z0-9-]+\\.)*youtube\\.com/ptracking",
     "^https?://([a-z0-9-]+\\.)*youtube\\.com/api/stats/ads",
     "^https?://([a-z0-9-]+\\.)*youtube\\.com/api/stats/qoe\\?.*adformat=",
-    "^https?://([a-z0-9-]+\\.)*youtube\\.com/youtubei/v1/log_event",
     "^https?://([a-z0-9-]+\\.)*youtube\\.com/get_midroll_info",
     "^https?://([a-z0-9-]+\\.)*pinterest\\.com/ct\\.html",
     "^https?://([a-z0-9-]+\\.)*pinterest\\.com/v3/offsite/",
@@ -959,7 +958,6 @@ pub fn matched_blocked_domain(
         && (path.starts_with("/pagead/")
             || path.starts_with("/ptracking")
             || path.starts_with("/api/stats/ads")
-            || path.starts_with("/youtubei/v1/log_event")
             || path.starts_with("/get_midroll_info")))
         || (host.ends_with("pinterest.com")
             && (path.starts_with("/ct.html")
@@ -1507,24 +1505,35 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
       });
     } catch (_) {}
 
-    // Prune ads from /youtubei/v1/player JSON responses fetched dynamically during SPA navigation.
+    // Prune ads from /youtubei/v1/player JSON responses only (never the InnerTube watch-next
+    // endpoint, which serves comments, recommendations, and SPA watch transitions). Always clone
+    // headers without stale `content-encoding`/`content-length` and preserve `res.url` so
+    // YouTube's Polymer client never chokes on corrupted decompressed responses.
     const origFetch = window.fetch;
     if (typeof origFetch === 'function') {
       window.fetch = function(input, init) {
         const url = typeof input === 'string' ? input : (input && input.url) || '';
         const resPromise = origFetch.apply(this, arguments);
-        if (url.includes('/youtubei/v1/player') || url.includes('/youtubei/v1/next')) {
+        if (url.includes('/youtubei/v1/player')) {
           return resPromise.then((res) => {
             try {
+              if (!res || !res.ok) return res;
               const cloned = res.clone();
               return cloned.json().then((data) => {
                 if (!pruneAdKeys(data)) return res;
                 reportBlock('youtube.com');
-                return new Response(JSON.stringify(data), {
+                const headers = new Headers(res.headers);
+                headers.delete('content-encoding');
+                headers.delete('content-length');
+                const patched = new Response(JSON.stringify(data), {
                   status: res.status,
                   statusText: res.statusText,
-                  headers: res.headers,
+                  headers,
                 });
+                try {
+                  Object.defineProperty(patched, 'url', { value: res.url });
+                } catch (_) {}
+                return patched;
               }).catch(() => res);
             } catch (_) {
               return res;
@@ -1535,30 +1544,90 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
       };
     }
 
-    // Fallback: if a video ad still enters the player, mute + seek to end + click Skip immediately.
-    const checkVideoAd = () => {
-      const player = document.querySelector('.html5-video-player');
-      if (!player || !player.classList.contains('ad-showing')) return;
+    // Fallback: observe ONLY `.html5-video-player`'s own `class` attribute (never `document.body`
+    // with `subtree: true`) so an active ad is cleanly muted + skipped without spamming DOM/MSE
+    // or breaking content playback after the ad finishes.
+    let adActive = false;
+    let savedMuted = false;
+    let lastHandledAdSig = '';
+    let observedPlayer = null;
+    let attachRetries = 0;
+
+    const handlePlayerClass = () => {
+      const player = observedPlayer && observedPlayer.isConnected
+        ? observedPlayer
+        : document.querySelector('.html5-video-player');
+      if (!player) return;
       const video = player.querySelector('video');
-      if (video && Number.isFinite(video.duration) && video.duration > 0) {
-        video.muted = true;
-        try { video.currentTime = video.duration; } catch (_) {}
+      const showingAd = player.classList.contains('ad-showing');
+
+      if (!showingAd) {
+        if (adActive) {
+          adActive = false;
+          lastHandledAdSig = '';
+          if (video) {
+            try { video.muted = savedMuted; } catch (_) {}
+          }
+        }
+        return;
       }
-      const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
-      if (skip) skip.click();
-      reportBlock('youtube.com');
-    };
-    const observer = new MutationObserver(checkVideoAd);
-    const startObserver = () => {
-      if (document.body) {
-        observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['class'] });
-        checkVideoAd();
+
+      if (!adActive) {
+        adActive = true;
+        savedMuted = video ? Boolean(video.muted) : false;
+        reportBlock('youtube.com');
+      }
+
+      const skip = player.querySelector(
+        '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern'
+      );
+      if (skip && skip.offsetParent !== null) {
+        try { skip.click(); } catch (_) {}
+      }
+
+      if (video) {
+        try { video.muted = true; } catch (_) {}
+        if (
+          Number.isFinite(video.duration) &&
+          video.duration > 0.25 &&
+          video.readyState >= 2
+        ) {
+          const adSig = `${video.currentSrc || ''}|${video.duration.toFixed(2)}`;
+          if (adSig !== lastHandledAdSig && video.currentTime < video.duration - 0.25) {
+            lastHandledAdSig = adSig;
+            try { video.currentTime = Math.max(0, video.duration - 0.05); } catch (_) {}
+          }
+        }
       }
     };
+
+    const playerObserver = new MutationObserver(handlePlayerClass);
+    const attachPlayerObserver = () => {
+      const player = document.querySelector('.html5-video-player');
+      if (!player) {
+        if (attachRetries < 25) {
+          attachRetries += 1;
+          window.setTimeout(attachPlayerObserver, 400);
+        }
+        return;
+      }
+      attachRetries = 0;
+      if (observedPlayer !== player) {
+        playerObserver.disconnect();
+        observedPlayer = player;
+        playerObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
+      }
+      handlePlayerClass();
+    };
+
+    window.addEventListener('yt-navigate-finish', () => {
+      attachRetries = 0;
+      attachPlayerObserver();
+    });
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+      document.addEventListener('DOMContentLoaded', attachPlayerObserver, { once: true });
     } else {
-      startObserver();
+      attachPlayerObserver();
     }
   }
 
@@ -1607,15 +1676,41 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
 pub mod linux {
     use super::*;
     use glib::translate::{FromGlibPtrFull, ToGlibPtr};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, CString};
     use std::path::PathBuf;
     use std::ptr::{self, NonNull};
     use std::rc::Rc;
+    use std::time::Duration;
     use webkit2gtk::{
         UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
         UserScriptInjectionTime, ffi,
     };
+
+    const FILTER_STORE_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn wait_for_filter_slot(
+        result_slot: &Rc<RefCell<Option<Result<ContentFilter, String>>>>,
+        op_name: &str,
+    ) -> Result<ContentFilter, String> {
+        let main = glib::MainContext::default();
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_inner = Rc::clone(&timed_out);
+        let timeout_id = glib::timeout_add_local_once(FILTER_STORE_SYNC_TIMEOUT, move || {
+            timed_out_inner.set(true);
+            glib::MainContext::default().wakeup();
+        });
+        while result_slot.borrow().is_none() && !timed_out.get() {
+            main.iteration(true);
+        }
+        if !timed_out.get() {
+            timeout_id.remove();
+        }
+        result_slot
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| Err(format!("content filter {op_name} timed out")))
+    }
 
     /// Safe refcounted wrapper around `WebKitUserContentFilter`.
     pub struct ContentFilter(NonNull<ffi::WebKitUserContentFilter>);
@@ -1705,14 +1800,7 @@ pub mod linux {
                 );
             }
 
-            let main = glib::MainContext::default();
-            while result_slot.borrow().is_none() {
-                main.iteration(true);
-            }
-            result_slot
-                .borrow_mut()
-                .take()
-                .expect("filter load result present")
+            wait_for_filter_slot(&result_slot, "load")
         }
 
         pub fn save_sync(
@@ -1767,14 +1855,7 @@ pub mod linux {
                 );
             }
 
-            let main = glib::MainContext::default();
-            while result_slot.borrow().is_none() {
-                main.iteration(true);
-            }
-            result_slot
-                .borrow_mut()
-                .take()
-                .expect("filter save result present")
+            wait_for_filter_slot(&result_slot, "save")
         }
 
         pub fn load_or_save_sync(
@@ -1962,21 +2043,59 @@ pub mod linux {
         }
     }
 
+    thread_local! {
+        static ENGINE_BUSY: Cell<bool> = const { Cell::new(false) };
+    }
+
     pub fn ensure_engine(store_dir: &Path, custom_rules: &str) -> Result<(), String> {
-        ENGINE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if let Some(engine) = slot.as_mut()
-                && engine.store_dir == store_dir
-            {
-                if engine.custom_source != custom_rules {
-                    let _ = engine.update_custom_rules(custom_rules);
+        enum Action {
+            Ready,
+            UpdateCustom,
+            Build,
+        }
+
+        let action = ENGINE.with(|slot| {
+            let borrow = slot.borrow();
+            match borrow.as_ref() {
+                Some(engine) if engine.store_dir == store_dir => {
+                    if engine.custom_source != custom_rules {
+                        Action::UpdateCustom
+                    } else {
+                        Action::Ready
+                    }
                 }
-                return Ok(());
+                _ => Action::Build,
             }
-            let engine = CompiledShieldsEngine::build(store_dir, custom_rules)?;
-            *slot = Some(engine);
-            Ok(())
-        })
+        });
+
+        match action {
+            Action::Ready => Ok(()),
+            Action::UpdateCustom => {
+                if ENGINE_BUSY.with(|busy| busy.replace(true)) {
+                    return Err("shields engine busy".to_string());
+                }
+                let taken = ENGINE.with(|slot| slot.borrow_mut().take());
+                let res = if let Some(mut engine) = taken {
+                    let update_res = engine.update_custom_rules(custom_rules);
+                    ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
+                    update_res.map(|_| ())
+                } else {
+                    Ok(())
+                };
+                ENGINE_BUSY.with(|busy| busy.set(false));
+                res
+            }
+            Action::Build => {
+                if ENGINE_BUSY.with(|busy| busy.replace(true)) {
+                    return Err("shields engine busy".to_string());
+                }
+                let built = CompiledShieldsEngine::build(store_dir, custom_rules);
+                ENGINE_BUSY.with(|busy| busy.set(false));
+                let engine = built?;
+                ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
+                Ok(())
+            }
+        }
     }
 
     pub fn apply_site_config_to_manager(
@@ -2002,13 +2121,19 @@ pub mod linux {
         custom_rules: &str,
     ) -> Result<usize, String> {
         ensure_engine(store_dir, custom_rules)?;
-        ENGINE.with(|slot| {
-            if let Some(engine) = slot.borrow_mut().as_mut() {
-                engine.update_custom_rules(custom_rules)
-            } else {
-                Ok(0)
-            }
-        })
+        if ENGINE_BUSY.with(|busy| busy.replace(true)) {
+            return Err("shields engine busy".to_string());
+        }
+        let taken = ENGINE.with(|slot| slot.borrow_mut().take());
+        let res = if let Some(mut engine) = taken {
+            let update_res = engine.update_custom_rules(custom_rules);
+            ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
+            update_res
+        } else {
+            Ok(0)
+        };
+        ENGINE_BUSY.with(|busy| busy.set(false));
+        res
     }
 
     pub fn match_blocked_resource(resource_url: &str, level: BlockingLevel) -> Option<String> {
@@ -2352,5 +2477,37 @@ youtube.com##.promo-slot
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn youtube_shields_scriptlet_and_rules_preserve_innertube_and_playback() {
+        let custom = HashSet::new();
+        assert_eq!(FILTER_ID_STANDARD, "nimble-shields-standard-v3");
+        // log_event must not be blocked (causes Polymer / anti-adblock instability).
+        assert!(
+            matched_blocked_domain(
+                "https://www.youtube.com/youtubei/v1/log_event?alt=json",
+                BlockingLevel::Standard,
+                &custom,
+            )
+            .is_none()
+        );
+        let std_json = String::from_utf8(standard_filter_json()).expect("utf8 filter json");
+        assert!(!std_json.contains("youtubei/v1/log_event"));
+
+        // Scriptlet must only touch /youtubei/v1/player, never /youtubei/v1/next (comments/SPA nav).
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("/youtubei/v1/player"));
+        assert!(!COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("/youtubei/v1/next"));
+        // Patched responses must strip compressed encoding/length headers and preserve res.url.
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("headers.delete('content-encoding')"));
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("headers.delete('content-length')"));
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("Object.defineProperty(patched, 'url'"));
+        // Must NOT attach a subtree class MutationObserver to document.body (freezes/loops YouTube).
+        assert!(
+            !COSMETIC_AND_VIDEO_ADBLOCK_JS
+                .contains("observer.observe(document.body, { attributes: true, subtree: true")
+        );
+        // Must restore video.muted after an ad finishes.
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("video.muted = savedMuted"));
     }
 }

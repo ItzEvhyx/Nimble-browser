@@ -20,11 +20,12 @@ fn main() -> ExitCode {
         // overwriting PipeWire/WirePlumber's per-app volume — while avoiding both WebKitGTK's
         // crashing experimental WEBKIT_GST_ENABLE_AUDIO_MIXER and `pipewiresink`'s MSE stalls.
         // SAFETY: Called at process start before any threads are spawned.
-        let pipewire_running = std::env::var_os("XDG_RUNTIME_DIR")
+        let pipewire_alsa_ready = std::env::var_os("XDG_RUNTIME_DIR")
             .map(|dir| std::path::Path::new(&dir).join("pipewire-0").exists())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && nimble_lib::platform::has_pipewire_alsa_bridge();
         unsafe {
-            if pipewire_running && std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+            if pipewire_alsa_ready && std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
                 std::env::set_var("GST_PLUGIN_FEATURE_RANK", "alsasink:300");
             }
             if std::env::var_os("PIPEWIRE_PROPS").is_none() {

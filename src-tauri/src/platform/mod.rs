@@ -174,16 +174,52 @@ pub fn open_path_with_os(path: &Path) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let gio_attempt = Command::new("gio").arg("open").arg(path).spawn();
+        // Strip Nimble's WebKit process-name LD_PRELOAD shim before launching external desktop apps.
+        let gio_attempt = Command::new("gio")
+            .env_remove("LD_PRELOAD")
+            .arg("open")
+            .arg(path)
+            .spawn();
         if gio_attempt.is_ok() {
             return Ok(());
         }
         Command::new("xdg-open")
+            .env_remove("LD_PRELOAD")
             .arg(path)
             .spawn()
             .map_err(|err| format!("failed to open path: {err}"))?;
         Ok(())
     }
+}
+
+/// Checks whether the `pipewire-alsa` bridge (both ALSA routing config and PCM plugin `.so`)
+/// is installed in the provided search directories.
+pub fn has_pipewire_alsa_bridge_in(conf_dirs: &[&Path], lib_dirs: &[&Path]) -> bool {
+    const CONF_NAMES: &[&str] = &["99-pipewire-default.conf", "50-pipewire.conf"];
+    const MODULE_NAME: &str = "libasound_module_pcm_pipewire.so";
+
+    let has_conf = conf_dirs
+        .iter()
+        .any(|dir| CONF_NAMES.iter().any(|name| dir.join(name).exists()));
+    let has_module = lib_dirs.iter().any(|dir| dir.join(MODULE_NAME).exists());
+    has_conf && has_module
+}
+
+/// Returns `true` when the system has `pipewire-alsa` installed so GStreamer's `alsasink`
+/// routes safely through PipeWire rather than trying to open raw hardware ALSA directly.
+#[cfg(target_os = "linux")]
+pub fn has_pipewire_alsa_bridge() -> bool {
+    const CONF_DIRS: &[&str] = &["/etc/alsa/conf.d", "/usr/share/alsa/alsa.conf.d"];
+    const LIB_DIRS: &[&str] = &[
+        "/usr/lib/alsa-lib",
+        "/usr/lib64/alsa-lib",
+        "/usr/lib/x86_64-linux-gnu/alsa-lib",
+        "/usr/lib/aarch64-linux-gnu/alsa-lib",
+        "/usr/lib/i386-linux-gnu/alsa-lib",
+    ];
+    let conf_paths: Vec<&Path> = CONF_DIRS.iter().map(Path::new).collect();
+    let lib_paths: Vec<&Path> = LIB_DIRS.iter().map(Path::new).collect();
+    has_pipewire_alsa_bridge_in(&conf_paths, &lib_paths)
 }
 
 /// Reveals a local file inside the OS file manager (selecting it where supported).
@@ -237,5 +273,41 @@ mod tests {
             assert_eq!(info.primary_modifier, "Ctrl");
             assert!(info.supports_docked_inspector);
         }
+    }
+
+    #[test]
+    fn pipewire_alsa_bridge_requires_both_config_and_plugin_module() {
+        let base = std::env::temp_dir().join(format!(
+            "nimble-pw-alsa-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let conf_dir = base.join("conf.d");
+        let lib_dir = base.join("alsa-lib");
+        std::fs::create_dir_all(&conf_dir).expect("create conf_dir");
+        std::fs::create_dir_all(&lib_dir).expect("create lib_dir");
+
+        assert!(!has_pipewire_alsa_bridge_in(
+            &[conf_dir.as_path()],
+            &[lib_dir.as_path()]
+        ));
+
+        std::fs::write(conf_dir.join("99-pipewire-default.conf"), b"# pw").expect("write conf");
+        assert!(!has_pipewire_alsa_bridge_in(
+            &[conf_dir.as_path()],
+            &[lib_dir.as_path()]
+        ));
+
+        std::fs::write(lib_dir.join("libasound_module_pcm_pipewire.so"), b"so")
+            .expect("write module");
+        assert!(has_pipewire_alsa_bridge_in(
+            &[conf_dir.as_path()],
+            &[lib_dir.as_path()]
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

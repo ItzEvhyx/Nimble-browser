@@ -1278,7 +1278,7 @@ impl ShellSnapshot {
         self.content_rect
     }
 
-    fn visible_web_tabs(&self) -> Vec<(u64, LogicalRect)> {
+    pub(crate) fn visible_web_tabs(&self) -> Vec<(u64, LogicalRect)> {
         self.tabs
             .iter()
             .filter(|tab| {
@@ -1655,6 +1655,45 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     }
 }
 
+/// Schedules `sync_non_linux_layers` asynchronously on the Tauri runtime, coalescing bursts per
+/// window so synchronous `#[tauri::command]` invocations inside WebView2's `WebMessageReceived`
+/// callback never re-entrantly block on Win32/COM bounds or Z-order calls.
+#[cfg(not(target_os = "linux"))]
+fn schedule_non_linux_layers(app: &AppHandle, win: &str) {
+    static PENDING_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let pending = PENDING_WINDOWS.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_spawn = {
+        let mut set = pending.lock().expect("pending layer sync lock poisoned");
+        set.insert(win.to_string())
+    };
+    if !should_spawn {
+        return;
+    }
+    let app_h = app.clone();
+    let win_l = win.to_string();
+    tauri::async_runtime::spawn(async move {
+        {
+            let mut set = pending.lock().expect("pending layer sync lock poisoned");
+            set.remove(&win_l);
+        }
+        sync_non_linux_layers(&app_h, &win_l);
+    });
+}
+
+/// Returns `true` when Nimble's native key-event capture should immediately intercept a zoom
+/// shortcut (`Ctrl++`, `Ctrl+-`, `Ctrl+0`) rather than letting the active webpage see the
+/// `keydown` event first (so canvas/editor web apps like Figma, Canva, Google Maps, and
+/// Excalidraw can call `event.preventDefault()` and zoom their own viewport).
+pub(crate) fn should_capture_zoom_shortcut_natively(
+    active_is_internal: bool,
+    is_pdf: bool,
+    shell_focused: bool,
+    inspector_focused: bool,
+    shortcut_customized: bool,
+) -> bool {
+    active_is_internal || is_pdf || shell_focused || inspector_focused || shortcut_customized
+}
+
 /// Returns `true` when the key combination matches Nimble's floating browser controls shortcut:
 /// - Windows & Linux: `Alt+S`
 /// - macOS: `Cmd+S` (passed via `ctrl_held` because AppKit maps `⌘` onto the primary modifier slot)
@@ -1765,6 +1804,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         dismissable_tools,
         active_tab,
         active_is_internal,
+        active_is_pdf,
         bm_shortcuts,
         prefs,
     ) = {
@@ -1782,6 +1822,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
             has_dismissable_floating_tools(&inner.snapshot),
             inner.snapshot.active_tab,
             inner.snapshot.active_page.is_internal(),
+            matches!(inner.snapshot.active_page, ShellPage::PdfViewer { .. }),
             browser.bettermarks.shortcuts(),
             browser.preferences_for(win).clone(),
         )
@@ -2099,6 +2140,15 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
     if matches_action("zoom-in")
         || (!prefs.is_shortcut_custom("zoom-in") && ctrl_held && !alt_held && key_str == "equal")
     {
+        if !should_capture_zoom_shortcut_natively(
+            active_is_internal,
+            active_is_pdf,
+            false,
+            false,
+            prefs.is_shortcut_custom("zoom-in"),
+        ) {
+            return false;
+        }
         let app_h = app.clone();
         let w = win.to_string();
         tauri::async_runtime::spawn(async move {
@@ -2121,6 +2171,15 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
     }
 
     if matches_action("zoom-out") {
+        if !should_capture_zoom_shortcut_natively(
+            active_is_internal,
+            active_is_pdf,
+            false,
+            false,
+            prefs.is_shortcut_custom("zoom-out"),
+        ) {
+            return false;
+        }
         let app_h = app.clone();
         let w = win.to_string();
         tauri::async_runtime::spawn(async move {
@@ -2143,6 +2202,15 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
     }
 
     if matches_action("zoom-reset") {
+        if !should_capture_zoom_shortcut_natively(
+            active_is_internal,
+            active_is_pdf,
+            false,
+            false,
+            prefs.is_shortcut_custom("zoom-reset"),
+        ) {
+            return false;
+        }
         let app_h = app.clone();
         let w = win.to_string();
         tauri::async_runtime::spawn(async move {
@@ -2352,6 +2420,7 @@ fn init_linux_shell_layers(
             settings.set_enable_webrtc(false);
             settings.set_enable_dns_prefetching(false);
             settings.set_enable_developer_extras(false);
+            settings.set_javascript_can_access_clipboard(true);
         }
 
         // Permanently lock the trusted shell chrome at 1.0x zoom & 1.0x magnification so
@@ -4128,7 +4197,7 @@ fn execute_surface_plan(
     #[cfg(not(target_os = "linux"))]
     {
         if plan.content_bounds_changed || plan.chrome_bounds_changed || plan.input_region_changed {
-            sync_non_linux_layers(app, win);
+            schedule_non_linux_layers(app, win);
         }
     }
 }
@@ -5394,8 +5463,10 @@ fn nimble_spell_and_a11y_user_script(
   document.addEventListener("contextmenu", function(ev) {{
     captureContextTarget(ev);
   }}, true);
+  var selTimer = 0;
   document.addEventListener("selectionchange", function() {{
-    captureContextTarget(null);
+    clearTimeout(selTimer);
+    selTimer = setTimeout(function() {{ captureContextTarget(null); }}, 120);
   }}, true);
 }})();"#,
     );
@@ -5816,6 +5887,113 @@ fn nimble_auth_user_script() -> webkit2gtk::UserScript {
 }
 
 #[cfg(target_os = "linux")]
+fn nimble_zoom_user_script() -> webkit2gtk::UserScript {
+    webkit2gtk::UserScript::new(
+        r#"(function() {
+  if (window.__nimbleZoomBridgeInstalled) return;
+  window.__nimbleZoomBridgeInstalled = true;
+
+  function postZoom(kind) {
+    try {
+      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleZoom;
+      if (h) h.postMessage(kind);
+    } catch (_) {}
+  }
+
+  var wheelAcc = 0;
+  var wheelLastAt = 0;
+
+  function onWheel(ev) {
+    if (!ev.ctrlKey || ev.altKey || ev.metaKey || ev.defaultPrevented) return;
+    var dy = ev.deltaY;
+    if (!Number.isFinite(dy) || dy === 0) return;
+    if (ev.deltaMode === 1) dy *= 40;
+    else if (ev.deltaMode === 2) dy *= 120;
+    Promise.resolve().then(function() {
+      if (ev.defaultPrevented) return;
+      var now = performance.now();
+      if (now - wheelLastAt > 240) wheelAcc = 0;
+      wheelLastAt = now;
+      wheelAcc += dy;
+      var threshold = 28;
+      if (wheelAcc <= -threshold) {
+        wheelAcc = 0;
+        postZoom("in");
+      } else if (wheelAcc >= threshold) {
+        wheelAcc = 0;
+        postZoom("out");
+      }
+    });
+  }
+
+  function onKeyDown(ev) {
+    if (!ev.ctrlKey || ev.altKey || ev.metaKey || ev.defaultPrevented) return;
+    var kind = null;
+    if (ev.key === "+" || ev.key === "=" || ev.code === "Equal" || ev.code === "NumpadAdd") {
+      kind = "in";
+    } else if (ev.key === "-" || ev.key === "_" || ev.code === "Minus" || ev.code === "NumpadSubtract") {
+      kind = "out";
+    } else if (ev.key === "0" || ev.code === "Digit0" || ev.code === "Numpad0") {
+      kind = "reset";
+    }
+    if (!kind) return;
+    Promise.resolve().then(function() {
+      if (ev.defaultPrevented) return;
+      postZoom(kind);
+    });
+  }
+
+  function attachLate() {
+    window.removeEventListener("wheel", onWheel, false);
+    window.removeEventListener("keydown", onKeyDown, false);
+    window.addEventListener("wheel", onWheel, { capture: false, passive: true });
+    window.addEventListener("keydown", onKeyDown, false);
+  }
+
+  attachLate();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", attachLate, { once: true });
+  }
+  window.addEventListener("load", attachLate, { once: true });
+})();"#,
+        webkit2gtk::UserContentInjectedFrames::AllFrames,
+        webkit2gtk::UserScriptInjectionTime::End,
+        &[],
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn attach_zoom_handler_to_manager(
+    app: &AppHandle,
+    win: &str,
+    manager: &webkit2gtk::UserContentManager,
+) {
+    use webkit2gtk::UserContentManagerExt;
+
+    manager.add_script(&nimble_zoom_user_script());
+    if !manager.register_script_message_handler("nimbleZoom") {
+        return;
+    }
+
+    let app_zoom = app.clone();
+    let win_zoom = win.to_string();
+    manager.connect_script_message_received(Some("nimbleZoom"), move |_mgr, js_result| {
+        let Some(val) = js_result.js_value() else {
+            return;
+        };
+        let action = match val.to_string().trim() {
+            "in" => ZoomAction::In,
+            "out" => ZoomAction::Out,
+            "reset" => ZoomAction::Reset,
+            _ => return,
+        };
+        let state = app_zoom.state::<ShellState>();
+        let _ = apply_tab_zoom(&app_zoom, &state, &win_zoom, action);
+    });
+}
+
+#[cfg(target_os = "linux")]
 fn create_tab_user_content_manager(
     app: &AppHandle,
     win: &str,
@@ -5838,6 +6016,7 @@ fn create_tab_user_content_manager(
     };
 
     attach_spellcheck_handler_to_manager(app, win, id, &manager, &prefs);
+    attach_zoom_handler_to_manager(app, win, &manager);
 
     if !is_private_win && manager.register_script_message_handler("nimbleAuth") {
         let auth_script = nimble_auth_user_script();
@@ -5998,6 +6177,7 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
             prefs.spellcheck_enabled,
             &prefs.default_font_family,
         ));
+        manager.add_script(&nimble_zoom_user_script());
     }
 }
 
@@ -6142,6 +6322,11 @@ fn attach_webkit_policy_and_new_window(
             let (host_opt, perms) =
                 site_permissions_for_window_url(&state, &win_for_perm, &current_url);
 
+            if request.type_().name() == "WebKitClipboardPermissionRequest" {
+                request.allow();
+                return true;
+            }
+
             if request.is::<DeviceInfoPermissionRequest>() {
                 if perms.camera == PermissionState::Allow
                     || perms.microphone == PermissionState::Allow
@@ -6239,10 +6424,8 @@ fn attach_webkit_policy_and_new_window(
             prewarmed: bool,
         }
 
-        let app_for_scroll = app.clone();
         let win_for_scroll = win.to_string();
         let win_for_mag = win.to_string();
-        let zoom_acc = RefCell::new(SmoothZoomAccumulator::default());
         let pinch_state = Rc::new(RefCell::new(LinuxPinchState::default()));
         let dispatching_synth = Rc::new(Cell::new(false));
 
@@ -6376,14 +6559,10 @@ fn attach_webkit_policy_and_new_window(
                 && let Some(scroll) = ev.downcast_ref::<gdk::EventScroll>()
                 && scroll.state().contains(gdk::ModifierType::CONTROL_MASK)
             {
+                // Defer backdrop capture during Ctrl+Wheel, but let the event reach WebKit so
+                // canvas/map apps (Figma, Canva, Google Maps, Excalidraw) can preventDefault()
+                // before `nimble_zoom_user_script` falls back to browser zoom.
                 backdrop::defer_during_zoom(&win_for_scroll);
-                if let Some(action) =
-                    handle_ctrl_scroll_zoom(scroll, &mut zoom_acc.borrow_mut(), Instant::now())
-                {
-                    let shell_state = app_for_scroll.state::<ShellState>();
-                    let _ = apply_tab_zoom(&app_for_scroll, &shell_state, &win_for_scroll, action);
-                }
-                return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
@@ -6666,6 +6845,7 @@ fn attach_webkit_policy_and_new_window(
                 &config,
             );
         }
+        attach_zoom_handler_to_manager(&app_for_create, &win_for_create, &child_ucm);
         let child_wv = webkit2gtk::WebView::builder()
             .related_view(opener_wv)
             .user_content_manager(&child_ucm)
@@ -7983,9 +8163,9 @@ fn attach_webkit_content_signals_on_view(
             select_clicked_split_pane(&app_h, &w, id);
             let should_dismiss = {
                 let state = app_h.state::<ShellState>();
-                state
-                    .snapshot_for(&w)
-                    .is_some_and(|snap| snap.tools_visible || snap.active_overlay.is_some())
+                state.snapshot_for(&w).is_some_and(|snap| {
+                    has_dismissable_floating_tools(&snap) || snap.active_overlay.is_some()
+                })
             };
             if should_dismiss {
                 let state = app_h.state::<ShellState>();
@@ -8659,14 +8839,42 @@ fn create_content_with_session(
         let active_dl_map: std::sync::Arc<Mutex<HashMap<String, (u64, PathBuf)>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
 
+        let app_nav = app.clone();
+        let win_nav = win.to_string();
         #[allow(unused_mut)]
         let mut builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
             .data_directory(profile.to_path_buf())
             .incognito(private_mode)
             .devtools(true)
-            .zoom_hotkeys_enabled(false)
+            .enable_clipboard_access()
+            .disable_drag_drop_handler()
+            .zoom_hotkeys_enabled(true)
             .focused(false)
-            .on_navigation(is_allowed_content_navigation)
+            .on_navigation(move |target_url| {
+                if target_url.scheme() == "file"
+                    && let Ok(local_path) = target_url.to_file_path()
+                {
+                    let tab_is_already_file = {
+                        let state = app_nav.state::<ShellState>();
+                        let browser = state.browser.lock().expect("shell state lock poisoned");
+                        browser
+                            .windows
+                            .get(&win_nav)
+                            .and_then(|inner| inner.snapshot.tabs.iter().find(|t| t.id == id))
+                            .and_then(|tab| tab.committed_url.as_deref())
+                            .is_some_and(|u| u.starts_with("file://"))
+                    };
+                    if is_pdf_path(&local_path) || !tab_is_already_file {
+                        let app_h = app_nav.clone();
+                        let win_l = win_nav.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = open_dropped_local_files(&app_h, &win_l, vec![local_path]);
+                        });
+                        return false;
+                    }
+                }
+                is_allowed_content_navigation(target_url)
+            })
             .on_page_load(move |webview, payload| {
                 let page_url = payload.url().clone();
                 let url_str = page_url.to_string();
@@ -8906,6 +9114,18 @@ fn create_content_with_session(
             let _ = view.hide();
         } else {
             sync_non_linux_layers(app, win);
+            let should_focus_content =
+                app.state::<ShellState>()
+                    .snapshot_for(win)
+                    .is_none_or(|snap| {
+                        !snap.active_page.is_internal()
+                            && !has_dismissable_floating_tools(&snap)
+                            && snap.active_overlay.is_none()
+                            && snap.tab_ui.is_none()
+                    });
+            if should_focus_content {
+                let _ = view.set_focus();
+            }
         }
         Ok(())
     }
@@ -9594,6 +9814,7 @@ fn attach_browser_window_chrome(
         let mut builder = WebviewBuilder::new(&topbar_label, WebviewUrl::App("index.html".into()))
             .data_directory(profile_dir)
             .transparent(true)
+            .enable_clipboard_access()
             .zoom_hotkeys_enabled(false)
             .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)));
         #[cfg(target_os = "macos")]
@@ -9605,6 +9826,8 @@ fn attach_browser_window_chrome(
     #[cfg(target_os = "linux")]
     let topbar_builder = WebviewBuilder::new(&topbar_label, WebviewUrl::App("index.html".into()))
         .transparent(true)
+        .enable_clipboard_access()
+        .disable_drag_drop_handler()
         .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)));
 
     #[cfg(not(target_os = "linux"))]
@@ -9654,31 +9877,71 @@ fn attach_browser_window_chrome(
         let app_drop = app.clone();
         let win_drop = win.to_string();
         let topbar_target = topbar_label.clone();
+        let should_accept_drop_at = move |position: tauri::PhysicalPosition<f64>| -> bool {
+            let state = app_drop.state::<ShellState>();
+            let (snapshot, suggestions_open, chrome_scale) = {
+                let browser = state.browser.lock().expect("shell state lock poisoned");
+                let Some(inner) = browser.windows.get(&win_drop) else {
+                    return true;
+                };
+                (
+                    inner.snapshot.clone(),
+                    inner.suggestions_open,
+                    inner.chrome_scale,
+                )
+            };
+            let window_scale = app_drop
+                .get_window(&win_drop)
+                .and_then(|w| w.scale_factor().ok())
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(snapshot.viewport.scale_factor.max(1.0));
+            let safe_chrome_scale = if chrome_scale.is_finite() && chrome_scale > 0.0 {
+                chrome_scale
+            } else {
+                1.0
+            };
+            let chrome_bounds = platform::webview::non_linux_chrome_bounds(
+                &snapshot,
+                suggestions_open,
+                cfg!(target_os = "windows"),
+            );
+            let denom = window_scale * safe_chrome_scale;
+            let css_x = position.x / denom + chrome_bounds.x;
+            let css_y = position.y / denom + chrome_bounds.y;
+            tab_drag::should_topbar_accept_file_drop(&snapshot, css_x, css_y)
+        };
+        let app_drop_ev = app.clone();
+        let win_drop_ev = win.to_string();
         topbar.on_webview_event(move |event| {
             if let tauri::WebviewEvent::DragDrop(drag_event) = event {
                 match drag_event {
-                    tauri::DragDropEvent::Enter { .. } => {
-                        let _ = app_drop.emit_to(
+                    tauri::DragDropEvent::Enter { position, .. }
+                    | tauri::DragDropEvent::Over { position } => {
+                        let accept = should_accept_drop_at(*position);
+                        let _ = app_drop_ev.emit_to(
                             &topbar_target,
                             "shell:file-drop-preview",
-                            tab_drag::FileDropPreviewEvent { active: true },
+                            tab_drag::FileDropPreviewEvent { active: accept },
                         );
                     }
                     tauri::DragDropEvent::Leave => {
-                        let _ = app_drop.emit_to(
+                        let _ = app_drop_ev.emit_to(
                             &topbar_target,
                             "shell:file-drop-preview",
                             tab_drag::FileDropPreviewEvent { active: false },
                         );
                     }
-                    tauri::DragDropEvent::Drop { paths, .. } => {
-                        let _ = app_drop.emit_to(
+                    tauri::DragDropEvent::Drop { paths, position } => {
+                        let _ = app_drop_ev.emit_to(
                             &topbar_target,
                             "shell:file-drop-preview",
                             tab_drag::FileDropPreviewEvent { active: false },
                         );
-                        let app_h = app_drop.clone();
-                        let win_l = win_drop.clone();
+                        if !should_accept_drop_at(*position) {
+                            return;
+                        }
+                        let app_h = app_drop_ev.clone();
+                        let win_l = win_drop_ev.clone();
                         let dropped = paths.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             let _ = open_dropped_local_files(&app_h, &win_l, dropped);
@@ -9704,7 +9967,16 @@ fn attach_browser_window_chrome(
         if let WindowEvent::CloseRequested { api, .. } = event {
             let state = app_handle_for_events.state::<ShellState>();
             let prompt_needed = {
-                let browser = state.browser.lock().expect("shell state lock poisoned");
+                let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                if let Some(inner) = browser.windows.get_mut(&win_for_events)
+                    && inner.pending_close_prompt.is_some()
+                    && !inner.close_confirmed
+                {
+                    // A close confirmation prompt is already pending (or shell-topbar is frozen):
+                    // treat a repeat desktop close request as an explicit force-close.
+                    inner.pending_close_prompt = None;
+                    inner.close_confirmed = true;
+                }
                 if let Some(inner) = browser.windows.get(&win_for_events) {
                     if inner.close_confirmed {
                         None
@@ -12189,10 +12461,20 @@ fn focus_trusted_shell(app: &AppHandle, win: &str) {
     {
         let w = win.to_string();
         let _ = app.run_on_main_thread(move || enforce_chrome_z_order(&w));
+        let topbar_label = topbar_label_for_window(win);
+        if let Some(topbar) = app.get_webview(&topbar_label) {
+            let _ = topbar.set_focus();
+        }
     }
-    let topbar_label = topbar_label_for_window(win);
-    if let Some(topbar) = app.get_webview(&topbar_label) {
-        let _ = topbar.set_focus();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let app_h = app.clone();
+        let topbar_label = topbar_label_for_window(win);
+        tauri::async_runtime::spawn(async move {
+            if let Some(topbar) = app_h.get_webview(&topbar_label) {
+                let _ = topbar.set_focus();
+            }
+        });
     }
 }
 
@@ -12965,7 +13247,7 @@ fn set_chrome_input_region(
     {
         let _ = changed_bounds;
         if non_linux_layer_changed {
-            sync_non_linux_layers(&app, &win);
+            schedule_non_linux_layers(&app, &win);
         }
     }
     if opening_tab_ui
@@ -13622,11 +13904,33 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                     open_internal_singleton_tab(&app_handle, &shell_state, &w, ShellPage::Settings);
                 return true;
             }
+            let capture_zoom = |action: &str| -> bool {
+                let shell_state = app_handle.state::<ShellState>();
+                let (active_is_internal, active_is_pdf) = shell_state
+                    .snapshot_for(&w)
+                    .map(|snap| {
+                        (
+                            snap.active_page.is_internal(),
+                            matches!(snap.active_page, ShellPage::PdfViewer { .. }),
+                        )
+                    })
+                    .unwrap_or((true, false));
+                should_capture_zoom_shortcut_natively(
+                    active_is_internal,
+                    active_is_pdf,
+                    is_shell_focused(&gtk_window, &w),
+                    inspector_focused,
+                    prefs.is_shortcut_custom(action),
+                )
+            };
             if matches_action("zoom-in")
                 || (!prefs.is_shortcut_custom("zoom-in")
                     && (ctrl || ctrl_shift)
                     && matches!(key, keys::plus | keys::equal | keys::KP_Add))
             {
+                if !capture_zoom("zoom-in") {
+                    return false;
+                }
                 let shell_state = app_handle.state::<ShellState>();
                 if window_has_active_pdf(&shell_state, &w) {
                     emit_pdf_zoom_event(
@@ -13644,6 +13948,9 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 return true;
             }
             if matches_action("zoom-out") {
+                if !capture_zoom("zoom-out") {
+                    return false;
+                }
                 let shell_state = app_handle.state::<ShellState>();
                 if window_has_active_pdf(&shell_state, &w) {
                     emit_pdf_zoom_event(
@@ -13661,6 +13968,9 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 return true;
             }
             if matches_action("zoom-reset") {
+                if !capture_zoom("zoom-reset") {
+                    return false;
+                }
                 let shell_state = app_handle.state::<ShellState>();
                 if window_has_active_pdf(&shell_state, &w) {
                     emit_pdf_zoom_event(
@@ -15198,9 +15508,13 @@ fn apply_tab_zoom(
 
     #[cfg(not(target_os = "linux"))]
     {
-        if let Some(view) = app.get_webview(&content_label(active_tab)) {
-            let _ = view.set_zoom(zoom_level_from_percent(next_percent));
-        }
+        let app_h = app.clone();
+        let zoom_level = zoom_level_from_percent(next_percent);
+        tauri::async_runtime::spawn(async move {
+            if let Some(view) = app_h.get_webview(&content_label(active_tab)) {
+                let _ = view.set_zoom(zoom_level);
+            }
+        });
         if changed {
             emit_shell_state(app, win, &snapshot);
         }
@@ -16479,7 +16793,7 @@ fn reapply_shields_to_open_tabs(
             if matches {
                 sync_webview_shields_for_url(&app_h, &view, &uri);
                 if is_active && reload_win.as_deref() == Some(win_label.as_str()) {
-                    view.reload();
+                    view.reload_bypass_cache();
                 }
             }
         }
@@ -21601,6 +21915,112 @@ mod tests {
         ));
         assert!(!is_floating_controls_shortcut_for_os(
             true, false, false, false, false, "s"
+        ));
+    }
+
+    #[test]
+    fn topbar_file_drop_passes_through_web_panes_and_accepts_chrome_and_internal_pages() {
+        let mut inner = test_shell_inner();
+        let home = "http://127.0.0.1:41234/new-tab";
+        let mut ws = WorkspaceStore::default();
+        let qs = QuickSiteStore::default();
+        let pp = PinnedProjectStore::default();
+        let dl = DownloadStore::default();
+        let hist = HistoryStore::default();
+        let mut prefs = UserPreferences::default();
+        let wp = test_wallpaper_store();
+        let shields = ShieldsStore::default();
+        let perms = SitePermissionsStore::default();
+
+        // Internal New Tab page: dropping anywhere opens in Nimble.
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert!(tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            500.0,
+            400.0
+        ));
+
+        // Live webpage (e.g. Gemini chatbox): dropping inside the web pane MUST pass through
+        // to the webpage, while dropping on the top tab strip still opens a new tab.
+        inner.tab_pages.insert(0, ShellPage::Web);
+        inner.navigated_tabs.insert(0);
+        inner.snapshot.active_overlay = None;
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        let content = inner.snapshot.content_rect;
+        assert!(!tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            content.x + content.width * 0.5,
+            content.y + content.height * 0.5
+        ));
+        assert!(tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            200.0,
+            12.0
+        ));
+
+        // Vertical tab rail: dropping on the left rail accepts, dropping on web pane passes through.
+        prefs.vertical_tabs = true;
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        let v_content = inner.snapshot.content_rect;
+        assert!(v_content.x > 100.0);
+        assert!(tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            24.0,
+            240.0
+        ));
+        assert!(!tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            v_content.x + 120.0,
+            v_content.y + 120.0
+        ));
+
+        // Active overlay covers the pane: topbar accepts the drop.
+        inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+        assert!(tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            v_content.x + 120.0,
+            v_content.y + 120.0
+        ));
+
+        // Non-finite coordinates are rejected safely.
+        assert!(!tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            f64::NAN,
+            100.0
+        ));
+    }
+
+    #[test]
+    fn zoom_shortcut_capture_lets_webpages_handle_default_zoom_first() {
+        // Live webpage with default zoom shortcut -> let webpage handle first.
+        assert!(!should_capture_zoom_shortcut_natively(
+            false, false, false, false, false
+        ));
+        // Internal page -> capture natively.
+        assert!(should_capture_zoom_shortcut_natively(
+            true, false, false, false, false
+        ));
+        // PDF viewer -> capture natively.
+        assert!(should_capture_zoom_shortcut_natively(
+            false, true, false, false, false
+        ));
+        // Shell chrome focused -> capture natively.
+        assert!(should_capture_zoom_shortcut_natively(
+            false, false, true, false, false
+        ));
+        // Web Inspector focused -> capture natively.
+        assert!(should_capture_zoom_shortcut_natively(
+            false, false, false, true, false
+        ));
+        // Custom user shortcut -> capture natively.
+        assert!(should_capture_zoom_shortcut_natively(
+            false, false, false, false, true
         ));
     }
 }

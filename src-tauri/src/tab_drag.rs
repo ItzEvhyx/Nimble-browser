@@ -28,6 +28,24 @@ pub enum DroppedFileAction {
     Unsupported,
 }
 
+/// Returns `true` when an OS file drop at shell CSS coordinates `(x, y)` should be accepted by
+/// `shell-topbar` (opening the file in Nimble) rather than passing through to an underlying live
+/// webpage dropzone (e.g. Gemini chatbox, Messenger, Gmail, Discord).
+pub fn should_topbar_accept_file_drop(snapshot: &crate::ShellSnapshot, x: f64, y: f64) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    if snapshot.active_overlay.is_some() || snapshot.tab_ui.is_some() {
+        return true;
+    }
+    for (_tab_id, rect) in snapshot.visible_web_tabs() {
+        if x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height {
+            return false;
+        }
+    }
+    true
+}
+
 /// Parses an RFC 2483 `text/uri-list` payload (or newline-separated local paths) into
 /// deduplicated local file paths, capped at `MAX_DROPPED_FILES`.
 pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
@@ -997,6 +1015,16 @@ pub mod linux {
                 if context_has_uri_list(ctx) {
                     emit_drop_target(&app_h, &w, false, None);
                     emit_tear_preview(&app_h, &w, None);
+                    let accept = app_h
+                        .state::<ShellState>()
+                        .snapshot_for(&w)
+                        .is_none_or(|snap| {
+                            super::should_topbar_accept_file_drop(&snap, f64::from(x), f64::from(y))
+                        });
+                    if !accept {
+                        emit_file_drop_preview(&app_h, &w, false);
+                        return false;
+                    }
                     emit_file_drop_preview(&app_h, &w, true);
                     ctx.drag_status(gdk::DragAction::COPY, time);
                     return true;
@@ -1031,6 +1059,16 @@ pub mod linux {
                     return true;
                 }
                 if context_has_uri_list(ctx) {
+                    let accept = app_h
+                        .state::<ShellState>()
+                        .snapshot_for(&w)
+                        .is_none_or(|snap| {
+                            super::should_topbar_accept_file_drop(&snap, f64::from(x), f64::from(y))
+                        });
+                    if !accept {
+                        emit_file_drop_preview(&app_h, &w, false);
+                        return false;
+                    }
                     widget.drag_get_data(ctx, &uri_list_atom(), time);
                     return true;
                 }

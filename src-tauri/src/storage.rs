@@ -181,6 +181,8 @@ pub mod linux {
         context: WebContext,
         persist_session_cookies: bool,
         save_scheduled: Rc<Cell<bool>>,
+        dirty: Rc<Cell<bool>>,
+        in_flight: Rc<Cell<bool>>,
     }
 
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -318,18 +320,24 @@ pub mod linux {
         if rows.is_empty() {
             return;
         }
-        let main = glib::MainContext::default();
-        for row in rows {
-            let Ok(dt) = glib::DateTime::from_unix_utc(row.expiry) else {
-                continue;
-            };
-            let mut cookie = soup::Cookie::new(&row.name, &row.value, &row.host, &row.path, -1);
-            cookie.set_expires(&dt);
-            cookie.set_secure(true);
-            cookie.set_http_only(row.http_only);
-            cookie.set_same_site_policy(soup::SameSitePolicy::None);
-            let _ = main.block_on(cookie_mgr.add_cookie_future(&mut cookie));
-        }
+        let mgr = cookie_mgr.clone();
+        let _ = block_on_with_timeout(
+            async move {
+                for row in rows {
+                    let Ok(dt) = glib::DateTime::from_unix_utc(row.expiry) else {
+                        continue;
+                    };
+                    let mut cookie =
+                        soup::Cookie::new(&row.name, &row.value, &row.host, &row.path, -1);
+                    cookie.set_expires(&dt);
+                    cookie.set_secure(true);
+                    cookie.set_http_only(row.http_only);
+                    cookie.set_same_site_policy(soup::SameSitePolicy::None);
+                    let _ = mgr.add_cookie_future(&mut cookie).await;
+                }
+            },
+            Duration::from_secs(2),
+        );
     }
 
     thread_local! {
@@ -405,11 +413,47 @@ pub mod linux {
         Some(cookie)
     }
 
-    #[allow(deprecated)]
-    fn fetch_all_cookies_sync(cookie_mgr: &webkit2gtk::CookieManager) -> Vec<soup::Cookie> {
+    /// Runs a GLib future on the GTK main context with a hard timeout so a stalled
+    /// `WebKitNetworkProcess` can never freeze startup or prevent the browser window from closing.
+    fn block_on_with_timeout<F>(future: F, timeout: Duration) -> Option<F::Output>
+    where
+        F: std::future::Future + 'static,
+    {
         let main = glib::MainContext::default();
-        let domains = main
-            .block_on(cookie_mgr.domains_with_cookies_future())
+        let result: Rc<RefCell<Option<F::Output>>> = Rc::new(RefCell::new(None));
+        let timed_out = Rc::new(Cell::new(false));
+        let done_flag = Rc::new(Cell::new(false));
+
+        let result_inner = Rc::clone(&result);
+        let done_inner = Rc::clone(&done_flag);
+        main.spawn_local(async move {
+            let value = future.await;
+            *result_inner.borrow_mut() = Some(value);
+            done_inner.set(true);
+            glib::MainContext::default().wakeup();
+        });
+
+        let timed_out_inner = Rc::clone(&timed_out);
+        let timeout_id = glib::timeout_add_local_once(timeout, move || {
+            timed_out_inner.set(true);
+            glib::MainContext::default().wakeup();
+        });
+
+        while !done_flag.get() && !timed_out.get() {
+            main.iteration(true);
+        }
+
+        if !timed_out.get() {
+            timeout_id.remove();
+        }
+        result.borrow_mut().take()
+    }
+
+    #[allow(deprecated)]
+    async fn fetch_all_cookies_async(cookie_mgr: webkit2gtk::CookieManager) -> Vec<soup::Cookie> {
+        let domains = cookie_mgr
+            .domains_with_cookies_future()
+            .await
             .unwrap_or_default();
         let mut all = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -419,7 +463,7 @@ pub mod linux {
                 continue;
             }
             let uri = format!("https://{host}/");
-            if let Ok(cookies) = main.block_on(cookie_mgr.cookies_future(&uri)) {
+            if let Ok(cookies) = cookie_mgr.cookies_future(&uri).await {
                 for mut c in cookies {
                     let key = (
                         c.domain().map(|s| s.to_string()).unwrap_or_default(),
@@ -435,13 +479,48 @@ pub mod linux {
         all
     }
 
-    fn snapshot_session_cookies(cookie_mgr: &webkit2gtk::CookieManager, profile_dir: &Path) {
-        let mut cookies = fetch_all_cookies_sync(cookie_mgr);
+    fn fetch_all_cookies_bounded(
+        cookie_mgr: &webkit2gtk::CookieManager,
+        timeout: Duration,
+    ) -> Option<Vec<soup::Cookie>> {
+        let mgr = cookie_mgr.clone();
+        block_on_with_timeout(fetch_all_cookies_async(mgr), timeout)
+    }
+
+    fn save_session_cookies_from_soup(mut cookies: Vec<soup::Cookie>, profile_dir: PathBuf) {
         let session: Vec<PersistedSessionCookie> = cookies
             .iter_mut()
             .filter_map(soup_cookie_to_session)
             .collect();
-        let _ = save_session_cookies(profile_dir, &session);
+        let _ = std::thread::Builder::new()
+            .name("nimble-cookie-save".to_string())
+            .spawn(move || {
+                let _ = save_session_cookies(&profile_dir, &session);
+            });
+    }
+
+    fn snapshot_session_cookies_async(
+        cookie_mgr: webkit2gtk::CookieManager,
+        profile_dir: PathBuf,
+        dirty: Rc<Cell<bool>>,
+        in_flight: Rc<Cell<bool>>,
+    ) {
+        if in_flight.replace(true) {
+            return;
+        }
+        dirty.set(false);
+        glib::MainContext::default().spawn_local(async move {
+            let cookies = fetch_all_cookies_async(cookie_mgr).await;
+            let persist = REGULAR_CONTEXT.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .is_some_and(|c| c.persist_session_cookies)
+            });
+            if persist {
+                save_session_cookies_from_soup(cookies, profile_dir);
+            }
+            in_flight.set(false);
+        });
     }
 
     /// Creates a unified, fully pre-configured persistent WebKitGTK `WebContext` for a profile
@@ -499,7 +578,6 @@ pub mod linux {
         context.set_favicon_database_directory(Some(&favicons_dir.to_string_lossy()));
 
         if let Some(cookie_mgr) = data_manager.cookie_manager() {
-            let main = glib::MainContext::default();
             let sqlite_path = profile_dir.join("cookies.sqlite");
 
             // One-time migration from wry's legacy `cookies` text file if present.
@@ -511,7 +589,8 @@ pub mod linux {
                     if !legacy_cookies.is_empty() {
                         // Only import cookies whose (domain, name, path) are not already in cookies.sqlite.
                         let existing: std::collections::HashSet<(String, String, String)> =
-                            fetch_all_cookies_sync(&cookie_mgr)
+                            fetch_all_cookies_bounded(&cookie_mgr, Duration::from_secs(2))
+                                .unwrap_or_default()
                                 .into_iter()
                                 .filter_map(|mut c| {
                                     Some((
@@ -521,18 +600,28 @@ pub mod linux {
                                     ))
                                 })
                                 .collect();
-                        for legacy in legacy_cookies {
-                            let key = (
-                                legacy.domain.clone(),
-                                legacy.name.clone(),
-                                legacy.path.clone(),
+                        let to_add: Vec<soup::Cookie> = legacy_cookies
+                            .into_iter()
+                            .filter(|legacy| {
+                                let key = (
+                                    legacy.domain.clone(),
+                                    legacy.name.clone(),
+                                    legacy.path.clone(),
+                                );
+                                !existing.contains(&key)
+                            })
+                            .filter_map(|legacy| legacy_cookie_to_soup(&legacy))
+                            .collect();
+                        if !to_add.is_empty() {
+                            let mgr_add = cookie_mgr.clone();
+                            let _ = block_on_with_timeout(
+                                async move {
+                                    for mut soup_cookie in to_add {
+                                        let _ = mgr_add.add_cookie_future(&mut soup_cookie).await;
+                                    }
+                                },
+                                Duration::from_secs(2),
                             );
-                            if !existing.contains(&key)
-                                && let Some(mut soup_cookie) = legacy_cookie_to_soup(&legacy)
-                            {
-                                let _ =
-                                    main.block_on(cookie_mgr.add_cookie_future(&mut soup_cookie));
-                            }
                         }
                     }
                 }
@@ -546,9 +635,17 @@ pub mod linux {
 
             if restore_session_cookies {
                 let saved = load_session_cookies(profile_dir);
-                for entry in saved {
-                    let mut soup_cookie = session_cookie_to_soup(&entry);
-                    let _ = main.block_on(cookie_mgr.add_cookie_future(&mut soup_cookie));
+                if !saved.is_empty() {
+                    let mgr_restore = cookie_mgr.clone();
+                    let _ = block_on_with_timeout(
+                        async move {
+                            for entry in saved {
+                                let mut soup_cookie = session_cookie_to_soup(&entry);
+                                let _ = mgr_restore.add_cookie_future(&mut soup_cookie).await;
+                            }
+                        },
+                        Duration::from_secs(2),
+                    );
                 }
             } else {
                 clear_session_cookies_file(profile_dir);
@@ -564,61 +661,81 @@ pub mod linux {
         restore_session_cookies: bool,
         block_third_party_cookies: bool,
     ) -> WebContext {
-        REGULAR_CONTEXT.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if let Some(existing) = slot.as_ref()
-                && existing.profile_dir == profile_dir
-            {
-                return existing.context.clone();
-            }
+        // Check for an existing context and release the RefCell borrow BEFORE building a new
+        // context (whose startup cookie restore pumps the GLib main loop).
+        let cached = REGULAR_CONTEXT.with(|slot| {
+            let borrow = slot.borrow();
+            borrow
+                .as_ref()
+                .filter(|existing| existing.profile_dir == profile_dir)
+                .map(|existing| existing.context.clone())
+        });
+        if let Some(existing) = cached {
+            return existing;
+        }
 
-            let context = build_persistent_context(
-                profile_dir,
-                restore_session_cookies,
-                block_third_party_cookies,
-            );
-            crate::attach_webkit_downloads(app, &context, None);
+        let context = build_persistent_context(
+            profile_dir,
+            restore_session_cookies,
+            block_third_party_cookies,
+        );
+        crate::attach_webkit_downloads(app, &context, None);
 
-            let save_scheduled = Rc::new(Cell::new(false));
-            if let Some(cookie_mgr) = context
-                .website_data_manager()
-                .and_then(|dm| dm.cookie_manager())
-            {
-                let scheduled = Rc::clone(&save_scheduled);
-                let dir = profile_dir.to_path_buf();
-                let mgr_weak = glib::prelude::ObjectExt::downgrade(&cookie_mgr);
-                cookie_mgr.connect_changed(move |_| {
-                    if scheduled.replace(true) {
+        let save_scheduled = Rc::new(Cell::new(false));
+        let dirty = Rc::new(Cell::new(false));
+        let in_flight = Rc::new(Cell::new(false));
+        if let Some(cookie_mgr) = context
+            .website_data_manager()
+            .and_then(|dm| dm.cookie_manager())
+        {
+            let scheduled = Rc::clone(&save_scheduled);
+            let dirty_cb = Rc::clone(&dirty);
+            let in_flight_cb = Rc::clone(&in_flight);
+            let dir = profile_dir.to_path_buf();
+            let mgr_weak = glib::prelude::ObjectExt::downgrade(&cookie_mgr);
+            cookie_mgr.connect_changed(move |_| {
+                dirty_cb.set(true);
+                if scheduled.replace(true) {
+                    return;
+                }
+                let scheduled_inner = Rc::clone(&scheduled);
+                let dirty_inner = Rc::clone(&dirty_cb);
+                let in_flight_inner = Rc::clone(&in_flight_cb);
+                let dir_inner = dir.clone();
+                let mgr_weak_inner = mgr_weak.clone();
+                glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                    scheduled_inner.set(false);
+                    let persist = REGULAR_CONTEXT.with(|s| {
+                        s.borrow()
+                            .as_ref()
+                            .is_some_and(|c| c.persist_session_cookies)
+                    });
+                    if !persist {
                         return;
                     }
-                    let scheduled_inner = Rc::clone(&scheduled);
-                    let dir_inner = dir.clone();
-                    let mgr_weak_inner = mgr_weak.clone();
-                    glib::timeout_add_local_once(Duration::from_secs(2), move || {
-                        scheduled_inner.set(false);
-                        let persist = REGULAR_CONTEXT.with(|s| {
-                            s.borrow()
-                                .as_ref()
-                                .is_some_and(|c| c.persist_session_cookies)
-                        });
-                        if !persist {
-                            return;
-                        }
-                        if let Some(mgr) = mgr_weak_inner.upgrade() {
-                            snapshot_session_cookies(&mgr, &dir_inner);
-                        }
-                    });
+                    if let Some(mgr) = mgr_weak_inner.upgrade() {
+                        snapshot_session_cookies_async(
+                            mgr,
+                            dir_inner,
+                            dirty_inner,
+                            in_flight_inner,
+                        );
+                    }
                 });
-            }
+            });
+        }
 
-            *slot = Some(RegularContextSlot {
+        REGULAR_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = Some(RegularContextSlot {
                 profile_dir: profile_dir.to_path_buf(),
                 context: context.clone(),
                 persist_session_cookies: restore_session_cookies,
                 save_scheduled,
+                dirty,
+                in_flight,
             });
-            context
-        })
+        });
+        context
     }
 
     pub fn set_cookie_accept_policy(app: &AppHandle, block_third_party_cookies: bool) {
@@ -653,28 +770,46 @@ pub mod linux {
         });
     }
 
-    /// Synchronously snapshots session cookies to disk on browser shutdown so QR/OAuth
-    /// session tokens survive restarts when session restore is enabled.
+    /// Best-effort bounded session-cookie flush on browser shutdown so QR/OAuth session tokens
+    /// survive restarts without ever hanging shutdown or holding `REGULAR_CONTEXT` across
+    /// GLib main-loop iterations.
     pub fn flush_session_cookies_sync(app: &AppHandle) {
         let _ = crate::run_on_gtk_main_sync(app, || {
-            REGULAR_CONTEXT.with(|slot| {
+            let flush_target = REGULAR_CONTEXT.with(|slot| {
                 let borrow = slot.borrow();
-                let Some(existing) = borrow.as_ref() else {
-                    return;
-                };
-                if !existing.persist_session_cookies {
-                    clear_session_cookies_file(&existing.profile_dir);
-                    return;
-                }
+                let existing = borrow.as_ref()?;
                 existing.save_scheduled.set(false);
-                if let Some(cookie_mgr) = existing
+                if !existing.persist_session_cookies {
+                    return Some((existing.profile_dir.clone(), false, None, false));
+                }
+                let is_dirty = existing.dirty.replace(false);
+                let mgr = existing
                     .context
                     .website_data_manager()
-                    .and_then(|dm| dm.cookie_manager())
-                {
-                    snapshot_session_cookies(&cookie_mgr, &existing.profile_dir);
-                }
+                    .and_then(|dm| dm.cookie_manager());
+                Some((existing.profile_dir.clone(), true, mgr, is_dirty))
             });
+
+            let Some((profile_dir, persist, cookie_mgr, is_dirty)) = flush_target else {
+                return Ok(());
+            };
+            if !persist {
+                clear_session_cookies_file(&profile_dir);
+                return Ok(());
+            }
+            if !is_dirty {
+                return Ok(());
+            }
+            if let Some(mgr) = cookie_mgr
+                && let Some(mut cookies) =
+                    fetch_all_cookies_bounded(&mgr, Duration::from_millis(350))
+            {
+                let session: Vec<PersistedSessionCookie> = cookies
+                    .iter_mut()
+                    .filter_map(soup_cookie_to_session)
+                    .collect();
+                let _ = save_session_cookies(&profile_dir, &session);
+            }
             Ok(())
         });
     }
@@ -755,19 +890,20 @@ pub mod linux {
     }
 
     pub fn resnapshot_regular_session_cookies(profile_dir: &Path, context: &WebContext) {
-        let persist = REGULAR_CONTEXT.with(|s| {
+        let flags = REGULAR_CONTEXT.with(|s| {
             s.borrow()
                 .as_ref()
-                .is_some_and(|c| c.persist_session_cookies && c.profile_dir == profile_dir)
+                .filter(|c| c.persist_session_cookies && c.profile_dir == profile_dir)
+                .map(|c| (Rc::clone(&c.dirty), Rc::clone(&c.in_flight)))
         });
-        if !persist {
+        let Some((dirty, in_flight)) = flags else {
             return;
-        }
+        };
         if let Some(cookie_mgr) = context
             .website_data_manager()
             .and_then(|dm| dm.cookie_manager())
         {
-            snapshot_session_cookies(&cookie_mgr, profile_dir);
+            snapshot_session_cookies_async(cookie_mgr, profile_dir.to_path_buf(), dirty, in_flight);
         }
     }
 
