@@ -75,6 +75,24 @@ test("resolves overrides and detects shortcut conflicts", () => {
   const custom = { "new-tab": "Alt+T" };
   assert.equal(getEffectiveShortcut(custom, "new-tab"), "Alt+T");
   assert.equal(getEffectiveShortcut(custom, "close-tab"), "Ctrl+W");
+  assert.equal(getEffectiveShortcut(custom, "next-tab"), "Ctrl+Tab");
+  assert.equal(getEffectiveShortcut(custom, "prev-tab"), "Ctrl+Shift+Tab");
+  assert.equal(
+    matchesBrowserShortcut(
+      { key: "Tab", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false },
+      "Ctrl+Tab",
+      "windows",
+    ),
+    true,
+  );
+  assert.equal(
+    matchesBrowserShortcut(
+      { key: "Tab", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false },
+      "Ctrl+Shift+Tab",
+      "windows",
+    ),
+    true,
+  );
   assert.equal(findShortcutConflict(custom, "open-settings", "Alt+T")?.id, "new-tab");
   assert.equal(findShortcutConflict(custom, "open-settings", "Ctrl+Shift+,"), null);
 });

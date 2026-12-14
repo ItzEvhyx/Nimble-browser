@@ -691,6 +691,8 @@ enum TabAction {
         ratio: f64,
     },
     FocusAddress,
+    Next,
+    Prev,
     Select {
         id: u64,
     },
@@ -2467,6 +2469,24 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         tauri::async_runtime::spawn_blocking(move || {
             let shell_state = app_h.state::<ShellState>();
             let _ = reload_window_tab(&app_h, &shell_state, &w, None, false);
+        });
+        return true;
+    }
+
+    if matches_action("next-tab") {
+        let app_h = app.clone();
+        let w = win.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = change_tab(&app_h, &w, TabAction::Next);
+        });
+        return true;
+    }
+
+    if matches_action("prev-tab") {
+        let app_h = app.clone();
+        let w = win.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = change_tab(&app_h, &w, TabAction::Prev);
         });
         return true;
     }
@@ -9241,7 +9261,14 @@ fn create_content_with_session(
             .enable_clipboard_access()
             .disable_drag_drop_handler()
             .zoom_hotkeys_enabled(true)
-            .focused(false)
+            .focused(false);
+        #[cfg(target_os = "windows")]
+        {
+            builder = builder
+                .user_agent(platform::webview::windows::clean_user_agent())
+                .initialization_script(platform::webview::WINDOWS_STRIP_EDGE_BRAND_JS);
+        }
+        builder = builder
             .on_navigation(move |target_url| {
                 if target_url.scheme() == "file"
                     && let Ok(local_path) = target_url.to_file_path()
@@ -12116,6 +12143,19 @@ pub(crate) fn complete_tab_tear_out(
     }
 }
 
+fn cycle_tab_target_id(tabs: &[TabSummary], active_tab: u64, forward: bool) -> Option<u64> {
+    if tabs.len() <= 1 {
+        return None;
+    }
+    let idx = tabs.iter().position(|t| t.id == active_tab)?;
+    let next_idx = if forward {
+        (idx + 1) % tabs.len()
+    } else {
+        (idx + tabs.len() - 1) % tabs.len()
+    };
+    Some(tabs[next_idx].id)
+}
+
 fn change_tab(app: &AppHandle, win: &str, action: TabAction) -> Result<ShellSnapshot, String> {
     let state = app.state::<ShellState>();
     match action {
@@ -12133,6 +12173,19 @@ fn change_tab(app: &AppHandle, win: &str, action: TabAction) -> Result<ShellSnap
             state
                 .snapshot_for(win)
                 .ok_or_else(|| "window is unavailable".to_string())
+        }
+        TabAction::Next | TabAction::Prev => {
+            let forward = matches!(action, TabAction::Next);
+            let target = state
+                .snapshot_for(win)
+                .and_then(|snap| cycle_tab_target_id(&snap.tabs, snap.active_tab, forward));
+            if let Some(target_id) = target {
+                activate_tab(app, &state, win, target_id)
+            } else {
+                state
+                    .snapshot_for(win)
+                    .ok_or_else(|| "window is unavailable".to_string())
+            }
         }
         TabAction::Select { id } => activate_tab_with_emit(app, &state, win, id, false),
         TabAction::ReopenClosed => reopen_closed_tab(app, &state, win),
@@ -13847,7 +13900,8 @@ fn set_chrome_input_region(
                 .retain(|slot| slot.index < inner.snapshot.tabs.len() && slot.midpoint.is_finite());
             inner.tab_drop_slots = slots;
         }
-        let opening = inner.snapshot.tab_ui.is_none() && tab_ui.is_some();
+        let opening = inner.snapshot.tab_ui.is_none()
+            && tab_ui.is_some_and(|ui| ui != TabUi::DefaultBrowserPrompt);
         inner.snapshot.tab_ui = tab_ui;
         if let Some(open) = suggestions_open {
             inner.suggestions_open = open;
@@ -13899,7 +13953,9 @@ fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
     let page_top = snapshot.content_rect.y;
     let split = snapshot.visible_split();
     let modal = snapshot.qr_dialog.is_some()
-        || snapshot.tab_ui.is_some()
+        || snapshot
+            .tab_ui
+            .is_some_and(|ui| ui != TabUi::DefaultBrowserPrompt)
         || snapshot.close_window_prompt.is_some();
     let active_unloaded = snapshot
         .tabs
@@ -14485,6 +14541,14 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                         target: "delete-browsing-data".to_string(),
                     },
                 );
+                return true;
+            }
+            if matches_action("next-tab") {
+                let _ = change_tab(&app_handle, &w, TabAction::Next);
+                return true;
+            }
+            if matches_action("prev-tab") {
+                let _ = change_tab(&app_handle, &w, TabAction::Prev);
                 return true;
             }
             if matches_action("reopen-closed-tab") {
@@ -22846,5 +22910,39 @@ mod tests {
         // Visible active web tab dismisses floating tools; hidden background tab does not.
         assert!(should_dismiss_tools_on_content_focus(&inner.snapshot, 0));
         assert!(!should_dismiss_tools_on_content_focus(&inner.snapshot, 99));
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_forward_and_backward_with_wraparound() {
+        let make_tab = |id: u64| TabSummary {
+            id,
+            title: format!("Tab {id}"),
+            url: String::new(),
+            committed_url: None,
+            page_kind: "web".to_string(),
+            favicon_data_url: None,
+            is_loading: false,
+            is_unloaded: false,
+            pinned: false,
+            muted: false,
+            site_muted: false,
+        };
+        let tabs = vec![make_tab(10), make_tab(20), make_tab(30)];
+        assert_eq!(cycle_tab_target_id(&tabs, 10, true), Some(20));
+        assert_eq!(cycle_tab_target_id(&tabs, 30, true), Some(10));
+        assert_eq!(cycle_tab_target_id(&tabs, 10, false), Some(30));
+        assert_eq!(cycle_tab_target_id(&tabs, 20, false), Some(10));
+        assert_eq!(cycle_tab_target_id(&tabs[..1], 10, true), None);
+        assert!(matches_shortcut_combo(
+            "Ctrl+Tab", true, false, false, false, "Tab"
+        ));
+        assert!(matches_shortcut_combo(
+            "Ctrl+Shift+Tab",
+            true,
+            true,
+            false,
+            false,
+            "ISO_Left_Tab"
+        ));
     }
 }

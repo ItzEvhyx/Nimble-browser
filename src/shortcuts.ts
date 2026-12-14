@@ -2,6 +2,8 @@ export type BrowserShortcutActionId =
   | "new-tab"
   | "close-tab"
   | "reopen-closed-tab"
+  | "next-tab"
+  | "prev-tab"
   | "new-private-window"
   | "toggle-fullscreen"
   | "focus-address-bar"
@@ -54,6 +56,20 @@ export const BROWSER_SHORTCUT_DEFS: ReadonlyArray<BrowserShortcutDef> = [
     label: "Reopen closed tab",
     description: "Restore the most recently closed tab",
     defaultCombo: "Ctrl+Shift+T",
+  },
+  {
+    id: "next-tab",
+    group: "Tabs & Windows",
+    label: "Switch to next tab",
+    description: "Cycle forward to the next open tab",
+    defaultCombo: "Ctrl+Tab",
+  },
+  {
+    id: "prev-tab",
+    group: "Tabs & Windows",
+    label: "Switch to previous tab",
+    description: "Cycle backward to the previous open tab",
+    defaultCombo: "Ctrl+Shift+Tab",
   },
   {
     id: "new-private-window",
@@ -453,6 +469,7 @@ export function buildFloatingModeCheatSheet(
         { label: "New tab", combo: fmt("new-tab") },
         { label: "Close tab", combo: fmt("close-tab") },
         { label: "Reopen closed tab", combo: fmt("reopen-closed-tab") },
+        { label: "Switch tabs", combo: `${fmt("next-tab")} / ${fmt("prev-tab")}` },
         { label: "New private window", combo: fmt("new-private-window") },
         { label: "Toggle fullscreen", combo: fmt("toggle-fullscreen") },
       ],

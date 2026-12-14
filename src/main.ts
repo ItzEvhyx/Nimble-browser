@@ -79,6 +79,7 @@ import {
   classifyDownloadFileKind,
   computeDetachSide,
   computeTabDropIndex,
+  computeTabReorderIndex,
   describeDownloadStatus,
   extractOriginLabel,
   formatBytes,
@@ -687,7 +688,8 @@ function syncChromeBelowDataset(): void {
     !addressSuggestions.hidden ||
     Boolean(tabLayout.surface()) ||
     tabSearch.isOpen() ||
-    extensionHost.isOpen();
+    extensionHost.isOpen() ||
+    appLifecycle.isDefaultBrowserCardOpen();
   const chromeSitsBelowContent =
     document.documentElement.dataset.os !== "linux" &&
     ((!nextInternal && !activeTabInfo?.isUnloaded) || hasVisibleSplit) &&
@@ -727,6 +729,7 @@ function syncChromeInput(force = false): void {
       privacyControls.permissionPromptEl,
       powerControls.savePwPromptEl,
       extensionHost.noticeEl,
+      appLifecycle.defaultBrowserCardEl,
     ]) {
       if (popover.hidden) continue;
       const { left: x, top: y, width, height } = popover.getBoundingClientRect();
@@ -769,7 +772,8 @@ function syncChromeInput(force = false): void {
                       ? "wallpaper"
                       : tabSearch.isOpen()
                         ? "search"
-                        : tabLayout.surface(),
+                        : tabLayout.surface() ??
+                          (appLifecycle.isDefaultBrowserCardOpen() ? "default-browser-prompt" : null),
     tabDropSlots,
   };
   const key = JSON.stringify(region);
@@ -1126,11 +1130,16 @@ function attachTabDragHandler(item: HTMLElement, tabId: number): void {
       const offset = Math.max(minDelta - 8, Math.min(maxDelta + 8, axis(dx, dy)));
       item.style.transform = transform(offset);
 
-      // Use the dragged tab's live visual center for physical Brave-style slot crossing.
-      const draggedCenter = draggedSlot
-        ? draggedSlot.left + draggedSlot.width / 2 + offset
-        : axis(moveEvent.clientX, moveEvent.clientY);
-      const destination = computeTabDropIndex(draggedCenter, slots, tabId);
+      // Auto-snap as soon as the dragged tab slides 50% into the neighbor to its left or right.
+      const destination = draggedSlot
+        ? computeTabReorderIndex(
+            draggedSlot.left + offset,
+            draggedSlot.left + draggedSlot.width + offset,
+            startIndex,
+            slots,
+            tabId,
+          )
+        : computeTabDropIndex(axis(moveEvent.clientX, moveEvent.clientY), slots, tabId);
       const nextTarget = isPinned
         ? Math.min(pinnedCount - 1, destination)
         : Math.max(pinnedCount, destination);
@@ -4921,6 +4930,7 @@ async function init(): Promise<void> {
     }
     const inFindBar = Boolean(target.closest("#find-bar"));
     const inExtensionHost = Boolean(target.closest("#extension-overlay-host"));
+    const inDefaultBrowserCard = Boolean(target.closest("#default-browser-card"));
     const inOpenDialog = Boolean(target.closest("dialog[open]"));
     const inOverlayTrigger = Boolean(
       target.closest("#btn-site-info") ||
@@ -4943,6 +4953,7 @@ async function init(): Promise<void> {
       !inSavePasswordPrompt &&
       !inFindBar &&
       !inExtensionHost &&
+      !inDefaultBrowserCard &&
       !inOpenDialog;
 
     if (outsideFloatingChrome) {
@@ -5905,6 +5916,18 @@ async function init(): Promise<void> {
     if (matchesAction("new-private-window")) {
       event.preventDefault();
       void invoke("window_action", { action: "new-private" }).catch(console.error);
+      return;
+    }
+
+    if (matchesAction("next-tab")) {
+      event.preventDefault();
+      void runTabAction({ kind: "next" });
+      return;
+    }
+
+    if (matchesAction("prev-tab")) {
+      event.preventDefault();
+      void runTabAction({ kind: "prev" });
       return;
     }
 

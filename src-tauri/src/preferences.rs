@@ -262,6 +262,8 @@ pub fn default_browser_shortcut(action: &str) -> Option<&'static str> {
         "new-tab" => Some("Ctrl+T"),
         "close-tab" => Some("Ctrl+W"),
         "reopen-closed-tab" => Some("Ctrl+Shift+T"),
+        "next-tab" => Some("Ctrl+Tab"),
+        "prev-tab" => Some("Ctrl+Shift+Tab"),
         "new-private-window" => Some("Ctrl+Shift+N"),
         "toggle-fullscreen" => Some("F11"),
         "focus-address-bar" => Some("Ctrl+L"),

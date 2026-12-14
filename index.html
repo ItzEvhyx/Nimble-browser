@@ -3111,7 +3111,7 @@
       </div>
     </dialog>
 
-    <!-- In-App Top Infobar (Signed Updates & Default Browser Prompt) -->
+    <!-- In-App Top Infobar (Signed Updates) -->
     <div id="app-top-banner" class="app-top-banner" role="region" aria-label="Nimble notification" aria-live="polite" hidden>
       <div class="app-top-banner-inner">
         <span id="app-top-banner-badge" class="app-top-banner-badge" aria-hidden="true"></span>
@@ -3120,6 +3120,21 @@
           <button id="app-top-banner-primary" class="app-top-banner-btn is-primary" type="button"></button>
           <button id="app-top-banner-dismiss" class="app-top-banner-btn" type="button"></button>
         </div>
+      </div>
+    </div>
+
+    <!-- Floating Brave-Style Default Browser Prompt Card -->
+    <div id="default-browser-card" class="default-browser-card" role="dialog" aria-labelledby="default-browser-card-title" aria-describedby="default-browser-card-desc" hidden>
+      <div class="default-browser-card-header">
+        <span class="default-browser-card-icon" aria-hidden="true"></span>
+        <h2 id="default-browser-card-title" class="default-browser-card-title">Set Nimble as your default browser</h2>
+      </div>
+      <p id="default-browser-card-desc" class="default-browser-card-desc">
+        Nimble browser is currently not set as your default browser. Set Nimble as your default to keep browsing faster, lighter, and protected with built-in Shields.
+      </p>
+      <div class="default-browser-card-actions">
+        <button id="btn-default-card-set" class="default-browser-card-btn is-primary" type="button">Set as default</button>
+        <button id="btn-default-card-dismiss" class="default-browser-card-btn" type="button">Not now</button>
       </div>
     </div>
 

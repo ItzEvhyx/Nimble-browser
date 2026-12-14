@@ -317,6 +317,35 @@ export function computeTabDropIndex(
   return Math.max(0, Math.min(slots.length - 1, target));
 }
 
+/**
+ * Computes the live reorder target index using a 50% overlap auto-snap threshold:
+ * - Dragging toward later tabs snaps as soon as the dragged tab's trailing edge
+ *   crosses the 50% midpoint of the neighbor to its right (or below in vertical mode).
+ * - Dragging toward earlier tabs snaps as soon as the dragged tab's leading edge
+ *   crosses the 50% midpoint of the neighbor to its left (or above in vertical mode).
+ */
+export function computeTabReorderIndex(
+  draggedStart: number,
+  draggedEnd: number,
+  startIndex: number,
+  slots: TabSlotRect[],
+  draggedId: number,
+): number {
+  if (slots.length <= 1) return 0;
+  let target = startIndex;
+  for (let i = 0; i < slots.length; i += 1) {
+    const slot = slots[i];
+    if (slot.id === draggedId) continue;
+    const midpoint = slot.left + slot.width * 0.5;
+    if (i > startIndex && draggedEnd >= midpoint) {
+      target = Math.max(target, i);
+    } else if (i < startIndex && draggedStart <= midpoint) {
+      target = Math.min(target, i);
+    }
+  }
+  return Math.max(0, Math.min(slots.length - 1, target));
+}
+
 export function computeDetachSide(pointerX: number, viewportWidth: number): DetachSide {
   return pointerX < viewportWidth / 2 ? "left" : "right";
 }

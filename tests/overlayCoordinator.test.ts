@@ -5,6 +5,7 @@ import {
   classifyDownloadFileKind,
   computeDetachSide,
   computeTabDropIndex,
+  computeTabReorderIndex,
   computeVerticalTabDropIndex,
   describeDownloadStatus,
   extractOriginLabel,
@@ -228,6 +229,17 @@ test("computes tab drag reorder drop indices and tear-out side", () => {
   // Dragging tab 3 left of tab 1 midpoint (90) -> index 0
   assert.equal(computeTabDropIndex(40, slots, 3), 0);
   assert.equal(computeTabDropIndex(200, slots, 3), 1);
+
+  // 50%-overlap auto-snap reorder:
+  // Tab 1 [0..180] slides right +96px -> trailing edge 276 crosses tab 2 midpoint (276) -> snaps to 1!
+  assert.equal(computeTabReorderIndex(0, 180, 0, slots, 1), 0);
+  assert.equal(computeTabReorderIndex(90, 270, 0, slots, 1), 0);
+  assert.equal(computeTabReorderIndex(96, 276, 0, slots, 1), 1);
+  // Sliding further right to +282px -> trailing edge 462 crosses tab 3 midpoint (462) -> snaps to 2!
+  assert.equal(computeTabReorderIndex(282, 462, 0, slots, 1), 2);
+  // Tab 2 [186..366] slides left -96px -> leading edge 90 crosses tab 1 midpoint (90) -> snaps to 0!
+  assert.equal(computeTabReorderIndex(100, 280, 1, slots, 2), 1);
+  assert.equal(computeTabReorderIndex(90, 270, 1, slots, 2), 0);
 
   assert.equal(computeDetachSide(120, 1280), "left");
   assert.equal(computeDetachSide(639, 1280), "left");

@@ -30,7 +30,7 @@ export interface AppLifecycleOptions {
 }
 
 export function createAppLifecycle(options: AppLifecycleOptions) {
-  // Top infobar banner (update available OR default browser prompt)
+  // Top infobar banner (signed updates) + Brave-style floating default browser popup card
   const topBannerEl = document.getElementById("app-top-banner") as HTMLElement;
   const topBannerBadgeEl = document.getElementById("app-top-banner-badge") as HTMLElement;
   const topBannerTextEl = document.getElementById("app-top-banner-text") as HTMLElement;
@@ -39,6 +39,11 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
   ) as HTMLButtonElement;
   const topBannerDismissBtn = document.getElementById(
     "app-top-banner-dismiss",
+  ) as HTMLButtonElement;
+  const defaultBrowserCardEl = document.getElementById("default-browser-card") as HTMLElement;
+  const defaultCardSetBtn = document.getElementById("btn-default-card-set") as HTMLButtonElement;
+  const defaultCardDismissBtn = document.getElementById(
+    "btn-default-card-dismiss",
   ) as HTMLButtonElement;
 
   // Floating Mode Setup Guide modal
@@ -131,17 +136,12 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
 
   function renderTopBanner(): void {
     const kind = activeBannerKind();
-    if (!kind) {
-      topBannerEl.hidden = true;
-      delete topBannerEl.dataset.kind;
-      syncBannerHeight(0);
-      return;
-    }
-
-    topBannerEl.hidden = false;
-    topBannerEl.dataset.kind = kind;
+    const wasCardOpen = !defaultBrowserCardEl.hidden;
 
     if (kind === "update" && availableUpdate?.version) {
+      defaultBrowserCardEl.hidden = true;
+      topBannerEl.hidden = false;
+      topBannerEl.dataset.kind = "update";
       topBannerBadgeEl.textContent = "Update";
       topBannerTextEl.textContent = isInstallingUpdate
         ? updateProgressText || `Downloading Nimble v${availableUpdate.version}…`
@@ -150,16 +150,20 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
       topBannerPrimaryBtn.disabled = isInstallingUpdate;
       topBannerDismissBtn.textContent = "Later";
       topBannerDismissBtn.disabled = isInstallingUpdate;
-    } else {
-      topBannerBadgeEl.textContent = "Default";
-      topBannerTextEl.textContent = "Would you like to set Nimble as your default browser?";
-      topBannerPrimaryBtn.textContent = "Set as default";
-      topBannerPrimaryBtn.disabled = false;
-      topBannerDismissBtn.textContent = "Not now";
-      topBannerDismissBtn.disabled = false;
+      syncBannerHeight(TOP_BANNER_HEIGHT);
+      if (wasCardOpen) options.syncInput(true);
+      return;
     }
 
-    syncBannerHeight(TOP_BANNER_HEIGHT);
+    topBannerEl.hidden = true;
+    delete topBannerEl.dataset.kind;
+    syncBannerHeight(0);
+
+    const showCard = kind === "default-browser";
+    defaultBrowserCardEl.hidden = !showCard;
+    if (showCard !== wasCardOpen) {
+      options.syncInput(true);
+    }
   }
 
   function renderAboutUpdateState(message?: string): void {
@@ -434,6 +438,15 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
     options.restoreContentFocus();
   }
 
+  // Wire floating default browser card buttons
+  defaultCardSetBtn?.addEventListener("click", () => {
+    void handleSetDefaultBrowser(false);
+  });
+
+  defaultCardDismissBtn?.addEventListener("click", () => {
+    void handleDismissDefaultBrowser();
+  });
+
   // Wire banner buttons
   topBannerPrimaryBtn.addEventListener("click", () => {
     const kind = topBannerEl.dataset.kind;
@@ -579,9 +592,17 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
     isUninstallModalOpen(): boolean {
       return uninstallDialog.open;
     },
+    isDefaultBrowserCardOpen(): boolean {
+      return !defaultBrowserCardEl.hidden;
+    },
+    defaultBrowserCardEl,
     openSetupGuide,
     closeModals(): boolean {
       let closed = false;
+      if (!defaultBrowserCardEl.hidden) {
+        void handleDismissDefaultBrowser();
+        closed = true;
+      }
       if (setupGuideDialog.open) {
         closeSetupGuide(true);
         closed = true;

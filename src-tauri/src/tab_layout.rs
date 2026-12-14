@@ -22,6 +22,7 @@ pub enum TabUi {
     Wallpaper,
     SetupGuide,
     UninstallModal,
+    DefaultBrowserPrompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

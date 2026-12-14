@@ -73,6 +73,34 @@ pub const WINDOWS_SUGGESTIONS_STRIP_HEIGHT: f64 = 520.0;
 /// matches visible and scrollable below.
 pub const WINDOWS_FIND_BAR_STRIP_HEIGHT: f64 = 116.0;
 
+/// Compact top-strip height on Windows when ONLY the floating Brave-style Default Browser
+/// popup card is open over a web page, keeping the lower webpage live and visible.
+pub const WINDOWS_DEFAULT_BROWSER_CARD_EXTRA_HEIGHT: f64 = 228.0;
+
+/// Strips Microsoft Edge branding tokens (`Edg/...`, `EdgA/...`, `EdgiOS/...`) from a
+/// WebView2 User-Agent string while keeping the exact Chromium version intact so sites like
+/// Facebook never misidentify Nimble as Microsoft Edge.
+pub fn strip_edge_from_user_agent(ua: &str) -> String {
+    let cleaned = ua
+        .split_whitespace()
+        .filter(|tok| {
+            !tok.starts_with("Edg/") && !tok.starts_with("EdgA/") && !tok.starts_with("EdgiOS/")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// DocumentStart snippet for Windows WebView2 that removes `"Microsoft Edge"` from
+/// `navigator.userAgentData` (`brands` & `getHighEntropyValues().fullVersionList`) so web apps
+/// like Facebook don't display Edge-specific prompts inside Nimble.
+#[cfg(target_os = "windows")]
+pub const WINDOWS_STRIP_EDGE_BRAND_JS: &str = r#"(function(){try{var uad=navigator.userAgentData;if(!uad||!Array.isArray(uad.brands))return;var keep=function(list){return Array.isArray(list)?list.filter(function(b){return!b||!/microsoft\s*edge/i.test(String(b.brand||''));}):list;};var filteredBrands=keep(uad.brands);if(filteredBrands.length===uad.brands.length)return;var origHigh=typeof uad.getHighEntropyValues==='function'?uad.getHighEntropyValues.bind(uad):null;var origJson=typeof uad.toJSON==='function'?uad.toJSON.bind(uad):null;var proxy={brands:Object.freeze(filteredBrands),mobile:Boolean(uad.mobile),platform:uad.platform||'Windows',getHighEntropyValues:function(hints){if(!origHigh)return Promise.resolve({});return origHigh(hints).then(function(res){if(!res||typeof res!=='object')return res;var out=Object.assign({},res);if(Array.isArray(out.brands))out.brands=keep(out.brands);if(Array.isArray(out.fullVersionList))out.fullVersionList=keep(out.fullVersionList);return out;});},toJSON:function(){var base=origJson?origJson():{mobile:Boolean(uad.mobile),platform:uad.platform||'Windows'};return Object.assign({},base,{brands:filteredBrands.slice()});}};Object.defineProperty(Navigator.prototype,'userAgentData',{get:function(){return proxy;},configurable:true});}catch(_){}})();"#;
+
 /// Initial floating desktop window logical size for Windows and macOS.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloatingWindowSize {
@@ -151,16 +179,33 @@ pub fn compute_non_linux_chrome_mode(
         return NonLinuxChromeMode::AboveFullViewport;
     }
 
+    let default_browser_card_open =
+        snapshot.tab_ui == Some(crate::tab_layout::TabUi::DefaultBrowserPrompt);
     let has_full_overlay = snapshot.sidebar_open
         || snapshot.active_popup.is_some()
         || snapshot.active_overlay.is_some()
         || snapshot.qr_dialog.is_some()
-        || snapshot.tab_ui.is_some()
+        || (snapshot.tab_ui.is_some() && !default_browser_card_open)
         || snapshot.permission_prompt.is_some()
         || snapshot.save_password_prompt.is_some()
         || snapshot.close_window_prompt.is_some();
 
     if has_full_overlay {
+        return NonLinuxChromeMode::AboveFullViewport;
+    }
+
+    if default_browser_card_open {
+        if is_windows && !snapshot.preferences.vertical_tabs {
+            let card_h = snapshot.content_rect.y + WINDOWS_DEFAULT_BROWSER_CARD_EXTRA_HEIGHT;
+            let strip_h = if suggestions_open {
+                WINDOWS_SUGGESTIONS_STRIP_HEIGHT.max(card_h)
+            } else {
+                card_h
+            };
+            return NonLinuxChromeMode::AboveTopStrip {
+                height: strip_h.min(vh).max(1.0),
+            };
+        }
         return NonLinuxChromeMode::AboveFullViewport;
     }
 
@@ -519,7 +564,8 @@ pub mod windows {
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, ICoreWebView2_2, ICoreWebView2_8,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, GetAvailableCoreWebView2BrowserVersionString,
+        ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2Settings2,
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -561,6 +607,32 @@ pub mod windows {
         if let Ok(mut map) = shields_script_cache().lock() {
             map.remove(label);
         }
+    }
+
+    /// Returns a clean Chromium User-Agent matching the installed WebView2 runtime's exact
+    /// major version (without the `Edg/...` token) so websites like Facebook never identify
+    /// Nimble as Microsoft Edge.
+    pub fn clean_user_agent() -> &'static str {
+        static CLEAN_UA: OnceLock<String> = OnceLock::new();
+        CLEAN_UA.get_or_init(|| {
+            let major = unsafe {
+                let mut ver_ptr = PWSTR::null();
+                if GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut ver_ptr)
+                    .is_ok()
+                {
+                    take_com_pwstr(ver_ptr).and_then(|v| {
+                        let first = v.split('.').next()?.trim();
+                        first.parse::<u32>().ok().map(|n| n.to_string())
+                    })
+                } else {
+                    None
+                }
+            }
+            .unwrap_or_else(|| "136".to_string());
+            format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            )
+        })
     }
 
     fn normalize_winrt_path(path: &Path) -> Result<String, String> {
@@ -1063,6 +1135,23 @@ pub mod windows {
             let _ = controller.add_AcceleratorKeyPressed(&accel_handler, &mut accel_token);
 
             if let Ok(core) = controller.CoreWebView2() {
+                // 0. Ensure Microsoft Edge branding is stripped from WebView2's User-Agent.
+                if let Ok(settings) = core.Settings()
+                    && let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>()
+                {
+                    let mut ua_ptr = PWSTR::null();
+                    if settings2.UserAgent(&mut ua_ptr).is_ok()
+                        && let Some(raw_ua) = take_com_pwstr(ua_ptr)
+                        && (raw_ua.contains("Edg/")
+                            || raw_ua.contains("EdgA/")
+                            || raw_ua.contains("EdgiOS/"))
+                    {
+                        let cleaned = super::strip_edge_from_user_agent(&raw_ua);
+                        let wide = HSTRING::from(cleaned);
+                        let _ = settings2.SetUserAgent(PCWSTR(wide.as_ptr()));
+                    }
+                }
+
                 // 1. Nimble Shields network subresource blocker (HTTP/HTTPS only so `data:`,
                 //    `blob:`, `about:`, and `file:` never incur cross-process IPC).
                 let _ = core.AddWebResourceRequestedFilter(
@@ -1696,5 +1785,46 @@ mod tests {
         assert_eq!(fs_mask.radius_logical, 0.0);
         assert!(!fs_mask.round_top_left);
         assert!(!fs_mask.round_top_right);
+    }
+
+    #[test]
+    fn strip_edge_from_user_agent_removes_edge_tokens_and_preserves_chrome() {
+        let edge_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 Edg/138.0.3351.83";
+        let clean = strip_edge_from_user_agent(edge_ua);
+        assert!(!clean.contains("Edg/"));
+        assert!(clean.contains("Chrome/138.0.0.0"));
+        assert!(clean.contains("Safari/537.36"));
+    }
+
+    #[test]
+    fn small_1366x768_screens_size_and_scale_cleanly() {
+        // Windows 10 1366x768 @ 100% DPI (work area 1366x728 with taskbar)
+        assert!((compute_windows_chrome_scale(1366, 1.0) - 1.0).abs() < 0.001);
+        let win10 = compute_floating_window_size(1366.0, 728.0);
+        assert!(win10.width <= 1202.0 && win10.width >= MIN_WINDOW_WIDTH);
+        assert!(win10.height <= 626.0 && win10.height >= MIN_WINDOW_HEIGHT);
+
+        // Windows 10 1366x768 @ 125% DPI (1093x582 logical work area)
+        let scale125 = compute_windows_chrome_scale(1366, 1.25);
+        assert!((scale125 - 0.8).abs() < 0.01);
+        let win10_125 = compute_floating_window_size(1093.0, 582.0);
+        assert!(win10_125.width <= 962.0 && win10_125.width >= MIN_WINDOW_WIDTH);
+        assert!(win10_125.height <= 501.0 && win10_125.height >= MIN_WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn default_browser_prompt_uses_compact_top_strip_on_windows() {
+        let mut snap = base_web_snapshot();
+        snap.tab_ui = Some(crate::tab_layout::TabUi::DefaultBrowserPrompt);
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::AboveTopStrip {
+                height: snap.content_rect.y + WINDOWS_DEFAULT_BROWSER_CARD_EXTRA_HEIGHT
+            }
+        );
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, false),
+            NonLinuxChromeMode::AboveFullViewport
+        );
     }
 }

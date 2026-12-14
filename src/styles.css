@@ -11221,3 +11221,168 @@ body[data-fullscreen="true"] {
     align-items: stretch;
   }
 }
+
+/* ============================================================================
+ * Brave-Style Floating "Set Nimble as your default browser" Popup Card
+ * ============================================================================ */
+.default-browser-card {
+  position: fixed;
+  top: calc(var(--chrome-page-top, 48px) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(444px, calc(100vw - 24px));
+  z-index: 42;
+  padding: 20px 22px 18px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #222328;
+  color: var(--text-primary);
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.48),
+    0 2px 8px rgba(0, 0, 0, 0.28);
+  animation: defaultCardEnter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+body[data-tab-layout="vertical"] .default-browser-card {
+  left: calc(var(--content-left, 232px) + (100vw - var(--content-left, 232px)) / 2);
+  width: min(444px, calc(100vw - var(--content-left, 232px) - 24px));
+}
+
+:root[data-appearance="light"] .default-browser-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow:
+    0 18px 44px rgba(15, 23, 42, 0.16),
+    0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+.default-browser-card[hidden] {
+  display: none;
+}
+
+@keyframes defaultCardEnter {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.default-browser-card-header {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 10px;
+}
+
+.default-browser-card-icon {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  background-color: var(--text-primary);
+  mask: url("./assets/brand/nimble-mark-white.svg") center / contain no-repeat;
+  -webkit-mask: url("./assets/brand/nimble-mark-white.svg") center / contain no-repeat;
+}
+
+.default-browser-card-title {
+  margin: 0;
+  font: 700 15.5px/1.25 var(--font-heading, var(--font-ui));
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.default-browser-card-desc {
+  margin: 0 0 18px;
+  font: 400 13px/1.5 var(--font-ui);
+  color: var(--text-muted);
+}
+
+.default-browser-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.default-browser-card-btn {
+  height: 36px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: transparent;
+  color: var(--text-primary);
+  font: 600 13px/1 var(--font-ui);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 90ms ease, opacity 120ms ease;
+}
+
+:root[data-appearance="light"] .default-browser-card-btn {
+  border-color: rgba(15, 23, 42, 0.2);
+}
+
+.default-browser-card-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+:root[data-appearance="light"] .default-browser-card-btn:hover {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.32);
+}
+
+.default-browser-card-btn:active {
+  transform: scale(0.98);
+}
+
+.default-browser-card-btn.is-primary {
+  background: #3b82f6;
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.default-browser-card-btn.is-primary:hover {
+  background: #2563eb;
+  border-color: transparent;
+}
+
+/* ============================================================================
+ * Compact / Smaller Laptop Screen Adaptations (e.g. 1366x768 & 1280x720)
+ * ============================================================================ */
+@media (max-width: 1380px) {
+  .top-row {
+    width: min(1140px, calc(100vw - 24px));
+  }
+  .settings-shell {
+    gap: 16px;
+  }
+}
+
+@media (max-height: 780px) {
+  .nimble-dialog {
+    max-height: calc(100vh - 28px);
+  }
+  .setup-guide-dialog {
+    padding: 18px 20px;
+  }
+  .popup-panel {
+    max-height: calc(100vh - var(--floating-panel-top, 112px) - 16px);
+  }
+  .sidebar-drawer {
+    max-height: calc(100vh - var(--floating-panel-top, 112px) - 16px);
+  }
+  .tab-search-popover {
+    max-height: calc(100vh - 64px);
+  }
+  .address-suggestions {
+    max-height: min(340px, calc(100vh - 150px));
+  }
+  .default-browser-card {
+    padding: 16px 18px 15px;
+  }
+  .default-browser-card-desc {
+    margin-bottom: 14px;
+  }
+}
