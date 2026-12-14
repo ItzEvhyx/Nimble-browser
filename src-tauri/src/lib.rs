@@ -1696,6 +1696,7 @@ fn schedule_non_linux_layers(app: &AppHandle, win: &str) {
 /// Returns `true` when an engine-level `file://` navigation inside a non-Linux content WebView
 /// should be intercepted as an unhandled OS file drop and routed to `open_dropped_local_files`
 /// rather than replacing the current webpage (and never looping on an intentional `file://` tab).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn should_intercept_dropped_file_navigation(
     target_url: &Url,
     initial_file_url: Option<&Url>,
@@ -10352,6 +10353,9 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
             browser.windows.len(),
         )
     };
+
+    #[cfg(target_os = "linux")]
+    let _ = remaining_windows;
 
     if let Some(insp_tab) = open_inspector_tab {
         close_linux_inspector(app, win, insp_tab);
