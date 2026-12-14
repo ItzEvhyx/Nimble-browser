@@ -117,6 +117,21 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
+          # GitHub Actions exports unset secrets as empty strings; Tauri treats
+          # an existing empty APPLE_CERTIFICATE as a certificate to import.
+          for var in \
+            TAURI_SIGNING_PRIVATE_KEY \
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
           EXTRA_ARGS=()
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ "${{ matrix.skip_tarball }}" != "true" ] && [ "${{ matrix.platform }}" != "linux" ]; then
             printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > updater-ci.json
