@@ -1,6 +1,6 @@
 [package]
 name = "nimble"
-version = "1.0.3"
+version = "1.0.4"
 description = "Nimble personal desktop browser"
 authors = ["Yhvhan"]
 edition = "2024"

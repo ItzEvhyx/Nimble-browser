@@ -20,7 +20,7 @@ try {
 }
 
 $Repo = "ItzEvhyx/Nimble-browser"
-$FallbackVersion = "v1.0.3"
+$FallbackVersion = "v1.0.4"
 $InstallDir = Join-Path $env:USERPROFILE ".local\bin"
 $ExePath = Join-Path $InstallDir "nimble.exe"
 $AssetTarget = "x86_64-pc-windows-msvc"
