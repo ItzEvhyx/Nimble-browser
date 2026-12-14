@@ -20,7 +20,7 @@ try {
 }
 
 $Repo = "ItzEvhyx/Nimble-browser"
-$FallbackVersion = "v1.0.4"
+$FallbackVersion = "v1.0.5"
 $InstallDir = Join-Path $env:USERPROFILE ".local\bin"
 $ExePath = Join-Path $InstallDir "nimble.exe"
 $AssetTarget = "x86_64-pc-windows-msvc"
@@ -171,6 +171,32 @@ function Download-FileReliable {
         $Client.DownloadFile($Url, $OutFile)
     } finally {
         if ($Client) { $Client.Dispose() }
+    }
+}
+
+function Ensure-WebView2Runtime {
+    $Wv2Keys = @(
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        "HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    )
+    foreach ($Key in $Wv2Keys) {
+        if (Test-Path $Key) {
+            $Pv = (Get-ItemProperty -Path $Key -Name "pv" -ErrorAction SilentlyContinue).pv
+            if ($Pv -and $Pv -ne "0.0.0.0") {
+                return
+            }
+        }
+    }
+    Write-Host "Microsoft Edge WebView2 Runtime not detected. Installing prerequisite runtime..." -ForegroundColor Yellow
+    $Bootstrap = Join-Path $env:TEMP "MicrosoftEdgeWebview2Setup.exe"
+    try {
+        Download-FileReliable -Url "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $Bootstrap
+        Start-Process -FilePath $Bootstrap -ArgumentList "/silent", "/install" -Wait
+    } catch {
+        Write-Host "Could not auto-install WebView2 Runtime. Install it from https://developer.microsoft.com/en-us/microsoft-edge/webview2/ if Nimble does not open." -ForegroundColor Yellow
+    } finally {
+        if (Test-Path $Bootstrap) { Remove-Item -Path $Bootstrap -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -369,7 +395,12 @@ try {
     }
 
     Stop-RunningNimble
+    Ensure-WebView2Runtime
     Copy-Item -Path $FoundExe.FullName -Destination $ExePath -Force
+    $NsisExePath = Join-Path (Join-Path $env:LOCALAPPDATA "Nimble") "nimble.exe"
+    if (Test-Path $NsisExePath) {
+        Copy-Item -Path $FoundExe.FullName -Destination $NsisExePath -Force -ErrorAction SilentlyContinue
+    }
     Ensure-UserPathContains -Dir $InstallDir
     Create-StartMenuShortcut -TargetExe $ExePath
     Register-BrowserAssociations -TargetExe $ExePath

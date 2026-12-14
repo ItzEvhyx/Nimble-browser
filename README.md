@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest stable release: v1.0.4</strong>
+  <strong>Latest stable release: v1.0.5</strong>
 </p>
 
 <p align="center">
@@ -83,7 +83,7 @@ Configure **On startup**, **Appearance** (Clear Glass Dark & Light previews, wit
 - **Clear Glass Chrome & Theme Modes** — Crisp Dark and Light themes with translucent floating controls; **Private windows** always stay in dark mode with isolated ephemeral sessions.
 - **Workspaces & Quick Sites** — Group tabs into named workspaces (including a Disposable mode) and keep pinned Quick Sites one click away.
 - **Nimble Shields & Custom Filter Rules** — Built-in on-device EasyList-style ad/tracker blocking compiled natively into the content blocker, plus per-site toggles and EasyList/cosmetic CSS custom rules (`||domain^`, `##.selector`, `@@||allow^`).
-- **Customizable Keyboard Shortcuts** — Remap browser shortcuts directly in **Settings → Shortcuts** with conflict detection, instant Quick Settings hint sync, and one-click reset.
+- **Customizable Keyboard Shortcuts** — Remap browser shortcuts directly in **Settings → Shortcuts** with conflict detection, `Ctrl+Tab` / `Ctrl+Shift+Tab` fast tab cycling, instant Quick Settings hint sync, and one-click reset.
 - **Built-in BetterMarks** — Visual category-based bookmark manager with custom backgrounds, typography, JSON import/export, and remappable shortcuts.
 - **Local Spellcheck & Highlight Translation** — Built-in offline spellcheck with red squiggly underlines and top-of-context-menu spelling corrections, plus right-click translation for highlighted text (or your own local LibreTranslate endpoint).
 - **Persistent PDF Reader** — Built-in dark/light PDF viewer that remembers your exact page, scroll position, and zoom level when switching tabs.
@@ -107,9 +107,9 @@ Direct downloads always point to the latest release and include a graphical setu
 
 | Platform | Direct download | Notes |
 | --- | --- | --- |
-| **Windows** (x64) | [**Nimble-Setup-x64.exe**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Setup-x64.exe) | Per-user installation wizard (no admin prompt required). Adds a Start Menu shortcut and registers **Nimble** in Windows **Settings → Apps → Installed apps**, **Control Panel → Programs and Features**, and **Default apps**. |
+| **Windows** (x64) | [**Nimble-Setup-x64.exe**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Setup-x64.exe) | Per-user installation wizard for Windows 10 & 11 (no admin prompt required; automatically installs WebView2 Runtime if missing, and includes native built-in PDF viewing). Adds a Start Menu shortcut and registers **Nimble** in **Settings → Apps → Installed apps**, **Control Panel**, and **Default apps**. |
 | **macOS** (Apple Silicon & Intel) | [**Nimble-macOS.dmg**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS.dmg) | Universal `.dmg` (or download [Apple Silicon](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-AppleSilicon.dmg) / [Intel](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-Intel.dmg)). Open the disk image and drag **Nimble** into **Applications** so it appears in Launchpad, Spotlight, and **System Settings**. See [macOS Gatekeeper troubleshooting](#macos-unverified-developer-or-gatekeeper-warning) if blocked on first launch. |
-| **Linux** (Debian / Ubuntu) | [**Nimble-Linux-x64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-x64.deb) · [**Nimble-Linux-arm64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-arm64.deb) | Double-click to install via your Software Center (or run `sudo apt install ./Nimble-Linux-x64.deb`). Arch, Fedora, and other distros can use the one-line terminal installer below. |
+| **Linux** (Debian / Ubuntu) | [**Nimble-Linux-x64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-x64.deb) · [**Nimble-Linux-arm64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-arm64.deb) | Double-click to install via your Software Center (or run `sudo apt install ./Nimble-Linux-x64.deb` — pulls WebKitGTK 4.1, GTK 3, and recommended PDF/media packages automatically). Arch, Fedora, and other distros can use the one-line terminal installer below. |
 
 ### Install via terminal (optional)
 
@@ -129,9 +129,9 @@ This downloads the latest Nimble release binary, verifies its SHA-256 checksum, 
 
 | Distribution | Command |
 | --- | --- |
-| **Arch / CachyOS / Manjaro** | `sudo pacman -S webkit2gtk-4.1 gtk3` |
-| **Ubuntu / Debian / Pop!_OS** | `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0` |
-| **Fedora** | `sudo dnf install webkit2gtk4.1 gtk3` |
+| **Arch / CachyOS / Manjaro** | `sudo pacman -S webkit2gtk-4.1 gtk3 poppler` |
+| **Ubuntu / Debian / Pop!_OS** | `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 poppler-utils` |
+| **Fedora** | `sudo dnf install webkit2gtk4.1 gtk3 poppler-utils` |
 
 #### macOS (Apple Silicon & Intel)
 
@@ -189,7 +189,7 @@ You can also update via the direct installers above or by re-running the termina
 To install or pin a specific version tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.4
+curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.5
 ```
 
 ## Uninstalling
@@ -252,9 +252,13 @@ Because beta builds are not yet notarized with an Apple Developer certificate, m
    xattr -cr /Applications/Nimble.app
    ```
 
-### Windows: SmartScreen or PowerShell script policy
+### Windows: SmartScreen ("Windows protected your PC") or PowerShell script policy
 
-- If Windows SmartScreen warns on first launch, click **More info → Run anyway**.
+- **Why SmartScreen may appear:** Microsoft Defender SmartScreen flags newly released indie `.exe` installers until they are signed with a paid Authenticode certificate (such as Azure Trusted Signing or an EV Code Signing certificate) and establish download reputation. Every official release is built transparently in public GitHub Actions and ships with matching `.sha256` / `SHA256SUMS.txt` checksums so you can verify file integrity before running:
+  ```powershell
+  Get-FileHash .\Nimble-Setup-x64.exe -Algorithm SHA256
+  ```
+- To proceed past SmartScreen on an unsigned build, click **More info → Run anyway** (or install via the PowerShell one-liner above).
 - If PowerShell blocks running a downloaded `.ps1` file, run:
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\installer.ps1

@@ -109,6 +109,12 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
           EXTRA_ARGS=()
@@ -197,8 +203,53 @@ jobs:
             (cd dist-release && shasum -a 256 "${{ matrix.stable_dmg }}" > "${{ matrix.stable_dmg }}.sha256")
           fi
 
+      - name: Sign Windows binaries with Azure Trusted Signing (when configured)
+        if: matrix.platform == 'windows' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_CLIENT_ID != ''
+        uses: azure/trusted-signing-action@v0.5.9
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          files-folder: src-tauri/target/${{ matrix.target }}/release
+          files-folder-filter: nimble.exe,*-setup.exe,*.msi
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign Windows binaries with Authenticode PFX (when configured)
+        if: matrix.platform == 'windows' && secrets.WINDOWS_CERT_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != ''
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $CertPath = Join-Path $env:RUNNER_TEMP "nimble-codesign.pfx"
+          [IO.File]::WriteAllBytes($CertPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+          $SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $SignTool) { throw "signtool.exe not found on Windows runner" }
+          $Targets = @("src-tauri/target/${{ matrix.target }}/release/nimble.exe")
+          $Targets += (Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle" -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+          try {
+            foreach ($File in $Targets) {
+              if (Test-Path $File) {
+                & $SignTool.FullName sign /f $CertPath /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 /d "Nimble Browser" /du "https://github.com/ItzEvhyx/Nimble-browser" $File
+                if ($LASTEXITCODE -ne 0) { throw "signtool failed for $File" }
+              }
+            }
+          } finally {
+            Remove-Item -Path $CertPath -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Package Windows artifacts
         if: matrix.platform == 'windows'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist-release -Force | Out-Null
@@ -214,9 +265,11 @@ jobs:
             Copy-Item -Path $NsisExe.FullName -Destination $StableExe -Force
             $ExeHash = (Get-FileHash -Path $StableExe -Algorithm SHA256).Hash.ToLowerInvariant()
             "$ExeHash  ${{ matrix.stable_exe }}" | Out-File -FilePath "$StableExe.sha256" -Encoding ascii
-            $SigSrc = "$($NsisExe.FullName).sig"
-            if (Test-Path $SigSrc) {
-              Copy-Item -Path $SigSrc -Destination "$StableExe.sig" -Force
+            if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+              # Re-sign updater .sig against the final (potentially Authenticode-signed) installer.
+              npx tauri signer sign $StableExe
+            } elseif (Test-Path "$($NsisExe.FullName).sig") {
+              Copy-Item -Path "$($NsisExe.FullName).sig" -Destination "$StableExe.sig" -Force
             }
           }
           Get-Content "$Archive.sha256"
@@ -301,6 +354,7 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
           git tag -l --format='%(contents)' "${TAG}" > release-body.md
+          (cd artifacts && sha256sum *.exe *.msi *.dmg *.deb *.tar.gz *.zip 2>/dev/null > SHA256SUMS.txt || true)
           ls -lhR artifacts/
 
       - name: Create GitHub Release
