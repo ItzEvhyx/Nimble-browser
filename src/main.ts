@@ -5327,6 +5327,20 @@ async function init(): Promise<void> {
   });
   closeConfirmDialog.addEventListener("click", (event) => {
     if (isBackdropClick(closeConfirmDialog, event)) {
+      const closeBtn = document.querySelector<HTMLElement>('[data-window-action="close"]');
+      if (closeBtn) {
+        const rect = closeBtn.getBoundingClientRect();
+        if (
+          event.clientX >= rect.left &&
+          event.clientX <= rect.right &&
+          event.clientY >= rect.top &&
+          event.clientY <= rect.bottom
+        ) {
+          closeConfirmDontAsk.checked = false;
+          void submitCloseConfirmResponse(true);
+          return;
+        }
+      }
       void submitCloseConfirmResponse(false);
     }
   });

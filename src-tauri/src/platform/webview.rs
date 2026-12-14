@@ -265,7 +265,7 @@ pub fn windows_vk_to_key_name(vk: u32) -> Option<&'static str> {
         0x58 => Some("x"),
         0x59 => Some("y"),
         0x5A => Some("z"),
-        0x30 => Some("0"),
+        0x30 | 0x60 => Some("0"),
         0x31 => Some("1"),
         0x32 => Some("2"),
         0x33 => Some("3"),
@@ -379,8 +379,18 @@ pub fn build_find_in_page_js(command: &str, query: Option<&str>) -> String {
     s.textContent = 'mark[' + ATTR + ']{{background:#facc15 !important;color:#111 !important;border-radius:2px;padding:0 1px;}}mark[' + ACTIVE_ATTR + '="1"]{{background:#fb923c !important;color:#111 !important;outline:2px solid #fb923c;}}';
     (document.head || document.documentElement).appendChild(s);
   }}
+  function reportFind(active, total) {{
+    try {{
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {{
+        window.chrome.webview.postMessage('__nimble_find__:' + active + ':' + total);
+      }}
+    }} catch (_) {{}}
+  }}
   function activate(state, nextIdx) {{
-    if (!state.marks.length) return;
+    if (!state.marks.length) {{
+      reportFind(0, 0);
+      return;
+    }}
     for (var i = 0; i < state.marks.length; i++) {{
       state.marks[i].removeAttribute(ACTIVE_ATTR);
     }}
@@ -389,14 +399,19 @@ pub fn build_find_in_page_js(command: &str, query: Option<&str>) -> String {
     var el = state.marks[wrapped];
     el.setAttribute(ACTIVE_ATTR, '1');
     try {{ el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'smooth' }}); }} catch (_) {{ el.scrollIntoView(); }}
+    reportFind(wrapped + 1, state.marks.length);
   }}
   if (cmd === 'close') {{
     clearMarks();
+    reportFind(0, 0);
     return;
   }}
   if (cmd === 'search') {{
     clearMarks();
-    if (!q) return;
+    if (!q) {{
+      reportFind(0, 0);
+      return;
+    }}
     ensureStyle();
     var needle = q.toLowerCase();
     var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
@@ -435,6 +450,7 @@ pub fn build_find_in_page_js(command: &str, query: Option<&str>) -> String {
     var st = {{ marks: marks, idx: -1, query: q }};
     window[STATE_KEY] = st;
     if (marks.length) activate(st, 0);
+    else reportFind(0, 0);
     return;
   }}
   var cur = window[STATE_KEY];
@@ -496,25 +512,246 @@ pub fn compute_content_corner_mask(snapshot: &ShellSnapshot, tab_id: u64) -> Con
 pub mod windows {
     use super::windows_vk_to_key_name;
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use tauri::{AppHandle, Webview};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
-        ICoreWebView2_8,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, ICoreWebView2_2, ICoreWebView2_8,
     };
-    use webview2_com::{AcceleratorKeyPressedEventHandler, FocusChangedEventHandler};
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+        CallDevToolsProtocolMethodCompletedHandler, FocusChangedEventHandler,
+        WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+        ZoomFactorChangedEventHandler,
+    };
+    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+    use windows::Storage::StorageFile;
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+    use windows::UI::Color;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_OR, SetWindowRgn,
     };
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     };
-    use windows_core::{BOOL, Interface};
+    use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
+
+    #[derive(Debug, Default, Clone)]
+    struct ShieldsScriptEntry {
+        level: Option<crate::shields::BlockingLevel>,
+        script_id: Option<String>,
+    }
+
+    fn shields_script_cache() -> &'static Mutex<HashMap<String, ShieldsScriptEntry>> {
+        static CACHE: OnceLock<Mutex<HashMap<String, ShieldsScriptEntry>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn clear_shields_script_cache(label: &str) {
+        if let Ok(mut map) = shields_script_cache().lock() {
+            map.remove(label);
+        }
+    }
+
+    fn normalize_winrt_path(path: &Path) -> Result<String, String> {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if clean.is_empty() {
+            return Err("empty PDF path".to_string());
+        }
+        Ok(clean.to_string())
+    }
+
+    fn load_winrt_pdf_document(path: &Path) -> Result<PdfDocument, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let clean_path = normalize_winrt_path(path)?;
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clean_path))
+            .map_err(|err| format!("WinRT StorageFile failed: {err}"))?
+            .join()
+            .map_err(|err| format!("WinRT StorageFile await failed: {err}"))?;
+        PdfDocument::LoadFromFileAsync(&file)
+            .map_err(|err| format!("WinRT PdfDocument failed: {err}"))?
+            .join()
+            .map_err(|err| format!("WinRT PdfDocument await failed: {err}"))
+    }
+
+    /// Probes the exact PDF page count using Windows' native `Windows.Data.Pdf` runtime.
+    pub fn pdf_page_count(path: &Path) -> Result<u32, String> {
+        let doc = load_winrt_pdf_document(path)?;
+        let count = doc
+            .PageCount()
+            .map_err(|err| format!("WinRT PdfDocument::PageCount failed: {err}"))?;
+        Ok(count.max(1))
+    }
+
+    /// Renders a 1-indexed PDF page to PNG bytes at the requested DPI using Windows' native
+    /// `Windows.Data.Pdf` GPU/Direct2D rasterizer (zero external `pdftoppm` dependency).
+    pub fn render_pdf_page_png(path: &Path, page: u32, dpi: u32) -> Result<Vec<u8>, String> {
+        let doc = load_winrt_pdf_document(path)?;
+        let count = doc
+            .PageCount()
+            .map_err(|err| format!("WinRT PdfDocument::PageCount failed: {err}"))?;
+        if count == 0 {
+            return Err("PDF document has no pages".to_string());
+        }
+        let page_index = page.saturating_sub(1).min(count - 1);
+        let pdf_page = doc
+            .GetPage(page_index)
+            .map_err(|err| format!("WinRT PdfDocument::GetPage failed: {err}"))?;
+        let size = pdf_page
+            .Size()
+            .map_err(|err| format!("WinRT PdfPage::Size failed: {err}"))?;
+        let scale = f64::from(dpi.clamp(72, 300)) / 96.0;
+        let dest_w = (f64::from(size.Width) * scale).round().clamp(64.0, 4800.0) as u32;
+        let opts = PdfPageRenderOptions::new()
+            .map_err(|err| format!("WinRT PdfPageRenderOptions::new failed: {err}"))?;
+        let _ = opts.SetDestinationWidth(dest_w);
+        let _ = opts.SetBackgroundColor(Color {
+            A: 255,
+            R: 255,
+            G: 255,
+            B: 255,
+        });
+
+        let stream = InMemoryRandomAccessStream::new()
+            .map_err(|err| format!("WinRT InMemoryRandomAccessStream::new failed: {err}"))?;
+        pdf_page
+            .RenderWithOptionsToStreamAsync(&stream, &opts)
+            .map_err(|err| format!("WinRT PdfPage::RenderWithOptionsToStreamAsync failed: {err}"))?
+            .join()
+            .map_err(|err| format!("WinRT PDF render await failed: {err}"))?;
+
+        let stream_size = stream
+            .Size()
+            .map_err(|err| format!("WinRT stream size failed: {err}"))?;
+        let byte_len = u32::try_from(stream_size).map_err(|_| "rendered PDF page too large")?;
+        if byte_len == 0 {
+            return Err("rendered PDF page was empty".to_string());
+        }
+        let input = stream
+            .GetInputStreamAt(0)
+            .map_err(|err| format!("WinRT GetInputStreamAt failed: {err}"))?;
+        let reader = DataReader::CreateDataReader(&input)
+            .map_err(|err| format!("WinRT DataReader failed: {err}"))?;
+        let loaded = reader
+            .LoadAsync(byte_len)
+            .map_err(|err| format!("WinRT DataReader::LoadAsync failed: {err}"))?
+            .join()
+            .map_err(|err| format!("WinRT DataReader await failed: {err}"))?;
+        let mut bytes = vec![0u8; loaded as usize];
+        reader
+            .ReadBytes(&mut bytes)
+            .map_err(|err| format!("WinRT DataReader::ReadBytes failed: {err}"))?;
+        Ok(bytes)
+    }
+
+    /// Performs a cache-bypassing reload on WebView2 via CDP `Page.reload({ignoreCache: true})`,
+    /// falling back to `ICoreWebView2::Reload` if CDP returns an error.
+    pub fn reload_bypass_cache(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            let core_fallback = core.clone();
+            let handler =
+                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, _| {
+                    if err_code.is_err() {
+                        let _ = core_fallback.Reload();
+                    }
+                    Ok(())
+                }));
+            if core
+                .CallDevToolsProtocolMethod(
+                    w!("Page.reload"),
+                    w!(r#"{"ignoreCache":true}"#),
+                    &handler,
+                )
+                .is_err()
+            {
+                let _ = core.Reload();
+            }
+        });
+    }
+
+    /// Synchronizes Nimble Shields' DocumentStart scriptlet + cosmetic CSS injection on a Windows
+    /// WebView2 content tab so YouTube/adblock/anti-popunder rules match CachyOS Linux 1:1.
+    pub fn sync_shields_script(
+        webview: &Webview,
+        label: &str,
+        level: crate::shields::BlockingLevel,
+    ) {
+        let prev_id = {
+            let Ok(mut map) = shields_script_cache().lock() else {
+                return;
+            };
+            let entry = map.entry(label.to_string()).or_default();
+            if entry.level == Some(level) {
+                return;
+            }
+            entry.level = Some(level);
+            entry.script_id.take()
+        };
+
+        let label_owned = label.to_string();
+        let script_src = if level == crate::shields::BlockingLevel::Off {
+            None
+        } else {
+            let mut combined = crate::shields::build_cosmetic_style_js(level);
+            combined.push('\n');
+            combined.push_str(crate::shields::COSMETIC_AND_VIDEO_ADBLOCK_JS);
+            Some(combined)
+        };
+
+        let _ = webview.with_webview(move |platform| unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            if let Some(old_id) = prev_id {
+                let wide_id = HSTRING::from(old_id);
+                let _ = core.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(wide_id.as_ptr()));
+            }
+            if let Some(js) = script_src {
+                let wide_js = HSTRING::from(js);
+                let label_cb = label_owned.clone();
+                let expected_level = level;
+                let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
+                    Box::new(move |err_code, id| {
+                        if err_code.is_ok()
+                            && !id.is_empty()
+                            && let Ok(mut map) = shields_script_cache().lock()
+                            && let Some(entry) = map.get_mut(&label_cb)
+                            && entry.level == Some(expected_level)
+                        {
+                            entry.script_id = Some(id);
+                        }
+                        Ok(())
+                    }),
+                );
+                let _ =
+                    core.AddScriptToExecuteOnDocumentCreated(PCWSTR(wide_js.as_ptr()), &handler);
+            }
+        });
+    }
+
+    unsafe fn take_com_pwstr(ptr: PWSTR) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let text = unsafe { ptr.to_string().ok() };
+        unsafe { CoTaskMemFree(Some(ptr.0.cast())) };
+        text
+    }
 
     type CornerClipKey = (i32, i32, i32, bool, bool);
 
@@ -699,16 +936,28 @@ pub mod windows {
         });
     }
 
-    /// Attaches native Win32 WebView2 focus and accelerator hooks to a content WebView:
+    /// Attaches native Win32 WebView2 focus, accelerator, zoom-sync, Shields network/script,
+    /// and JS bridge (`WebMessageReceived`) hooks to a content WebView:
     /// - Clicking/focusing the webpage automatically dismisses any open floating toolbar.
     /// - Browser shortcuts (`Alt+S` for floating browser controls, `Ctrl+L`, `Ctrl+T`, `Ctrl+W`,
     ///   `Ctrl+R`, `Ctrl+F`, `F11`, `F12`, `Alt+Left/Right`, `Escape`, BetterMarks, etc.) are
     ///   intercepted natively and dispatched asynchronously (never re-entrantly blocking WebView2).
-    pub fn attach_content_hooks(app: &AppHandle, win: &str, webview: &Webview) {
+    /// - Native WebView2 zoom (`Ctrl+Scroll`/`Ctrl++`/`Ctrl+-`/`Ctrl+0`) syncs back to Nimble's
+    ///   per-tab zoom state.
+    /// - Nimble Shields blocks ad/tracker subresources via `WebResourceRequested`, injects
+    ///   YouTube/cosmetic scriptlets at DocumentStart, and increments the per-tab Shields counter.
+    /// - Find-in-Page match counts report cleanly back to Nimble's Find bar.
+    pub fn attach_content_hooks(app: &AppHandle, win: &str, tab_id: u64, webview: &Webview) {
         let app_focus = app.clone();
         let win_focus = win.to_string();
         let app_keys = app.clone();
         let win_keys = win.to_string();
+        let app_zoom = app.clone();
+        let win_zoom = win.to_string();
+        let app_req = app.clone();
+        let win_req = win.to_string();
+        let app_msg = app.clone();
+        let win_msg = win.to_string();
         let _ = webview.with_webview(move |platform| unsafe {
             let controller = platform.controller();
 
@@ -722,6 +971,22 @@ pub mod windows {
                 Ok(())
             }));
             let _ = controller.add_GotFocus(&focus_handler, &mut focus_token);
+
+            let mut zoom_token: i64 = 0;
+            let zoom_handler = ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(ctrl) = sender {
+                    let mut factor: f64 = 1.0;
+                    if ctrl.ZoomFactor(&mut factor).is_ok() && factor.is_finite() && factor > 0.05 {
+                        let app_h = app_zoom.clone();
+                        let win_l = win_zoom.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::sync_non_linux_tab_zoom_factor(&app_h, &win_l, tab_id, factor);
+                        });
+                    }
+                }
+                Ok(())
+            }));
+            let _ = controller.add_ZoomFactorChanged(&zoom_handler, &mut zoom_token);
 
             let mut accel_token: i64 = 0;
             let accel_handler =
@@ -762,6 +1027,105 @@ pub mod windows {
                     Ok(())
                 }));
             let _ = controller.add_AcceleratorKeyPressed(&accel_handler, &mut accel_token);
+
+            if let Ok(core) = controller.CoreWebView2() {
+                // 1. Nimble Shields network subresource blocker.
+                let _ = core
+                    .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                let core_for_resp = core.clone();
+                let mut req_token: i64 = 0;
+                let req_handler =
+                    WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                        if args.ResourceContext(&mut ctx).is_ok()
+                            && ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                        {
+                            return Ok(());
+                        }
+                        let Ok(request) = args.Request() else {
+                            return Ok(());
+                        };
+                        let mut uri_ptr = PWSTR::null();
+                        if request.Uri(&mut uri_ptr).is_err() {
+                            return Ok(());
+                        }
+                        let Some(req_uri) = take_com_pwstr(uri_ptr) else {
+                            return Ok(());
+                        };
+                        if let Some(blocked_domain) =
+                            crate::check_windows_shields_block(&app_req, &win_req, tab_id, &req_uri)
+                        {
+                            if let Ok(core2) = core_for_resp.cast::<ICoreWebView2_2>()
+                                && let Ok(env) = core2.Environment()
+                                && let Ok(resp) = env.CreateWebResourceResponse(
+                                    None,
+                                    403,
+                                    w!("Blocked"),
+                                    w!("Content-Type: text/plain\r\n"),
+                                )
+                            {
+                                let _ = args.SetResponse(&resp);
+                            }
+                            let app_h = app_req.clone();
+                            let win_l = win_req.clone();
+                            tauri::async_runtime::spawn(async move {
+                                crate::record_non_linux_tab_shields_block(
+                                    &app_h,
+                                    &win_l,
+                                    tab_id,
+                                    &blocked_domain,
+                                );
+                            });
+                        }
+                        Ok(())
+                    }));
+                let _ = core.add_WebResourceRequested(&req_handler, &mut req_token);
+
+                // 2. WebMessageReceived bridge for Shields reports + Find-in-Page match counters.
+                let mut msg_token: i64 = 0;
+                let msg_handler =
+                    WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut msg_ptr = PWSTR::null();
+                        if args.TryGetWebMessageAsString(&mut msg_ptr).is_err() {
+                            return Ok(());
+                        }
+                        let Some(msg) = take_com_pwstr(msg_ptr) else {
+                            return Ok(());
+                        };
+                        if let Some(payload) = msg.strip_prefix("__nimble_shields__:") {
+                            let clean = payload.trim().to_string();
+                            let app_h = app_msg.clone();
+                            let win_l = win_msg.clone();
+                            tauri::async_runtime::spawn(async move {
+                                crate::handle_windows_shields_message(
+                                    &app_h, &win_l, tab_id, &clean,
+                                );
+                            });
+                        } else if let Some(rest) = msg.strip_prefix("__nimble_find__:") {
+                            let mut parts = rest.split(':');
+                            if let (Some(a), Some(t)) = (parts.next(), parts.next())
+                                && let (Ok(active), Ok(total)) =
+                                    (a.parse::<u32>(), t.parse::<u32>())
+                            {
+                                let app_h = app_msg.clone();
+                                let win_l = win_msg.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    crate::update_non_linux_find_matches(
+                                        &app_h, &win_l, tab_id, active, total,
+                                    );
+                                });
+                            }
+                        }
+                        Ok(())
+                    }));
+                let _ = core.add_WebMessageReceived(&msg_handler, &mut msg_token);
+            }
         });
     }
 }

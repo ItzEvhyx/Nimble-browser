@@ -1467,7 +1467,10 @@ fn clear_non_linux_window_layer_cache(win: &str) {
 #[cfg(not(target_os = "linux"))]
 fn clear_non_linux_content_caches(label: &str) {
     #[cfg(target_os = "windows")]
-    platform::webview::windows::clear_content_corner_cache(label);
+    {
+        platform::webview::windows::clear_content_corner_cache(label);
+        platform::webview::windows::clear_shields_script_cache(label);
+    }
     #[cfg(target_os = "macos")]
     platform::webview::macos::clear_content_corner_cache(label);
 }
@@ -1678,6 +1681,312 @@ fn schedule_non_linux_layers(app: &AppHandle, win: &str) {
         }
         sync_non_linux_layers(&app_h, &win_l);
     });
+}
+
+/// Returns `true` when an engine-level `file://` navigation inside a non-Linux content WebView
+/// should be intercepted as an unhandled OS file drop and routed to `open_dropped_local_files`
+/// rather than replacing the current webpage (and never looping on an intentional `file://` tab).
+pub(crate) fn should_intercept_dropped_file_navigation(
+    target_url: &Url,
+    initial_file_url: Option<&Url>,
+    committed_url: Option<&str>,
+    intended_url: Option<&str>,
+) -> bool {
+    if target_url.scheme() != "file" {
+        return false;
+    }
+    let Ok(local_path) = target_url.to_file_path() else {
+        return false;
+    };
+    if is_pdf_path(&local_path) {
+        return true;
+    }
+    let same_file = |candidate: &str| {
+        if candidate == target_url.as_str() {
+            return true;
+        }
+        Url::parse(candidate)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .is_some_and(|p| p == local_path)
+    };
+    if committed_url.is_none() && initial_file_url.is_some_and(|init| same_file(init.as_str())) {
+        return false;
+    }
+    if intended_url.is_some_and(&same_file) {
+        return false;
+    }
+    if committed_url.is_some_and(&same_file) {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn sync_non_linux_tab_zoom_factor(app: &AppHandle, win: &str, tab_id: u64, factor: f64) {
+    let percent = (factor * 100.0).round().clamp(25.0, 500.0) as u32;
+    let state = app.state::<ShellState>();
+    let updated = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let changed = browser.windows.get_mut(win).is_some_and(|inner| {
+            let prev = inner.tab_zooms.get(&tab_id).copied().unwrap_or(100);
+            if prev == percent {
+                return false;
+            }
+            if percent == 100 {
+                inner.tab_zooms.remove(&tab_id);
+            } else {
+                inner.tab_zooms.insert(tab_id, percent);
+            }
+            true
+        });
+        if changed {
+            recompute_window_in_browser(&mut browser, win, &state.home_url).map(|(snap, _)| snap)
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = updated {
+        emit_shell_state(app, win, &snapshot);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn update_non_linux_find_matches(
+    app: &AppHandle,
+    win: &str,
+    tab_id: u64,
+    active: u32,
+    total: u32,
+) {
+    let state = app.state::<ShellState>();
+    let updated = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let changed = browser.windows.get_mut(win).is_some_and(|inner| {
+            if inner.snapshot.active_tab != tab_id || !inner.snapshot.find_in_page.visible {
+                return false;
+            }
+            let clamped_total = total.min(999);
+            let clamped_active = if clamped_total == 0 {
+                0
+            } else {
+                active.clamp(1, clamped_total)
+            };
+            let failed = clamped_total == 0 && !inner.snapshot.find_in_page.query.is_empty();
+            if inner.snapshot.find_in_page.match_count == clamped_total
+                && inner.snapshot.find_in_page.active_match == clamped_active
+                && inner.snapshot.find_in_page.failed == failed
+            {
+                return false;
+            }
+            inner.snapshot.find_in_page.match_count = clamped_total;
+            inner.snapshot.find_in_page.active_match = clamped_active;
+            inner.snapshot.find_in_page.failed = failed;
+            true
+        });
+        if changed {
+            recompute_window_in_browser(&mut browser, win, &state.home_url).map(|(snap, _)| snap)
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = updated {
+        emit_shell_state(app, win, &snapshot);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_custom_blocked_domains(custom_rules: &str) -> std::sync::Arc<HashSet<String>> {
+    use std::sync::Arc;
+    static CACHE: OnceLock<Mutex<(String, Arc<HashSet<String>>)>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new((String::new(), Arc::new(HashSet::new()))));
+    let mut guard = cell.lock().expect("custom shields cache lock poisoned");
+    if guard.0 != custom_rules {
+        let compiled = shields::compile_custom_rules_json(custom_rules);
+        guard.0 = custom_rules.to_string();
+        guard.1 = Arc::new(compiled.blocked_domains);
+    }
+    Arc::clone(&guard.1)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn check_windows_shields_block(
+    app: &AppHandle,
+    win: &str,
+    tab_id: u64,
+    req_uri: &str,
+) -> Option<String> {
+    let state = app.state::<ShellState>();
+    let (level, custom_rules) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let top_url = browser
+            .windows
+            .get(win)
+            .map(|inner| {
+                if inner.snapshot.active_tab == tab_id {
+                    inner.snapshot.navigation.url.clone()
+                } else {
+                    inner
+                        .background_navigation
+                        .get(&tab_id)
+                        .map(|n| n.url.clone())
+                        .unwrap_or_default()
+                }
+            })
+            .unwrap_or_default();
+        let host = host_from_url(&top_url);
+        let cfg = browser.shields.effective_for_host(host.as_deref());
+        let level = if cfg.enabled {
+            cfg.level
+        } else {
+            shields::BlockingLevel::Off
+        };
+        (level, browser.shields.custom_rules.clone())
+    };
+    if level == shields::BlockingLevel::Off {
+        return None;
+    }
+    let custom_domains = windows_custom_blocked_domains(&custom_rules);
+    shields::matched_blocked_domain(req_uri, level, &custom_domains)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn record_non_linux_tab_shields_block(
+    app: &AppHandle,
+    win: &str,
+    id: u64,
+    domain: &str,
+) {
+    static PENDING_EMIT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let state = app.state::<ShellState>();
+    let should_emit = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let is_regular = browser.profile_for(win) == Ok(None);
+        let Some(inner) = browser.windows.get_mut(win) else {
+            return;
+        };
+        if !inner.snapshot.tabs.iter().any(|tab| tab.id == id) {
+            return;
+        }
+        inner.tab_shields.entry(id).or_default().record(domain);
+        let is_active = inner.snapshot.active_tab == id;
+        if is_regular {
+            browser.shields.total_blocked = browser.shields.total_blocked.saturating_add(1);
+        }
+        is_active
+    };
+    if !should_emit {
+        return;
+    }
+    let pending = PENDING_EMIT.get_or_init(|| Mutex::new(HashSet::new()));
+    let inserted = pending
+        .lock()
+        .expect("shields emit pending lock poisoned")
+        .insert(win.to_string());
+    if !inserted {
+        return;
+    }
+    let app_h = app.clone();
+    let win_l = win.to_string();
+    tauri::async_runtime::spawn(async move {
+        std::thread::sleep(Duration::from_millis(160));
+        pending
+            .lock()
+            .expect("shields emit pending lock poisoned")
+            .remove(&win_l);
+        let state = app_h.state::<ShellState>();
+        let snapshot = {
+            let mut browser = state.browser.lock().expect("shell state lock poisoned");
+            recompute_window_in_browser(&mut browser, &win_l, &state.home_url).map(|(snap, _)| snap)
+        };
+        if let Some(snapshot) = snapshot {
+            emit_shell_state(&app_h, &win_l, &snapshot);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn handle_windows_shields_message(app: &AppHandle, win: &str, tab_id: u64, clean: &str) {
+    if let Some(url) = clean.strip_prefix("url:") {
+        if let Some(domain) = check_windows_shields_block(app, win, tab_id, url) {
+            record_non_linux_tab_shields_block(app, win, tab_id, &domain);
+        }
+    } else if let Some(domain) = clean.strip_prefix("domain:") {
+        if !domain.is_empty() && domain.len() <= 128 {
+            record_non_linux_tab_shields_block(app, win, tab_id, domain);
+        }
+    } else if !clean.is_empty() && clean.len() <= 128 {
+        record_non_linux_tab_shields_block(app, win, tab_id, clean);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_tab_shields_script(app: &AppHandle, tab_id: u64, url: &str, view: &Webview) {
+    let state = app.state::<ShellState>();
+    let level = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let host = host_from_url(url);
+        let cfg = browser.shields.effective_for_host(host.as_deref());
+        if cfg.enabled {
+            cfg.level
+        } else {
+            shields::BlockingLevel::Off
+        }
+    };
+    let label = content_label(tab_id);
+    platform::webview::windows::sync_shields_script(view, &label, level);
+}
+
+#[cfg(target_os = "windows")]
+fn reapply_windows_shields_to_open_tabs(
+    app: &AppHandle,
+    target_host: Option<&str>,
+    reload_win: Option<&str>,
+) {
+    let target_host = target_host.map(shields::normalize_host);
+    let reload_win = reload_win.map(str::to_string);
+    let state = app.state::<ShellState>();
+    let targets: Vec<(String, u64, String, bool)> = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let mut out = Vec::new();
+        for (win_label, inner) in &browser.windows {
+            for tab in &inner.snapshot.tabs {
+                let is_active = inner.snapshot.active_tab == tab.id;
+                let url = if is_active {
+                    inner.snapshot.navigation.url.clone()
+                } else {
+                    inner
+                        .background_navigation
+                        .get(&tab.id)
+                        .map(|n| n.url.clone())
+                        .unwrap_or_else(|| tab.url.clone())
+                };
+                if url.is_empty() {
+                    continue;
+                }
+                let host = host_from_url(&url);
+                let matches = match (&target_host, &host) {
+                    (Some(wanted), Some(actual)) => wanted == actual,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if matches {
+                    out.push((win_label.clone(), tab.id, url, is_active));
+                }
+            }
+        }
+        out
+    };
+
+    for (win_label, tab_id, url, is_active) in targets {
+        let Some(view) = app.get_webview(&content_label(tab_id)) else {
+            continue;
+        };
+        sync_windows_tab_shields_script(app, tab_id, &url, &view);
+        if is_active && reload_win.as_deref() == Some(win_label.as_str()) {
+            platform::webview::windows::reload_bypass_cache(&view);
+        }
+    }
 }
 
 /// Returns `true` when Nimble's native key-event capture should immediately intercept a zoom
@@ -8841,6 +9150,7 @@ fn create_content_with_session(
 
         let app_nav = app.clone();
         let win_nav = win.to_string();
+        let initial_file_url = (initial_url.scheme() == "file").then(|| initial_url.clone());
         #[allow(unused_mut)]
         let mut builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
             .data_directory(profile.to_path_buf())
@@ -8854,17 +9164,34 @@ fn create_content_with_session(
                 if target_url.scheme() == "file"
                     && let Ok(local_path) = target_url.to_file_path()
                 {
-                    let tab_is_already_file = {
+                    let (committed, intended) = {
                         let state = app_nav.state::<ShellState>();
                         let browser = state.browser.lock().expect("shell state lock poisoned");
                         browser
                             .windows
                             .get(&win_nav)
-                            .and_then(|inner| inner.snapshot.tabs.iter().find(|t| t.id == id))
-                            .and_then(|tab| tab.committed_url.as_deref())
-                            .is_some_and(|u| u.starts_with("file://"))
+                            .map(|inner| {
+                                let committed = inner
+                                    .snapshot
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.id == id)
+                                    .and_then(|tab| tab.committed_url.clone());
+                                let intended = if inner.snapshot.active_tab == id {
+                                    Some(inner.snapshot.navigation.url.clone())
+                                } else {
+                                    inner.background_navigation.get(&id).map(|n| n.url.clone())
+                                };
+                                (committed, intended)
+                            })
+                            .unwrap_or((None, None))
                     };
-                    if is_pdf_path(&local_path) || !tab_is_already_file {
+                    if should_intercept_dropped_file_navigation(
+                        target_url,
+                        initial_file_url.as_ref(),
+                        committed.as_deref(),
+                        intended.as_deref(),
+                    ) {
                         let app_h = app_nav.clone();
                         let win_l = win_nav.clone();
                         tauri::async_runtime::spawn_blocking(move || {
@@ -8872,6 +9199,16 @@ fn create_content_with_session(
                         });
                         return false;
                     }
+                }
+                #[cfg(target_os = "windows")]
+                if matches!(target_url.scheme(), "http" | "https") {
+                    let app_s = app_nav.clone();
+                    let next_url = target_url.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(view) = app_s.get_webview(&content_label(id)) {
+                            sync_windows_tab_shields_script(&app_s, id, &next_url, &view);
+                        }
+                    });
                 }
                 is_allowed_content_navigation(target_url)
             })
@@ -8884,6 +9221,16 @@ fn create_content_with_session(
                     PageLoadEvent::Started => {
                         let url_copy = url_str.clone();
                         tauri::async_runtime::spawn(async move {
+                            {
+                                let state = app_h.state::<ShellState>();
+                                let mut browser =
+                                    state.browser.lock().expect("shell state lock poisoned");
+                                if let Some(inner) = browser.windows.get_mut(&win_l)
+                                    && let Some(stats) = inner.tab_shields.get_mut(&id)
+                                {
+                                    stats.reset();
+                                }
+                            }
                             update_tab_navigation(&app_h, &win_l, id, |nav| {
                                 nav.url = url_copy.clone();
                                 nav.is_loading = true;
@@ -9105,7 +9452,10 @@ fn create_content_with_session(
             .map_err(|error| format!("failed to create tab: {error}"))?;
 
         #[cfg(target_os = "windows")]
-        platform::webview::windows::attach_content_hooks(app, win, &view);
+        {
+            platform::webview::windows::attach_content_hooks(app, win, id, &view);
+            sync_windows_tab_shields_script(app, id, url.as_str(), &view);
+        }
 
         tab_actions::apply_tab_mute(app, win, id, Some(url.as_str()));
 
@@ -12119,6 +12469,16 @@ fn open_url_in_window_tab(
     let has_native_view = false;
 
     if let Some(existing) = app.get_webview(&content_label(tab_id)) {
+        if parsed.scheme() == "file" {
+            let mut browser = state.browser.lock().expect("shell state lock poisoned");
+            if let Some(inner) = browser.windows.get_mut(win) {
+                if inner.snapshot.active_tab == tab_id {
+                    inner.snapshot.navigation.url = parsed.to_string();
+                } else if let Some(nav) = inner.background_navigation.get_mut(&tab_id) {
+                    nav.url = parsed.to_string();
+                }
+            }
+        }
         existing
             .navigate(parsed.clone())
             .map_err(|err| format!("failed to navigate tab: {err}"))?;
@@ -14961,7 +15321,12 @@ fn reload_window_tab(
                     {
                         platform::webview::macos::reload_from_origin(&view);
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = fallback_url;
+                        platform::webview::windows::reload_bypass_cache(&view);
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     {
                         if let Err(err) = view.reload() {
                             if let Some(url) = fallback_url {
@@ -15126,6 +15491,10 @@ fn parse_pdfinfo_pages(stdout: &str) -> Option<u32> {
 }
 
 fn probe_pdf_page_count(path: &Path) -> u32 {
+    #[cfg(target_os = "windows")]
+    if let Ok(count) = platform::webview::windows::pdf_page_count(path) {
+        return count;
+    }
     let Ok(output) = Command::new("pdfinfo").arg(path).output() else {
         return 1;
     };
@@ -16824,6 +17193,8 @@ fn update_site_shields(
     }
     #[cfg(target_os = "linux")]
     reapply_shields_to_open_tabs(&app, Some(&normalized), Some(&win));
+    #[cfg(target_os = "windows")]
+    reapply_windows_shields_to_open_tabs(&app, Some(&normalized), Some(&win));
 
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
@@ -16848,6 +17219,11 @@ fn update_shields_defaults(
     {
         storage::linux::set_cookie_accept_policy(&app, block_3p_cookies);
         reapply_shields_to_open_tabs(&app, None, None);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = block_3p_cookies;
+        reapply_windows_shields_to_open_tabs(&app, None, None);
     }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
@@ -16876,6 +17252,11 @@ fn update_shields_custom_rules(
             shields::linux::update_custom_rules_in_engine(&store_dir, &rules_copy).map(|_| ())
         })?;
         reapply_shields_to_open_tabs(&app, None, None);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = rules;
+        reapply_windows_shields_to_open_tabs(&app, None, None);
     }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
@@ -18423,26 +18804,56 @@ async fn render_pdf_page(
     let safe_dpi = dpi.clamp(72, 300);
 
     let png_bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let output = Command::new("pdftoppm")
-            .args([
-                "-png",
-                "-r",
-                &safe_dpi.to_string(),
-                "-f",
-                &safe_page.to_string(),
-                "-l",
-                &safe_page.to_string(),
-                "-singlefile",
-            ])
-            .arg(&target)
-            .output()
-            .map_err(|err| format!("pdftoppm failed to launch: {err}"))?;
-
-        if !output.status.success() || output.stdout.is_empty() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("failed to render PDF page {safe_page}: {stderr}"));
+        #[cfg(target_os = "windows")]
+        match platform::webview::windows::render_pdf_page_png(&target, safe_page, safe_dpi) {
+            Ok(bytes) => Ok(bytes),
+            Err(winrt_err) => {
+                // Fall back to external `pdftoppm` only if installed on PATH.
+                if let Ok(output) = Command::new("pdftoppm")
+                    .args([
+                        "-png",
+                        "-r",
+                        &safe_dpi.to_string(),
+                        "-f",
+                        &safe_page.to_string(),
+                        "-l",
+                        &safe_page.to_string(),
+                        "-singlefile",
+                    ])
+                    .arg(&target)
+                    .output()
+                    && output.status.success()
+                    && !output.stdout.is_empty()
+                {
+                    return Ok(output.stdout);
+                }
+                Err(winrt_err)
+            }
         }
-        Ok(output.stdout)
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let output = Command::new("pdftoppm")
+                .args([
+                    "-png",
+                    "-r",
+                    &safe_dpi.to_string(),
+                    "-f",
+                    &safe_page.to_string(),
+                    "-l",
+                    &safe_page.to_string(),
+                    "-singlefile",
+                ])
+                .arg(&target)
+                .output()
+                .map_err(|err| format!("pdftoppm failed to launch: {err}"))?;
+
+            if !output.status.success() || output.stdout.is_empty() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("failed to render PDF page {safe_page}: {stderr}"));
+            }
+            Ok(output.stdout)
+        }
     })
     .await
     .map_err(|err| format!("PDF render worker failed: {err}"))??;
@@ -22022,5 +22433,82 @@ mod tests {
         assert!(should_capture_zoom_shortcut_natively(
             false, false, false, false, true
         ));
+    }
+
+    #[test]
+    fn dropped_file_navigation_intercepts_drops_without_looping_new_file_tabs() {
+        #[cfg(target_os = "windows")]
+        let (img_url, other_img_url, pdf_url) = (
+            Url::parse("file:///C:/Users/Test/sample.png").unwrap(),
+            Url::parse("file:///C:/Users/Test/other.png").unwrap(),
+            Url::parse("file:///C:/Users/Test/doc.pdf").unwrap(),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (img_url, other_img_url, pdf_url) = (
+            Url::parse("file:///tmp/sample.png").unwrap(),
+            Url::parse("file:///tmp/other.png").unwrap(),
+            Url::parse("file:///tmp/doc.pdf").unwrap(),
+        );
+
+        // Freshly opened tab for sample.png (committed_url = None, initial = sample.png) must load!
+        assert!(!should_intercept_dropped_file_navigation(
+            &img_url,
+            Some(&img_url),
+            None,
+            None
+        ));
+        // Reloading an already-committed sample.png must load!
+        assert!(!should_intercept_dropped_file_navigation(
+            &img_url,
+            Some(&img_url),
+            Some(img_url.as_str()),
+            Some(img_url.as_str())
+        ));
+        // Explicit navigation to sample.png on a reused tab must load!
+        assert!(!should_intercept_dropped_file_navigation(
+            &img_url,
+            None,
+            Some("https://example.com/"),
+            Some(img_url.as_str())
+        ));
+        // Dropping sample.png onto a live https webpage MUST be intercepted!
+        assert!(should_intercept_dropped_file_navigation(
+            &img_url,
+            None,
+            Some("https://example.com/"),
+            Some("https://example.com/")
+        ));
+        // Dropping a DIFFERENT image onto a file:// tab MUST be intercepted!
+        assert!(should_intercept_dropped_file_navigation(
+            &other_img_url,
+            Some(&img_url),
+            Some(img_url.as_str()),
+            Some(img_url.as_str())
+        ));
+        // Any PDF file:// navigation MUST always route to Nimble's built-in PDF viewer!
+        assert!(should_intercept_dropped_file_navigation(
+            &pdf_url,
+            Some(&pdf_url),
+            None,
+            Some(pdf_url.as_str())
+        ));
+        // Normal https navigation is never intercepted.
+        let https = Url::parse("https://example.com/").unwrap();
+        assert!(!should_intercept_dropped_file_navigation(
+            &https,
+            None,
+            Some("https://example.com/"),
+            Some("https://example.com/")
+        ));
+    }
+
+    #[test]
+    fn cosmetic_style_js_includes_youtube_rules_for_standard_and_strict() {
+        assert!(shields::build_cosmetic_style_js(shields::BlockingLevel::Off).is_empty());
+        let std_js = shields::build_cosmetic_style_js(shields::BlockingLevel::Standard);
+        assert!(std_js.contains("ytd-ad-slot-renderer"));
+        assert!(std_js.contains("#player-ads"));
+        let strict_js = shields::build_cosmetic_style_js(shields::BlockingLevel::Strict);
+        assert!(strict_js.len() > std_js.len());
     }
 }

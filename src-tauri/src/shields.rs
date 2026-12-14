@@ -1244,6 +1244,59 @@ pub fn should_block_child_popup_navigation(
     None
 }
 
+/// Builds a lightweight DocumentStart script that injects matching cosmetic `display: none`
+/// rules (matching Linux WebKitGTK's native `css-display-none` rules) for non-Linux WebViews.
+pub fn build_cosmetic_style_js(level: BlockingLevel) -> String {
+    if level == BlockingLevel::Off {
+        return String::new();
+    }
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (selector, if_domain) in STANDARD_COSMETIC_SELECTORS {
+        entries.push((
+            (*selector).to_string(),
+            if_domain.unwrap_or_default().to_string(),
+        ));
+    }
+    if level == BlockingLevel::Strict {
+        for (selector, if_domain) in STRICT_COSMETIC_SELECTORS {
+            entries.push((
+                (*selector).to_string(),
+                if_domain.unwrap_or_default().to_string(),
+            ));
+        }
+    }
+    let json = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        r#"(function(rules){{
+  if (window.__nimbleCosmeticCssInstalled) return;
+  window.__nimbleCosmeticCssInstalled = true;
+  var host = (location.hostname || '').toLowerCase();
+  var css = '';
+  for (var i = 0; i < rules.length; i++) {{
+    var sel = rules[i][0];
+    var dom = rules[i][1];
+    if (!dom || host === dom || host.endsWith('.' + dom)) {{
+      css += sel + '{{display:none !important;}}\n';
+    }}
+  }}
+  if (!css) return;
+  function inject() {{
+    if (document.getElementById('__nimble-shields-cosmetic')) return;
+    var root = document.head || document.documentElement;
+    if (!root) return;
+    var style = document.createElement('style');
+    style.id = '__nimble-shields-cosmetic';
+    style.textContent = css;
+    root.appendChild(style);
+  }}
+  inject();
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', inject, {{ once: true }});
+  }}
+}})({json});"#
+    )
+}
+
 /// Lightweight DocumentStart scriptlet for anti-popunder/click-hijack defense (all frames) plus
 /// first-party ad pruning on YouTube & Pinterest (top frame). Only injected when Shields are UP.
 pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
@@ -1263,7 +1316,11 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
     reportedCount += 1;
     try {
       const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleShields;
-      if (handler) handler.postMessage(String(payload));
+      if (handler) {
+        handler.postMessage(String(payload));
+      } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+        window.chrome.webview.postMessage('__nimble_shields__:' + String(payload));
+      }
     } catch (_) {}
   }
   function reportBlock(domain) {
