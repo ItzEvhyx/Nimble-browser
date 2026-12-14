@@ -914,42 +914,159 @@ pub fn compile_custom_rules_json(raw: &str) -> CompiledCustomRules {
     }
 }
 
-/// Fast Rust-side domain check matching our bundled rules (used to accurately attribute
-/// blocked subresources to Shields when WebKit cancels a content-blocked load).
-pub fn matched_blocked_domain(
+fn standard_blocked_domain_set() -> &'static HashSet<&'static str> {
+    static SET: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        STANDARD_BLOCKED_DOMAINS
+            .iter()
+            .copied()
+            .filter(|d| !d.contains('/'))
+            .collect()
+    })
+}
+
+fn strict_blocked_domain_set() -> &'static HashSet<&'static str> {
+    static SET: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        STRICT_EXTRA_DOMAINS
+            .iter()
+            .copied()
+            .filter(|d| !d.contains('/'))
+            .collect()
+    })
+}
+
+fn lookup_host_in_static_set(host: &str, set: &HashSet<&'static str>) -> Option<&'static str> {
+    let mut candidate = host;
+    let mut broadest = None;
+    loop {
+        if let Some(&matched) = set.get(candidate) {
+            broadest = Some(matched);
+        }
+        let Some(dot) = candidate.find('.') else {
+            return broadest;
+        };
+        candidate = &candidate[dot + 1..];
+    }
+}
+
+fn lookup_host_in_owned_set(host: &str, set: &HashSet<String>) -> Option<String> {
+    if set.is_empty() {
+        return None;
+    }
+    let mut candidate = host;
+    let mut broadest = None;
+    loop {
+        if let Some(matched) = set.get(candidate) {
+            broadest = Some(matched);
+        }
+        let Some(dot) = candidate.find('.') else {
+            return broadest.cloned();
+        };
+        candidate = &candidate[dot + 1..];
+    }
+}
+
+/// Returns `true` when `req_host` and `page_host` belong to the same registrable site or a
+/// first-party auth/CDN brand family (e.g. `facebook.com` + `connect.facebook.net` / `fbcdn.net`,
+/// `google.com` + `gstatic.com` / `youtube.com`) so third-party tracker rules never break
+/// first-party logins such as Facebook QR sign-in or Google OAuth.
+pub fn is_same_site_or_brand_sibling(req_host: &str, page_host: &str) -> bool {
+    let req_site = registrable_site(req_host);
+    let page_site = registrable_site(page_host);
+    if req_site.is_empty() || page_site.is_empty() {
+        return false;
+    }
+    if req_site == page_site {
+        return true;
+    }
+    const BRAND_FAMILIES: &[&[&str]] = &[
+        &[
+            "facebook.com",
+            "facebook.net",
+            "fbcdn.net",
+            "messenger.com",
+            "instagram.com",
+            "meta.com",
+            "whatsapp.com",
+        ],
+        &[
+            "google.com",
+            "gstatic.com",
+            "googleusercontent.com",
+            "googleapis.com",
+            "youtube.com",
+            "youtu.be",
+            "ytimg.com",
+        ],
+        &[
+            "microsoft.com",
+            "live.com",
+            "microsoftonline.com",
+            "office.com",
+            "msn.com",
+        ],
+        &["apple.com", "icloud.com"],
+    ];
+    BRAND_FAMILIES
+        .iter()
+        .any(|family| family.contains(&req_site.as_str()) && family.contains(&page_site.as_str()))
+}
+
+fn is_fast_skip_media_cdn_host(host: &str) -> bool {
+    const SAFE_CDNS: &[&str] = &[
+        "googlevideo.com",
+        "ytimg.com",
+        "ggpht.com",
+        "fbcdn.net",
+        "gstatic.com",
+        "githubassets.com",
+        "githubusercontent.com",
+    ];
+    SAFE_CDNS.iter().any(|suffix| {
+        host == *suffix
+            || (host.len() > suffix.len()
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+    })
+}
+
+/// Fast O(depth) Rust-side domain & path check matching our bundled rules, respecting third-party
+/// scope when `page_host` is provided (so first-party and brand-sibling auth/SDK requests such as
+/// `connect.facebook.net` on `facebook.com` are never blocked).
+pub fn matched_blocked_domain_for_page(
     resource_url: &str,
+    page_host: Option<&str>,
     level: BlockingLevel,
     custom_domains: &HashSet<String>,
 ) -> Option<String> {
     if level == BlockingLevel::Off {
         return None;
     }
+    if !resource_url.starts_with("https://") && !resource_url.starts_with("http://") {
+        return None;
+    }
     let parsed = Url::parse(resource_url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
 
-    let check_domain_suffix = |target: &str| {
-        host == target
-            || (host.len() > target.len()
-                && host.ends_with(target)
-                && host.as_bytes()[host.len() - target.len() - 1] == b'.')
-    };
+    if custom_domains.is_empty() && is_fast_skip_media_cdn_host(&host) {
+        return None;
+    }
 
-    for &domain in STANDARD_BLOCKED_DOMAINS {
-        if !domain.contains('/') && check_domain_suffix(domain) {
+    let is_first_party = page_host.is_some_and(|p| is_same_site_or_brand_sibling(&host, p));
+
+    if !is_first_party {
+        if let Some(domain) = lookup_host_in_static_set(&host, standard_blocked_domain_set()) {
+            return Some(domain.to_string());
+        }
+        if level == BlockingLevel::Strict
+            && let Some(domain) = lookup_host_in_static_set(&host, strict_blocked_domain_set())
+        {
             return Some(domain.to_string());
         }
     }
-    if level == BlockingLevel::Strict {
-        for &domain in STRICT_EXTRA_DOMAINS {
-            if !domain.contains('/') && check_domain_suffix(domain) {
-                return Some(domain.to_string());
-            }
-        }
-    }
-    for domain in custom_domains {
-        if check_domain_suffix(domain) {
-            return Some(domain.clone());
-        }
+    if let Some(domain) = lookup_host_in_owned_set(&host, custom_domains) {
+        return Some(domain);
     }
 
     // Check first-party YouTube / Pinterest ad paths and generic ad endpoints.
@@ -979,6 +1096,16 @@ pub fn matched_blocked_domain(
         return Some(normalize_host(&host));
     }
     None
+}
+
+/// Fast Rust-side domain check matching our bundled rules (used to accurately attribute
+/// blocked subresources to Shields when WebKit cancels a content-blocked load).
+pub fn matched_blocked_domain(
+    resource_url: &str,
+    level: BlockingLevel,
+    custom_domains: &HashSet<String>,
+) -> Option<String> {
+    matched_blocked_domain_for_page(resource_url, None, level, custom_domains)
 }
 
 /// Extracts a best-effort registrable site (eTLD+1) for same-site comparisons.

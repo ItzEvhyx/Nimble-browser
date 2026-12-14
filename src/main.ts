@@ -4980,8 +4980,27 @@ async function init(): Promise<void> {
 
   const currentWebview = getCurrentWebview();
 
+  let queuedShellState: ShellSnapshot | null = null;
+  let shellStateRaf = 0;
+  const flushPendingShellState = (): void => {
+    if (shellStateRaf !== 0) {
+      window.cancelAnimationFrame(shellStateRaf);
+      shellStateRaf = 0;
+    }
+    const next = queuedShellState;
+    queuedShellState = null;
+    if (next && (!latestSnapshot || next.revision >= latestSnapshot.revision)) {
+      render(next);
+    }
+  };
   await currentWebview.listen<ShellSnapshot>("shell:state", (event) => {
-    render(event.payload);
+    const payload = event.payload;
+    if (!payload) return;
+    if (latestSnapshot && payload.revision < latestSnapshot.revision) return;
+    queuedShellState = payload;
+    if (shellStateRaf === 0) {
+      shellStateRaf = window.requestAnimationFrame(flushPendingShellState);
+    }
   });
 
   await currentWebview.listen<{ active: boolean; insertIndex: number | null }>(
@@ -5061,6 +5080,7 @@ async function init(): Promise<void> {
   });
 
   await currentWebview.listen<FocusDirective>("shell:focus", (event) => {
+    flushPendingShellState();
     if (event.payload.target === "task-manager") {
       powerControls.openTaskManager();
       return;

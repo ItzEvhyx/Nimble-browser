@@ -524,8 +524,8 @@ pub mod windows {
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
         CallDevToolsProtocolMethodCompletedHandler, FocusChangedEventHandler,
-        WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-        ZoomFactorChangedEventHandler,
+        HistoryChangedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
+        WebResourceRequestedEventHandler, ZoomFactorChangedEventHandler,
     };
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
@@ -535,7 +535,9 @@ pub mod windows {
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_OR, SetWindowRgn,
     };
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::System::Com::{
+        COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
@@ -571,10 +573,29 @@ pub mod windows {
         Ok(clean.to_string())
     }
 
+    /// Runs a WinRT closure on a dedicated MTA worker thread so the calling thread (especially
+    /// Tauri/tao's STA main UI thread) NEVER has its COM apartment changed to MTA (`RPC_E_CHANGED_MODE`).
+    fn run_on_winrt_mta_thread<T, F>(f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        std::thread::Builder::new()
+            .name("nimble-winrt-pdf".into())
+            .spawn(move || {
+                let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                let result = f();
+                if initialized {
+                    unsafe { CoUninitialize() };
+                }
+                result
+            })
+            .map_err(|err| format!("failed to spawn WinRT PDF worker thread: {err}"))?
+            .join()
+            .map_err(|_| "WinRT PDF worker thread panicked".to_string())?
+    }
+
     fn load_winrt_pdf_document(path: &Path) -> Result<PdfDocument, String> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
         let clean_path = normalize_winrt_path(path)?;
         let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clean_path))
             .map_err(|err| format!("WinRT StorageFile failed: {err}"))?
@@ -586,74 +607,83 @@ pub mod windows {
             .map_err(|err| format!("WinRT PdfDocument await failed: {err}"))
     }
 
-    /// Probes the exact PDF page count using Windows' native `Windows.Data.Pdf` runtime.
+    /// Probes the exact PDF page count using Windows' native `Windows.Data.Pdf` runtime
+    /// on an isolated MTA worker thread (safe to call from the STA main thread during startup).
     pub fn pdf_page_count(path: &Path) -> Result<u32, String> {
-        let doc = load_winrt_pdf_document(path)?;
-        let count = doc
-            .PageCount()
-            .map_err(|err| format!("WinRT PdfDocument::PageCount failed: {err}"))?;
-        Ok(count.max(1))
+        let target = path.to_path_buf();
+        run_on_winrt_mta_thread(move || {
+            let doc = load_winrt_pdf_document(&target)?;
+            let count = doc
+                .PageCount()
+                .map_err(|err| format!("WinRT PdfDocument::PageCount failed: {err}"))?;
+            Ok(count.max(1))
+        })
     }
 
     /// Renders a 1-indexed PDF page to PNG bytes at the requested DPI using Windows' native
-    /// `Windows.Data.Pdf` GPU/Direct2D rasterizer (zero external `pdftoppm` dependency).
+    /// `Windows.Data.Pdf` GPU/Direct2D rasterizer on an isolated MTA worker thread.
     pub fn render_pdf_page_png(path: &Path, page: u32, dpi: u32) -> Result<Vec<u8>, String> {
-        let doc = load_winrt_pdf_document(path)?;
-        let count = doc
-            .PageCount()
-            .map_err(|err| format!("WinRT PdfDocument::PageCount failed: {err}"))?;
-        if count == 0 {
-            return Err("PDF document has no pages".to_string());
-        }
-        let page_index = page.saturating_sub(1).min(count - 1);
-        let pdf_page = doc
-            .GetPage(page_index)
-            .map_err(|err| format!("WinRT PdfDocument::GetPage failed: {err}"))?;
-        let size = pdf_page
-            .Size()
-            .map_err(|err| format!("WinRT PdfPage::Size failed: {err}"))?;
-        let scale = f64::from(dpi.clamp(72, 300)) / 96.0;
-        let dest_w = (f64::from(size.Width) * scale).round().clamp(64.0, 4800.0) as u32;
-        let opts = PdfPageRenderOptions::new()
-            .map_err(|err| format!("WinRT PdfPageRenderOptions::new failed: {err}"))?;
-        let _ = opts.SetDestinationWidth(dest_w);
-        let _ = opts.SetBackgroundColor(Color {
-            A: 255,
-            R: 255,
-            G: 255,
-            B: 255,
-        });
+        let target = path.to_path_buf();
+        run_on_winrt_mta_thread(move || {
+            let doc = load_winrt_pdf_document(&target)?;
+            let count = doc
+                .PageCount()
+                .map_err(|err| format!("WinRT PdfDocument::PageCount failed: {err}"))?;
+            if count == 0 {
+                return Err("PDF document has no pages".to_string());
+            }
+            let page_index = page.saturating_sub(1).min(count - 1);
+            let pdf_page = doc
+                .GetPage(page_index)
+                .map_err(|err| format!("WinRT PdfDocument::GetPage failed: {err}"))?;
+            let size = pdf_page
+                .Size()
+                .map_err(|err| format!("WinRT PdfPage::Size failed: {err}"))?;
+            let scale = f64::from(dpi.clamp(72, 300)) / 96.0;
+            let dest_w = (f64::from(size.Width) * scale).round().clamp(64.0, 4800.0) as u32;
+            let opts = PdfPageRenderOptions::new()
+                .map_err(|err| format!("WinRT PdfPageRenderOptions::new failed: {err}"))?;
+            let _ = opts.SetDestinationWidth(dest_w);
+            let _ = opts.SetBackgroundColor(Color {
+                A: 255,
+                R: 255,
+                G: 255,
+                B: 255,
+            });
 
-        let stream = InMemoryRandomAccessStream::new()
-            .map_err(|err| format!("WinRT InMemoryRandomAccessStream::new failed: {err}"))?;
-        pdf_page
-            .RenderWithOptionsToStreamAsync(&stream, &opts)
-            .map_err(|err| format!("WinRT PdfPage::RenderWithOptionsToStreamAsync failed: {err}"))?
-            .join()
-            .map_err(|err| format!("WinRT PDF render await failed: {err}"))?;
+            let stream = InMemoryRandomAccessStream::new()
+                .map_err(|err| format!("WinRT InMemoryRandomAccessStream::new failed: {err}"))?;
+            pdf_page
+                .RenderWithOptionsToStreamAsync(&stream, &opts)
+                .map_err(|err| {
+                    format!("WinRT PdfPage::RenderWithOptionsToStreamAsync failed: {err}")
+                })?
+                .join()
+                .map_err(|err| format!("WinRT PDF render await failed: {err}"))?;
 
-        let stream_size = stream
-            .Size()
-            .map_err(|err| format!("WinRT stream size failed: {err}"))?;
-        let byte_len = u32::try_from(stream_size).map_err(|_| "rendered PDF page too large")?;
-        if byte_len == 0 {
-            return Err("rendered PDF page was empty".to_string());
-        }
-        let input = stream
-            .GetInputStreamAt(0)
-            .map_err(|err| format!("WinRT GetInputStreamAt failed: {err}"))?;
-        let reader = DataReader::CreateDataReader(&input)
-            .map_err(|err| format!("WinRT DataReader failed: {err}"))?;
-        let loaded = reader
-            .LoadAsync(byte_len)
-            .map_err(|err| format!("WinRT DataReader::LoadAsync failed: {err}"))?
-            .join()
-            .map_err(|err| format!("WinRT DataReader await failed: {err}"))?;
-        let mut bytes = vec![0u8; loaded as usize];
-        reader
-            .ReadBytes(&mut bytes)
-            .map_err(|err| format!("WinRT DataReader::ReadBytes failed: {err}"))?;
-        Ok(bytes)
+            let stream_size = stream
+                .Size()
+                .map_err(|err| format!("WinRT stream size failed: {err}"))?;
+            let byte_len = u32::try_from(stream_size).map_err(|_| "rendered PDF page too large")?;
+            if byte_len == 0 {
+                return Err("rendered PDF page was empty".to_string());
+            }
+            let input = stream
+                .GetInputStreamAt(0)
+                .map_err(|err| format!("WinRT GetInputStreamAt failed: {err}"))?;
+            let reader = DataReader::CreateDataReader(&input)
+                .map_err(|err| format!("WinRT DataReader failed: {err}"))?;
+            let loaded = reader
+                .LoadAsync(byte_len)
+                .map_err(|err| format!("WinRT DataReader::LoadAsync failed: {err}"))?
+                .join()
+                .map_err(|err| format!("WinRT DataReader await failed: {err}"))?;
+            let mut bytes = vec![0u8; loaded as usize];
+            reader
+                .ReadBytes(&mut bytes)
+                .map_err(|err| format!("WinRT DataReader::ReadBytes failed: {err}"))?;
+            Ok(bytes)
+        })
     }
 
     /// Performs a cache-bypassing reload on WebView2 via CDP `Page.reload({ignoreCache: true})`,
@@ -958,6 +988,10 @@ pub mod windows {
         let win_req = win.to_string();
         let app_msg = app.clone();
         let win_msg = win.to_string();
+        let app_src = app.clone();
+        let win_src = win.to_string();
+        let app_hist = app.clone();
+        let win_hist = win.to_string();
         let _ = webview.with_webview(move |platform| unsafe {
             let controller = platform.controller();
 
@@ -966,7 +1000,7 @@ pub mod windows {
                 let app_h = app_focus.clone();
                 let win_l = win_focus.clone();
                 tauri::async_runtime::spawn(async move {
-                    crate::dismiss_tools_when_content_focused(&app_h, &win_l);
+                    crate::dismiss_tools_when_content_focused(&app_h, &win_l, tab_id);
                 });
                 Ok(())
             }));
@@ -1029,9 +1063,16 @@ pub mod windows {
             let _ = controller.add_AcceleratorKeyPressed(&accel_handler, &mut accel_token);
 
             if let Ok(core) = controller.CoreWebView2() {
-                // 1. Nimble Shields network subresource blocker.
-                let _ = core
-                    .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                // 1. Nimble Shields network subresource blocker (HTTP/HTTPS only so `data:`,
+                //    `blob:`, `about:`, and `file:` never incur cross-process IPC).
+                let _ = core.AddWebResourceRequestedFilter(
+                    w!("https://*"),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+                let _ = core.AddWebResourceRequestedFilter(
+                    w!("http://*"),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
                 let core_for_resp = core.clone();
                 let mut req_token: i64 = 0;
                 let req_handler =
@@ -1056,7 +1097,7 @@ pub mod windows {
                             return Ok(());
                         };
                         if let Some(blocked_domain) =
-                            crate::check_windows_shields_block(&app_req, &win_req, tab_id, &req_uri)
+                            crate::check_windows_shields_block_fast(tab_id, &req_uri)
                         {
                             if let Ok(core2) = core_for_resp.cast::<ICoreWebView2_2>()
                                 && let Ok(env) = core2.Environment()
@@ -1125,6 +1166,49 @@ pub mod windows {
                         Ok(())
                     }));
                 let _ = core.add_WebMessageReceived(&msg_handler, &mut msg_token);
+
+                // 3. SPA URL sync (`history.pushState` / `replaceState` / hash changes on YouTube,
+                //    GitHub, Claude, etc.) matching Linux WebKitGTK `notify::uri`.
+                let mut src_token: i64 = 0;
+                let src_handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(core_sender) = sender {
+                        let mut uri_ptr = PWSTR::null();
+                        if core_sender.Source(&mut uri_ptr).is_ok()
+                            && let Some(uri) = take_com_pwstr(uri_ptr)
+                        {
+                            let app_h = app_src.clone();
+                            let win_l = win_src.clone();
+                            tauri::async_runtime::spawn(async move {
+                                crate::handle_windows_source_changed(&app_h, &win_l, tab_id, &uri);
+                            });
+                        }
+                    }
+                    Ok(())
+                }));
+                let _ = core.add_SourceChanged(&src_handler, &mut src_token);
+
+                // 4. Instant Back/Forward button state sync on both full and SPA navigations.
+                let mut hist_token: i64 = 0;
+                let hist_handler =
+                    HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+                        if let Some(core_sender) = sender {
+                            let mut can_back = BOOL::default();
+                            let mut can_fwd = BOOL::default();
+                            let _ = core_sender.CanGoBack(&mut can_back);
+                            let _ = core_sender.CanGoForward(&mut can_fwd);
+                            let back = can_back.as_bool();
+                            let fwd = can_fwd.as_bool();
+                            let app_h = app_hist.clone();
+                            let win_l = win_hist.clone();
+                            tauri::async_runtime::spawn(async move {
+                                crate::update_non_linux_back_forward(
+                                    &app_h, &win_l, tab_id, back, fwd,
+                                );
+                            });
+                        }
+                        Ok(())
+                    }));
+                let _ = core.add_HistoryChanged(&hist_handler, &mut hist_token);
             }
         });
     }

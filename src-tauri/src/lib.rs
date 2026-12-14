@@ -1470,6 +1470,11 @@ fn clear_non_linux_content_caches(label: &str) {
     {
         platform::webview::windows::clear_content_corner_cache(label);
         platform::webview::windows::clear_shields_script_cache(label);
+        if let Some(id_str) = label.strip_prefix("content-")
+            && let Ok(tab_id) = id_str.parse::<u64>()
+        {
+            remove_windows_shields_fast_tab(tab_id);
+        }
     }
     #[cfg(target_os = "macos")]
     platform::webview::macos::clear_content_corner_cache(label);
@@ -1615,19 +1620,22 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
             if let Some(view) = app.get_webview(&label) {
                 let scaled = platform::webview::scale_rect_for_window(*rect, chrome_scale);
                 let bounds_changed = prev_visible_bounds.get(tab_id) != Some(&scaled);
+                let newly_shown = !prev_visible_bounds.contains_key(tab_id);
                 if bounds_changed {
                     let _ = apply_webview_bounds(app, &label, scaled);
                 }
-                apply_non_linux_content_corners(
-                    &view,
-                    &label,
-                    &snapshot,
-                    *tab_id,
-                    scaled,
-                    chrome_scale,
-                    window_scale,
-                );
-                if !prev_visible_bounds.contains_key(tab_id) {
+                if bounds_changed || mode_or_order_changed || newly_shown {
+                    apply_non_linux_content_corners(
+                        &view,
+                        &label,
+                        &snapshot,
+                        *tab_id,
+                        scaled,
+                        chrome_scale,
+                        window_scale,
+                    );
+                }
+                if newly_shown {
                     let _ = view.show();
                 }
             }
@@ -1796,58 +1804,66 @@ pub(crate) fn update_non_linux_find_matches(
 }
 
 #[cfg(target_os = "windows")]
-fn windows_custom_blocked_domains(custom_rules: &str) -> std::sync::Arc<HashSet<String>> {
-    use std::sync::Arc;
-    static CACHE: OnceLock<Mutex<(String, Arc<HashSet<String>>)>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new((String::new(), Arc::new(HashSet::new()))));
-    let mut guard = cell.lock().expect("custom shields cache lock poisoned");
-    if guard.0 != custom_rules {
-        let compiled = shields::compile_custom_rules_json(custom_rules);
-        guard.0 = custom_rules.to_string();
-        guard.1 = Arc::new(compiled.blocked_domains);
-    }
-    Arc::clone(&guard.1)
+struct WindowsShieldsFastState {
+    tabs: HashMap<u64, (shields::BlockingLevel, Option<String>)>,
+    custom_source: String,
+    custom_domains: std::sync::Arc<HashSet<String>>,
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn check_windows_shields_block(
-    app: &AppHandle,
-    win: &str,
+fn windows_shields_fast_state() -> &'static std::sync::RwLock<WindowsShieldsFastState> {
+    use std::sync::{Arc, RwLock};
+    static FAST: OnceLock<RwLock<WindowsShieldsFastState>> = OnceLock::new();
+    FAST.get_or_init(|| {
+        RwLock::new(WindowsShieldsFastState {
+            tabs: HashMap::new(),
+            custom_source: String::new(),
+            custom_domains: Arc::new(HashSet::new()),
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn update_windows_shields_fast_tab(
     tab_id: u64,
-    req_uri: &str,
-) -> Option<String> {
-    let state = app.state::<ShellState>();
-    let (level, custom_rules) = {
-        let browser = state.browser.lock().expect("shell state lock poisoned");
-        let top_url = browser
-            .windows
-            .get(win)
-            .map(|inner| {
-                if inner.snapshot.active_tab == tab_id {
-                    inner.snapshot.navigation.url.clone()
-                } else {
-                    inner
-                        .background_navigation
-                        .get(&tab_id)
-                        .map(|n| n.url.clone())
-                        .unwrap_or_default()
-                }
-            })
-            .unwrap_or_default();
-        let host = host_from_url(&top_url);
-        let cfg = browser.shields.effective_for_host(host.as_deref());
-        let level = if cfg.enabled {
-            cfg.level
-        } else {
-            shields::BlockingLevel::Off
-        };
-        (level, browser.shields.custom_rules.clone())
-    };
-    if level == shields::BlockingLevel::Off {
+    level: shields::BlockingLevel,
+    page_host: Option<String>,
+    custom_rules: &str,
+) {
+    use std::sync::Arc;
+    if let Ok(mut guard) = windows_shields_fast_state().write() {
+        guard.tabs.insert(tab_id, (level, page_host));
+        if guard.custom_source != custom_rules {
+            let compiled = shields::compile_custom_rules_json(custom_rules);
+            guard.custom_source = custom_rules.to_string();
+            guard.custom_domains = Arc::new(compiled.blocked_domains);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remove_windows_shields_fast_tab(tab_id: u64) {
+    if let Ok(mut guard) = windows_shields_fast_state().write() {
+        guard.tabs.remove(&tab_id);
+    }
+}
+
+/// Lock-free (RwLock read-only) subresource blocker check called from WebView2's UI-thread
+/// `WebResourceRequested` handler. Never contends on `ShellState::browser`, respects first-party
+/// and brand-sibling domains (fixing Facebook QR login & Google OAuth), and runs in O(depth).
+#[cfg(target_os = "windows")]
+pub(crate) fn check_windows_shields_block_fast(tab_id: u64, req_uri: &str) -> Option<String> {
+    let guard = windows_shields_fast_state().read().ok()?;
+    let (level, page_host) = guard.tabs.get(&tab_id)?;
+    if *level == shields::BlockingLevel::Off {
         return None;
     }
-    let custom_domains = windows_custom_blocked_domains(&custom_rules);
-    shields::matched_blocked_domain(req_uri, level, &custom_domains)
+    shields::matched_blocked_domain_for_page(
+        req_uri,
+        page_host.as_deref(),
+        *level,
+        &guard.custom_domains,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -1888,8 +1904,8 @@ pub(crate) fn record_non_linux_tab_shields_block(
     }
     let app_h = app.clone();
     let win_l = win.to_string();
-    tauri::async_runtime::spawn(async move {
-        std::thread::sleep(Duration::from_millis(160));
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(200));
         pending
             .lock()
             .expect("shields emit pending lock poisoned")
@@ -1908,7 +1924,7 @@ pub(crate) fn record_non_linux_tab_shields_block(
 #[cfg(target_os = "windows")]
 pub(crate) fn handle_windows_shields_message(app: &AppHandle, win: &str, tab_id: u64, clean: &str) {
     if let Some(url) = clean.strip_prefix("url:") {
-        if let Some(domain) = check_windows_shields_block(app, win, tab_id, url) {
+        if let Some(domain) = check_windows_shields_block_fast(tab_id, url) {
             record_non_linux_tab_shields_block(app, win, tab_id, &domain);
         }
     } else if let Some(domain) = clean.strip_prefix("domain:") {
@@ -1921,18 +1937,30 @@ pub(crate) fn handle_windows_shields_message(app: &AppHandle, win: &str, tab_id:
 }
 
 #[cfg(target_os = "windows")]
-fn sync_windows_tab_shields_script(app: &AppHandle, tab_id: u64, url: &str, view: &Webview) {
+fn sync_windows_tab_shields_fast_state(
+    app: &AppHandle,
+    tab_id: u64,
+    url: &str,
+) -> shields::BlockingLevel {
     let state = app.state::<ShellState>();
-    let level = {
+    let (level, host, custom_rules) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let host = host_from_url(url);
         let cfg = browser.shields.effective_for_host(host.as_deref());
-        if cfg.enabled {
+        let level = if cfg.enabled {
             cfg.level
         } else {
             shields::BlockingLevel::Off
-        }
+        };
+        (level, host, browser.shields.custom_rules.clone())
     };
+    update_windows_shields_fast_tab(tab_id, level, host, &custom_rules);
+    level
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_tab_shields_script(app: &AppHandle, tab_id: u64, url: &str, view: &Webview) {
+    let level = sync_windows_tab_shields_fast_state(app, tab_id, url);
     let label = content_label(tab_id);
     platform::webview::windows::sync_shields_script(view, &label, level);
 }
@@ -2058,6 +2086,47 @@ pub(crate) fn trigger_floating_controls_shortcut(app: &AppHandle, win: &str) {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn handle_windows_source_changed(
+    app: &AppHandle,
+    win: &str,
+    tab_id: u64,
+    raw_uri: &str,
+) {
+    let Ok(parsed) = Url::parse(raw_uri) else {
+        return;
+    };
+    if !is_allowed_content_navigation(&parsed) {
+        return;
+    }
+    let url_str = parsed.to_string();
+    sync_windows_tab_shields_fast_state(app, tab_id, &url_str);
+    let state = app.state::<ShellState>();
+    let changed = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let Some(inner) = browser.windows.get_mut(win) else {
+            return;
+        };
+        let Some(tab) = inner.snapshot.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let url_differs =
+            tab.committed_url.as_deref() != Some(url_str.as_str()) || tab.url != url_str;
+        if url_differs {
+            tab.committed_url = Some(url_str.clone());
+        }
+        url_differs
+    };
+    if !changed {
+        return;
+    }
+    update_tab_navigation(app, win, tab_id, |nav| {
+        nav.url = url_str.clone();
+        nav.security = classify_url_security(&url_str);
+    });
+    persist_regular_window_session(&state, win);
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn update_non_linux_back_forward(
     app: &AppHandle,
@@ -2079,12 +2148,25 @@ fn has_dismissable_floating_tools(snapshot: &ShellSnapshot) -> bool {
         && (!snapshot.browser_layout.is_docked() || snapshot.app_mode || snapshot.fullscreen)
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn should_dismiss_tools_on_content_focus(snapshot: &ShellSnapshot, tab_id: u64) -> bool {
+    if snapshot.active_page.is_internal() {
+        return false;
+    }
+    let is_visible_tab = snapshot.active_tab == tab_id
+        || snapshot
+            .visible_split()
+            .is_some_and(|split| split.contains(tab_id));
+    is_visible_tab
+        && (has_dismissable_floating_tools(snapshot) || snapshot.active_overlay.is_some())
+}
+
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn dismiss_tools_when_content_focused(app: &AppHandle, win: &str) {
+pub(crate) fn dismiss_tools_when_content_focused(app: &AppHandle, win: &str, tab_id: u64) {
     let state = app.state::<ShellState>();
     let should_dismiss = state
         .snapshot_for(win)
-        .is_some_and(|s| has_dismissable_floating_tools(&s) || s.active_overlay.is_some());
+        .is_some_and(|s| should_dismiss_tools_on_content_focus(&s, tab_id));
     if should_dismiss {
         let _ = dismiss_tools_and_overlays(app, &state, win);
     }
@@ -9202,11 +9284,13 @@ fn create_content_with_session(
                 }
                 #[cfg(target_os = "windows")]
                 if matches!(target_url.scheme(), "http" | "https") {
+                    let level =
+                        sync_windows_tab_shields_fast_state(&app_nav, id, target_url.as_str());
                     let app_s = app_nav.clone();
-                    let next_url = target_url.to_string();
+                    let label = content_label(id);
                     tauri::async_runtime::spawn(async move {
-                        if let Some(view) = app_s.get_webview(&content_label(id)) {
-                            sync_windows_tab_shields_script(&app_s, id, &next_url, &view);
+                        if let Some(view) = app_s.get_webview(&label) {
+                            platform::webview::windows::sync_shields_script(&view, &label, level);
                         }
                     });
                 }
@@ -9274,13 +9358,40 @@ fn create_content_with_session(
                                 let page_url_s = page_url.to_string();
                                 let app_fav = app_h.clone();
                                 let win_fav = win_l.clone();
-                                tauri::async_runtime::spawn_blocking(move || {
-                                    if let Some(data_url) =
-                                        fetch_high_res_site_icon_data_url(&origin, &page_url_s, &[])
-                                    {
+                                static ORIGIN_FAVICON_CACHE: OnceLock<
+                                    Mutex<HashMap<String, Option<String>>>,
+                                > = OnceLock::new();
+                                let cache =
+                                    ORIGIN_FAVICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                                let cached =
+                                    cache.lock().ok().and_then(|map| map.get(&origin).cloned());
+                                if let Some(hit) = cached {
+                                    if let Some(data_url) = hit {
                                         update_tab_favicon(&app_fav, &win_fav, id, Some(data_url));
                                     }
-                                });
+                                } else {
+                                    tauri::async_runtime::spawn_blocking(move || {
+                                        let fetched = fetch_high_res_site_icon_data_url(
+                                            &origin,
+                                            &page_url_s,
+                                            &[],
+                                        );
+                                        if let Ok(mut map) = cache.lock() {
+                                            if map.len() >= 256 {
+                                                map.clear();
+                                            }
+                                            map.insert(origin, fetched.clone());
+                                        }
+                                        if let Some(data_url) = fetched {
+                                            update_tab_favicon(
+                                                &app_fav,
+                                                &win_fav,
+                                                id,
+                                                Some(data_url),
+                                            );
+                                        }
+                                    });
+                                }
                             }
                         });
                     }
@@ -9296,16 +9407,88 @@ fn create_content_with_session(
                     });
                 });
             })
-            .on_new_window(move |target_url, _features| {
-                if is_allowed_content_navigation(&target_url) {
-                    let app_h = app_new_win.clone();
-                    let win_l = win_new_win.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let state = app_h.state::<ShellState>();
-                        let _ =
-                            open_url_in_background_tab(&app_h, &state, &win_l, target_url, true);
-                    });
+            .on_new_window(move |target_url, features| {
+                let raw_url = target_url.as_str();
+                let is_blank = raw_url.eq_ignore_ascii_case("about:blank");
+                if !is_blank && !is_allowed_content_navigation(&target_url) {
+                    return NewWindowResponse::Deny;
                 }
+                let (opener_url, shields_enabled, parent_w, parent_h) = {
+                    let state = app_new_win.state::<ShellState>();
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    let (opener, pw, ph) = browser
+                        .windows
+                        .get(&win_new_win)
+                        .map(|inner| {
+                            let u = if inner.snapshot.active_tab == id {
+                                inner.snapshot.navigation.url.clone()
+                            } else {
+                                inner
+                                    .background_navigation
+                                    .get(&id)
+                                    .map(|n| n.url.clone())
+                                    .unwrap_or_default()
+                            };
+                            (
+                                u,
+                                inner.snapshot.viewport.width.round() as i32,
+                                inner.snapshot.viewport.height.round() as i32,
+                            )
+                        })
+                        .unwrap_or((String::new(), 0, 0));
+                    let host = host_from_url(&opener);
+                    let cfg = browser.shields.effective_for_host(host.as_deref());
+                    (
+                        opener,
+                        cfg.enabled && cfg.level != shields::BlockingLevel::Off,
+                        pw,
+                        ph,
+                    )
+                };
+                if shields_enabled && !is_blank {
+                    let opener_opt = (!opener_url.is_empty()).then_some(opener_url.as_str());
+                    if shields::is_ad_redirect_url(raw_url, opener_opt) {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let app_b = app_new_win.clone();
+                            let win_b = win_new_win.clone();
+                            let dom = host_from_url(raw_url).unwrap_or_else(|| "popup".to_string());
+                            tauri::async_runtime::spawn(async move {
+                                record_non_linux_tab_shields_block(&app_b, &win_b, id, &dom);
+                            });
+                        }
+                        return NewWindowResponse::Deny;
+                    }
+                }
+
+                let size = features.size();
+                let hints = security::PopupWindowHints {
+                    width: size.map(|s| s.width.round() as i32).unwrap_or(0),
+                    height: size.map(|s| s.height.round() as i32).unwrap_or(0),
+                    parent_width: parent_w,
+                    parent_height: parent_h,
+                    toolbar_visible: false,
+                    menubar_visible: false,
+                    locationbar_visible: false,
+                    is_link_click: false,
+                };
+                // Preserve `window.opener` and WebView2 profile/cookies for OAuth, sign-in,
+                // payment, and compact JS popups (e.g. Claude -> Google Auth, ChatGPT, Notion,
+                // Figma) so auth completes and auto-closes cleanly instead of opening a blank tab.
+                if is_blank || security::should_open_as_popup_window(raw_url, hints) {
+                    return NewWindowResponse::Allow;
+                }
+
+                let app_h = app_new_win.clone();
+                let win_l = win_new_win.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app_h.state::<ShellState>();
+                    if let Ok(new_tab_id) =
+                        open_url_in_background_tab(&app_h, &state, &win_l, target_url, true)
+                    {
+                        let _ = activate_tab(&app_h, &state, &win_l, new_tab_id);
+                    }
+                });
                 NewWindowResponse::Deny
             })
             .on_download(move |_webview, event| match event {
@@ -9659,8 +9842,43 @@ fn build_persisted_session(inner: &ShellInner) -> PersistedSession {
 }
 
 fn persist_regular_window_session(state: &ShellState, win: &str) {
-    if state.profile_for(win) == Ok(None) {
-        persist_session_if_enabled(state);
+    if !state.persist_session || state.profile_for(win) != Ok(None) {
+        return;
+    }
+    let store = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let main_session = browser
+            .windows
+            .get(MAIN_WINDOW_LABEL)
+            .filter(|inner| inner.sync_with_workspace)
+            .map(build_persisted_session);
+        if let Some(session) = main_session {
+            browser
+                .workspace_store
+                .sync_live_tabs(session.tabs, session.active_index);
+        }
+        browser.workspace_store.clone()
+    };
+    let path = state.session_path.clone();
+    // Write asynchronously on a single serialized background queue so tab open/close/navigation
+    // never blocks the UI or IPC worker threads on disk I/O across any OS.
+    static PENDING_WRITE: OnceLock<Mutex<Option<(WorkspaceStore, PathBuf)>>> = OnceLock::new();
+    let slot = PENDING_WRITE.get_or_init(|| Mutex::new(None));
+    let should_spawn = {
+        let mut guard = slot.lock().expect("session save slot lock poisoned");
+        let was_empty = guard.is_none();
+        *guard = Some((store, path));
+        was_empty
+    };
+    if should_spawn {
+        tauri::async_runtime::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            while let Some((next_store, next_path)) =
+                slot.lock().expect("session save slot lock poisoned").take()
+            {
+                let _ = next_store.save_to_path(&next_path);
+            }
+        });
     }
 }
 
@@ -10081,7 +10299,7 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
         let _ = prefs.save_to_path(&state.preferences_path);
         let _ = shields.save_to_path(&state.shields_path);
     }
-    let (tab_ids, open_inspector_tab, ended_session) = {
+    let (tab_ids, open_inspector_tab, ended_session, remaining_windows) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         let Some(inner) = browser.windows.remove(win) else {
             return;
@@ -10104,6 +10322,7 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
                 .collect::<Vec<_>>(),
             inner.inspector_state.map(|inspector| inspector.tab_id),
             ended_session,
+            browser.windows.len(),
         )
     };
 
@@ -10113,7 +10332,14 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
 
     for id in tab_ids {
         let label = content_label(id);
+        #[cfg(not(target_os = "windows"))]
         if let Some(view) = app.get_webview(&label) {
+            let _ = view.close();
+        }
+        #[cfg(target_os = "windows")]
+        if remaining_windows > 0
+            && let Some(view) = app.get_webview(&label)
+        {
             let _ = view.close();
         }
         #[cfg(not(target_os = "linux"))]
@@ -10122,6 +10348,20 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
 
     #[cfg(not(target_os = "linux"))]
     clear_non_linux_window_layer_cache(win);
+
+    #[cfg(not(target_os = "linux"))]
+    if remaining_windows == 0 && app.get_webview_window(ONBOARDING_WINDOW_LABEL).is_none() {
+        tauri_plugin_single_instance::destroy(app);
+        app.exit(0);
+        // Safety watchdog: if WebView2 COM child teardown stalls on Windows, never leave a
+        // headless zombie `nimble.exe` behind that blocks relaunching the browser.
+        let _ = std::thread::Builder::new()
+            .name("nimble-exit-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_millis(1200));
+                std::process::exit(0);
+            });
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -10420,6 +10660,22 @@ fn attach_browser_window_chrome(
                 let _ = shields.save_to_path(&state.shields_path);
                 let _ = history.save_to_path(&state.history_path);
                 let _ = quick_sites.save_to_path(&state.quick_sites_path);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let is_last_window = {
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    browser.windows.len() <= 1
+                };
+                if is_last_window
+                    && app_handle_for_events
+                        .get_webview_window(ONBOARDING_WINDOW_LABEL)
+                        .is_none()
+                {
+                    // Release the single-instance lock immediately before WebView2 teardown so
+                    // relaunching Nimble right after closing NEVER gets swallowed by a dying process.
+                    tauri_plugin_single_instance::destroy(&app_handle_for_events);
+                }
             }
             return;
         }
@@ -11385,7 +11641,7 @@ fn activate_tab_with_emit(
         schedule_tab_selection_save(app);
     }
     #[cfg(not(target_os = "linux"))]
-    persist_session_if_enabled(state);
+    persist_regular_window_session(state, win);
     let win_title = match &snapshot.active_page {
         ShellPage::NewTab => "New tab",
         ShellPage::Downloads => "Downloads",
@@ -11865,8 +12121,15 @@ fn change_tab(app: &AppHandle, win: &str, action: TabAction) -> Result<ShellSnap
     match action {
         TabAction::New => {
             let id = create_tab(&state, win)?;
+            {
+                let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                if let Some(inner) = browser.windows.get_mut(win) {
+                    inner.tools_requested = true;
+                    inner.snapshot.active_overlay = None;
+                }
+            }
             activate_tab(app, &state, win, id)?;
-            focus_address_bar(app, win);
+            send_address_focus(app, win);
             state
                 .snapshot_for(win)
                 .ok_or_else(|| "window is unavailable".to_string())
@@ -19933,10 +20196,17 @@ pub fn run() {
             } else if let Some(ob) = app.get_webview_window(ONBOARDING_WINDOW_LABEL) {
                 let _ = ob.show();
                 let _ = ob.set_focus();
-            } else if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
+            } else if let Some(window) = app
+                .get_window(MAIN_WINDOW_LABEL)
+                .or_else(|| app.windows().into_values().next())
+            {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
+            } else {
+                // No open windows remain (process is mid-teardown): release lock and exit cleanly.
+                tauri_plugin_single_instance::destroy(app);
+                app.exit(0);
             }
         }));
     }
@@ -22510,5 +22780,71 @@ mod tests {
         assert!(std_js.contains("#player-ads"));
         let strict_js = shields::build_cosmetic_style_js(shields::BlockingLevel::Strict);
         assert!(strict_js.len() > std_js.len());
+    }
+
+    #[test]
+    fn shields_first_party_brand_siblings_allow_facebook_qr_login_while_blocking_third_party() {
+        let custom = HashSet::new();
+        // On facebook.com, Meta's connect.facebook.net SDK must NOT be blocked (required for QR login).
+        assert!(shields::is_same_site_or_brand_sibling(
+            "connect.facebook.net",
+            "www.facebook.com"
+        ));
+        assert!(
+            shields::matched_blocked_domain_for_page(
+                "https://connect.facebook.net/en_US/sdk.js",
+                Some("www.facebook.com"),
+                shields::BlockingLevel::Standard,
+                &custom,
+            )
+            .is_none()
+        );
+        // On third-party websites, connect.facebook.net MUST still be blocked!
+        assert_eq!(
+            shields::matched_blocked_domain_for_page(
+                "https://connect.facebook.net/en_US/fbevents.js",
+                Some("example.com"),
+                shields::BlockingLevel::Standard,
+                &custom,
+            )
+            .as_deref(),
+            Some("connect.facebook.net")
+        );
+        // First-party YouTube ad endpoints must still be blocked on youtube.com.
+        assert!(
+            shields::matched_blocked_domain_for_page(
+                "https://www.youtube.com/pagead/viewthroughconversion/123",
+                Some("www.youtube.com"),
+                shields::BlockingLevel::Standard,
+                &custom,
+            )
+            .is_some()
+        );
+        // High-volume media CDNs fast-skip cleanly.
+        assert!(
+            shields::matched_blocked_domain_for_page(
+                "https://rr1---sn-example.googlevideo.com/videoplayback?id=123",
+                Some("www.youtube.com"),
+                shields::BlockingLevel::Standard,
+                &custom,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn content_focus_only_dismisses_floating_tools_for_visible_web_tabs() {
+        let mut inner = test_shell_inner();
+        inner.snapshot.tools_visible = true;
+        inner.snapshot.active_tab = 0;
+        inner.snapshot.active_page = ShellPage::NewTab;
+        // Trailing GotFocus from a background content tab must NEVER dismiss the address bar on NewTab.
+        assert!(!should_dismiss_tools_on_content_focus(&inner.snapshot, 0));
+        assert!(!should_dismiss_tools_on_content_focus(&inner.snapshot, 99));
+
+        inner.snapshot.active_page = ShellPage::Web;
+        // Visible active web tab dismisses floating tools; hidden background tab does not.
+        assert!(should_dismiss_tools_on_content_focus(&inner.snapshot, 0));
+        assert!(!should_dismiss_tools_on_content_focus(&inner.snapshot, 99));
     }
 }
