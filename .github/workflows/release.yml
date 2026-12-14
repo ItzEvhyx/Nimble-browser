@@ -203,8 +203,23 @@ jobs:
             (cd dist-release && shasum -a 256 "${{ matrix.stable_dmg }}" > "${{ matrix.stable_dmg }}.sha256")
           fi
 
+      - name: Detect configured Windows Authenticode signing
+        id: win_sign
+        if: matrix.platform == 'windows'
+        env:
+          AZURE_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $hasAzure = (-not [string]::IsNullOrWhiteSpace($env:AZURE_ENDPOINT)) -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID))
+          $hasPfx = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_BASE64)) -and (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD))
+          "azure=$($hasAzure.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "pfx=$($hasPfx.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Sign Windows binaries with Azure Trusted Signing (when configured)
-        if: matrix.platform == 'windows' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_CLIENT_ID != ''
+        if: matrix.platform == 'windows' && steps.win_sign.outputs.azure == 'true'
         uses: azure/trusted-signing-action@v0.5.9
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -222,7 +237,7 @@ jobs:
           timestamp-digest: SHA256
 
       - name: Sign Windows binaries with Authenticode PFX (when configured)
-        if: matrix.platform == 'windows' && secrets.WINDOWS_CERT_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != ''
+        if: matrix.platform == 'windows' && steps.win_sign.outputs.pfx == 'true'
         env:
           WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
