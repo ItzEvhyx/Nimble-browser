@@ -242,6 +242,79 @@ pub fn is_allowed_content_navigation(url: &Url) -> bool {
     is_http_or_https_url(url) || is_allowed_local_file_url(url)
 }
 
+/// Returns `true` when `url` is a safe external desktop/application protocol URI
+/// (such as `codex://connector/...`, `antigravity://...`, `vscode://...`, `cursor://...`,
+/// `claude-cli://...`, `figma://...`, `notion://...`, `mailto:...`, `tel:...`) that should be
+/// handed off to the OS protocol handler instead of failing inside the WebView.
+pub fn is_allowed_external_app_uri(url: &Url) -> bool {
+    const MAX_EXTERNAL_URI_BYTES: usize = 8192;
+    let raw = url.as_str();
+    if raw.is_empty()
+        || raw.len() > MAX_EXTERNAL_URI_BYTES
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+
+    let scheme = url.scheme();
+    if scheme.len() < 2 || scheme.len() > 64 {
+        return false;
+    }
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return false;
+    }
+
+    // Never hand off browser-native, internal, script, or dangerous OS-shell schemes.
+    let lower = scheme.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "http"
+            | "https"
+            | "file"
+            | "about"
+            | "blob"
+            | "data"
+            | "javascript"
+            | "vbscript"
+            | "view-source"
+            | "filesystem"
+            | "ws"
+            | "wss"
+            | "ftp"
+            | "ftps"
+            | "chrome"
+            | "chrome-extension"
+            | "edge"
+            | "moz-extension"
+            | "safari"
+            | "nimble"
+            | "tauri"
+            | "ipc"
+            | "asset"
+            | "smb"
+            | "nfs"
+            | "afp"
+            | "ldap"
+            | "ldaps"
+            | "jar"
+            | "mhtml"
+            | "search-ms"
+            | "ms-msdt"
+            | "shell"
+            | "ms-cxh"
+            | "hcp"
+            | "res"
+            | "mk"
+            | "its"
+    )
+}
+
 pub fn is_allowed_content_subresource_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if is_allowed_popup_url(trimmed) {
@@ -728,5 +801,53 @@ mod tests {
                 "missing expected shell command permission `{expected}`"
             );
         }
+    }
+
+    #[test]
+    fn allows_legitimate_external_app_uris_and_blocks_internal_or_unsafe_schemes() {
+        for allowed in [
+            "codex://connector/callback?code=abc123&state=xyz",
+            "antigravity://connector/oauth?token=1&scope=mcp",
+            "cursor://anysphere.cursor-mcp/oauth/callback?code=42",
+            "vscode://vscode.github-authentication/did-authenticate?code=1",
+            "claude-cli://auth/callback?state=ok",
+            "figma://file/abc123",
+            "notion://www.notion.so/page",
+            "mailto:user@example.com",
+            "tel:+15551234567",
+            "web+msteams://auth",
+        ] {
+            let parsed = Url::parse(allowed).expect("valid external app URI");
+            assert!(
+                is_allowed_external_app_uri(&parsed),
+                "expected `{allowed}` to be handed off to OS app"
+            );
+        }
+
+        for blocked in [
+            "https://example.com/auth",
+            "http://127.0.0.1:8080/callback",
+            "file:///etc/passwd",
+            "about:blank",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "blob:https://example.com/123",
+            "nimble://settings",
+            "tauri://localhost",
+            "ms-msdt:/id%20PCWDiagnostic",
+            "search-ms:query=test",
+            "shell:startup",
+            "smb://192.168.1.1/share",
+        ] {
+            let parsed = Url::parse(blocked).expect("valid URL");
+            assert!(
+                !is_allowed_external_app_uri(&parsed),
+                "expected `{blocked}` NOT to be handed off as external app URI"
+            );
+        }
+
+        let oversized = format!("codex://connector/{}", "a".repeat(9000));
+        let parsed_oversized = Url::parse(&oversized).expect("valid long URI");
+        assert!(!is_allowed_external_app_uri(&parsed_oversized));
     }
 }

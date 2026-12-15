@@ -7,6 +7,8 @@ export type BrowserShortcutActionId =
   | "new-private-window"
   | "toggle-fullscreen"
   | "focus-address-bar"
+  | "navigate-back"
+  | "navigate-forward"
   | "reload"
   | "hard-reload"
   | "find-in-page"
@@ -91,6 +93,20 @@ export const BROWSER_SHORTCUT_DEFS: ReadonlyArray<BrowserShortcutDef> = [
     label: "Focus address bar",
     description: "Reveal browser tools and focus the URL / search bar",
     defaultCombo: "Ctrl+L",
+  },
+  {
+    id: "navigate-back",
+    group: "Navigation & Page",
+    label: "Back",
+    description: "Navigate to the previous page in tab history",
+    defaultCombo: "Ctrl+ArrowLeft",
+  },
+  {
+    id: "navigate-forward",
+    group: "Navigation & Page",
+    label: "Forward",
+    description: "Navigate forward to the next page in tab history",
+    defaultCombo: "Ctrl+ArrowRight",
   },
   {
     id: "reload",
@@ -264,7 +280,11 @@ export function matchesFloatingControlsShortcut(
 export function formatShortcutDisplay(combo: string, os: string): string {
   const pretty = combo
     .replace(/\bDelete\b/gi, "Del")
-    .replace(/\bEscape\b/gi, "Esc");
+    .replace(/\bEscape\b/gi, "Esc")
+    .replace(/\bArrowLeft\b/gi, "←")
+    .replace(/\bArrowRight\b/gi, "→")
+    .replace(/\bArrowUp\b/gi, "↑")
+    .replace(/\bArrowDown\b/gi, "↓");
   if (os === "macos") {
     return pretty.replace(/\bCtrl\+/gi, "Cmd+");
   }
@@ -459,6 +479,7 @@ export function buildFloatingModeCheatSheet(
           combo: `${getFloatingControlsShortcutDisplay(os)} or ${fmt("focus-address-bar")}`,
         },
         { label: "Hide floating controls", combo: "Esc" },
+        { label: "Back / Forward", combo: `${fmt("navigate-back")} / ${fmt("navigate-forward")}` },
         { label: "Reload page", combo: fmt("reload") },
         { label: "Find in page", combo: fmt("find-in-page") },
       ],

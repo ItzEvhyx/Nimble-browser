@@ -32,6 +32,7 @@ import {
   clampPdfZoom,
   computeAnchoredScrollPosition,
   computePdfPageRenderOrder,
+  computePdfVisibleWindowOrder,
   computePdfRenderDpi,
   computePinchZoomPercent,
   computeTargetScrollTopForPage,
@@ -602,6 +603,22 @@ let mountedPdfEntry: PdfRenderCacheEntry<PdfCachedDom> | null = null;
 let renderingPdfEntry: PdfRenderCacheEntry<PdfCachedDom> | null = null;
 let pdfRenderSeq = 0;
 let pdfZoomRerenderTimer: number | undefined;
+let pdfZoomRafId: number | undefined;
+let pdfPendingZoomFrame: {
+  nextZoom: number;
+  clientX?: number;
+  clientY?: number;
+  lockedAnchor?: PdfZoomAnchor | null;
+  fallbackPage?: number;
+  isPinching?: boolean;
+} | null = null;
+let pdfWheelZoomSession: {
+  anchor: PdfZoomAnchor | null;
+  fallbackPage: number;
+  lastEventMs: number;
+} | null = null;
+let pdfScrollRafId: number | undefined;
+let pdfScrollRerenderTimer: number | undefined;
 let pdfActivePinch: PdfPinchSession | null = null;
 let pdfTouchPinchStartDist: number | null = null;
 
@@ -703,6 +720,7 @@ function syncChromeInput(force = false): void {
   syncChromeBelowDataset();
   const rects: LogicalRect[] = [];
   const suggestionsOpen = !addressSuggestions.hidden;
+  setDatasetIfChanged(document.body, "suggestionsOpen", String(suggestionsOpen));
   const dockedNow =
     isDockedBrowserLayout(latestSnapshot.browserLayout, Boolean(latestSnapshot.appMode)) &&
     !latestSnapshot.fullscreen;
@@ -2698,6 +2716,7 @@ function schedulePdfZoomRerender(
   path: string,
   filename: string,
   pageCount: number,
+  delayMs = 220,
 ): void {
   clearPdfZoomRerenderTimer();
   pdfZoomRerenderTimer = window.setTimeout(() => {
@@ -2711,7 +2730,70 @@ function schedulePdfZoomRerender(
       return;
     }
     void renderPdfDocument(tabId, path, filename, pageCount, true);
-  }, 180);
+  }, delayMs);
+}
+
+function flushPendingPdfZoomFrame(): void {
+  pdfZoomRafId = undefined;
+  const pending = pdfPendingZoomFrame;
+  pdfPendingZoomFrame = null;
+  if (!pending) return;
+  applyPdfZoomValue(pending.nextZoom, {
+    clientX: pending.clientX,
+    clientY: pending.clientY,
+    lockedAnchor: pending.lockedAnchor,
+    fallbackPage: pending.fallbackPage,
+    isPinching: pending.isPinching,
+  });
+}
+
+function schedulePdfZoomFrame(
+  nextZoom: number,
+  options: {
+    clientX?: number;
+    clientY?: number;
+    lockedAnchor?: PdfZoomAnchor | null;
+    fallbackPage?: number;
+    isPinching?: boolean;
+  } = {},
+): void {
+  // Immediately abort any background high-DPI PDF rasterization so zoom stays 60fps.
+  if (renderingPdfEntry !== null) {
+    pdfRenderSeq += 1;
+    renderingPdfEntry = null;
+  }
+  clearPdfZoomRerenderTimer();
+  pdfPendingZoomFrame = {
+    nextZoom: clampPdfZoom(nextZoom),
+    ...options,
+  };
+  if (pdfZoomRafId === undefined) {
+    pdfZoomRafId = window.requestAnimationFrame(flushPendingPdfZoomFrame);
+  }
+}
+
+function applyPdfWheelZoomDelta(deltaY: number, clientX?: number, clientY?: number): void {
+  if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
+  const now = performance.now();
+  if (!pdfWheelZoomSession || now - pdfWheelZoomSession.lastEventMs > 260) {
+    const anchor = capturePdfZoomAnchor(clientX, clientY);
+    pdfWheelZoomSession = {
+      anchor,
+      fallbackPage: anchor?.page ?? pdfCurrentPage,
+      lastEventMs: now,
+    };
+  } else {
+    pdfWheelZoomSession.lastEventMs = now;
+  }
+  const baseZoom = pdfPendingZoomFrame ? pdfPendingZoomFrame.nextZoom : pdfZoomPercent;
+  const nextZoom = computeWheelZoomPercent(baseZoom, deltaY);
+  schedulePdfZoomFrame(nextZoom, {
+    clientX,
+    clientY,
+    lockedAnchor: pdfWheelZoomSession.anchor,
+    fallbackPage: pdfWheelZoomSession.fallbackPage,
+    isPinching: false,
+  });
 }
 
 function applyPdfZoomValue(
@@ -2728,6 +2810,12 @@ function applyPdfZoomValue(
   const tabId = latestSnapshot.activeTab;
   const { path, filename, pageCount } = latestSnapshot.activePage;
   const clampedZoom = clampPdfZoom(nextZoom);
+
+  // Cancel any background PDF render in flight so zoom layout isn't competing with decode.
+  if (renderingPdfEntry !== null) {
+    pdfRenderSeq += 1;
+    renderingPdfEntry = null;
+  }
 
   const hasPendingForCurrent = Boolean(
     pdfPendingRestore &&
@@ -2768,12 +2856,14 @@ function applyPdfZoomValue(
   pdfZoomPercent = clampedZoom;
   pdfCurrentPage = Math.max(1, Math.min(pageCount, preservedPage));
 
+  const savedPrev = pdfSessionStore.getForTab(tabId);
+  let pageOffsetRatio = savedPrev?.pageOffsetRatio ?? 0;
+
   if (entry && entry.container.slots.length > 0) {
     applyPdfEntryZoomLayout(entry, pdfZoomPercent);
     if (anchor) {
-      const anchorFrame = entry.container.root.querySelector<HTMLElement>(
-        `[data-page="${anchor.page}"]`,
-      );
+      const anchorSlot = entry.container.slots[anchor.page - 1];
+      const anchorFrame = anchorSlot?.frame ?? null;
       if (anchorFrame) {
         const frameRect = anchorFrame.getBoundingClientRect();
         const viewportRect = pdfViewport.getBoundingClientRect();
@@ -2789,6 +2879,12 @@ function applyPdfZoomValue(
         guardPdfProgrammaticScroll();
         pdfViewport.scrollTop = target.scrollTop;
         pdfViewport.scrollLeft = target.scrollLeft;
+        if (frameRect.height > 0 && anchor.page === pdfCurrentPage) {
+          pageOffsetRatio = Math.max(
+            0,
+            Math.min(0.99, (target.scrollTop - frameTopInScroll) / frameRect.height),
+          );
+        }
       }
     } else if (hasPendingForCurrent && pdfPendingRestore) {
       pdfPendingRestore.zoomPercent = pdfZoomPercent;
@@ -2798,24 +2894,6 @@ function applyPdfZoomValue(
   } else if (hasPendingForCurrent && pdfPendingRestore) {
     pdfPendingRestore.zoomPercent = pdfZoomPercent;
     pdfPendingRestore.mode = "page-anchor";
-  }
-
-  const savedPrev = pdfSessionStore.getForTab(tabId);
-  let pageOffsetRatio = savedPrev?.pageOffsetRatio ?? 0;
-  if (!hasPendingForCurrent && entry && entry.container.slots.length > 0) {
-    const anchorFrame = entry.container.root.querySelector<HTMLElement>(
-      `[data-page="${pdfCurrentPage}"]`,
-    );
-    if (anchorFrame) {
-      const frameRect = anchorFrame.getBoundingClientRect();
-      const viewportRect = pdfViewport.getBoundingClientRect();
-      if (frameRect.height > 0) {
-        pageOffsetRatio = Math.max(
-          0,
-          Math.min(0.99, (viewportRect.top - frameRect.top) / frameRect.height),
-        );
-      }
-    }
   }
 
   pdfSessionStore.save(
@@ -2879,7 +2957,7 @@ function updatePdfPinch(scale: number, clientX?: number, clientY?: number): void
   const session = pdfActivePinch;
   if (!session) return;
   const nextZoom = computePinchZoomPercent(session.startZoom, scale);
-  applyPdfZoomValue(nextZoom, {
+  schedulePdfZoomFrame(nextZoom, {
     clientX,
     clientY,
     lockedAnchor: session.anchor,
@@ -2894,8 +2972,14 @@ function endPdfPinch(
 ): void {
   const session = pdfActivePinch;
   pdfActivePinch = null;
+  if (pdfZoomRafId !== undefined) {
+    window.cancelAnimationFrame(pdfZoomRafId);
+    pdfZoomRafId = undefined;
+  }
+  const finalZoom = pdfPendingZoomFrame ? pdfPendingZoomFrame.nextZoom : pdfZoomPercent;
+  pdfPendingZoomFrame = null;
   if (!session || !latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
-  applyPdfZoomValue(pdfZoomPercent, {
+  applyPdfZoomValue(finalZoom, {
     clientX,
     clientY,
     lockedAnchor: session.anchor,
@@ -2922,10 +3006,7 @@ function handleNativePdfZoomEvent(event: NativePdfZoomEvent): void {
   }
   if (event.kind === "wheel") {
     if (!isPointInPdfArea(event.x, event.y)) return;
-    applyPdfZoomValue(computeWheelZoomPercent(pdfZoomPercent, event.deltaY), {
-      clientX: event.x,
-      clientY: event.y,
-    });
+    applyPdfWheelZoomDelta(event.deltaY, event.x, event.y);
     return;
   }
   if (event.kind === "step") {
@@ -3000,12 +3081,33 @@ async function renderPdfDocument(
   }
 
   const desiredDpi = computePdfRenderDpi(pdfZoomPercent, window.devicePixelRatio || 1);
+  const focusPage =
+    pdfPendingRestore &&
+    pdfPendingRestore.tabId === tabId &&
+    pdfPendingRestore.path === path
+      ? pdfPendingRestore.page
+      : pdfCurrentPage;
+
+  // When zoomed in above 105% (or re-rendering after zoom/scroll), only rasterize the
+  // visible page window (±2 pages) at high DPI instead of spawning 40 high-DPI renders.
+  // Off-screen pages keep their scaled bitmap until scrolled into view.
+  const isHighZoomWindowed =
+    entry.container.slots.length > 0 && (forceRerender || pdfZoomPercent > 105);
+  const renderOrder = isHighZoomWindowed
+    ? computePdfVisibleWindowOrder(targetPages, focusPage, 2)
+    : computePdfPageRenderOrder(targetPages, focusPage);
+
   const needsRender =
     entry.container.slots.length === 0 ||
-    entry.container.slots.some((slot) => slotNeedsPdfRender(slot, desiredDpi));
+    renderOrder.some((page) => {
+      const slot = entry.container.slots[page - 1];
+      return !slot || slotNeedsPdfRender(slot, desiredDpi);
+    });
 
   if (!needsRender) {
-    entry.complete = true;
+    entry.complete =
+      entry.container.slots.length >= targetPages &&
+      entry.container.slots.every((slot) => !slotNeedsPdfRender(slot, desiredDpi));
     if (pageCount > targetPages) {
       pdfStatusBanner.hidden = false;
       pdfStatusBanner.textContent = `Showing first ${targetPages} of ${pageCount} pages. Use "Open externally" to view all pages.`;
@@ -3023,13 +3125,6 @@ async function renderPdfDocument(
 
   const seq = ++pdfRenderSeq;
   renderingPdfEntry = entry;
-  const focusPage =
-    pdfPendingRestore &&
-    pdfPendingRestore.tabId === tabId &&
-    pdfPendingRestore.path === path
-      ? pdfPendingRestore.page
-      : pdfCurrentPage;
-  const renderOrder = computePdfPageRenderOrder(targetPages, focusPage);
 
   try {
     for (const page of renderOrder) {
@@ -3048,7 +3143,7 @@ async function renderPdfDocument(
         if (binaryPayloadLength(bytes) === 0) {
           continue;
         }
-        const { src: url, isObjectUrl } = await imageSrcFromBytes(bytes, "image/png");
+        const { src: url, isObjectUrl } = await imageSrcFromBytes(bytes);
         if (seq !== pdfRenderSeq) {
           if (isObjectUrl) URL.revokeObjectURL(url);
           return;
@@ -4338,6 +4433,16 @@ function render(state: ShellSnapshot): void {
     toolsScrimEl.hidden = true;
     toolsScrimEl.dataset.phase = "closed";
   } else {
+    // When entering fullscreen from a docked layout, `topRowEl` was kept visible directly
+    // outside `toolsController` (which still had phase "closed"). Reset DOM state cleanly
+    // so the toolbar never stays stuck visible or flickers in fullscreen mode.
+    if (!state.toolsVisible && !toolsController.isOpen()) {
+      topRowEl.hidden = true;
+      topRowEl.inert = true;
+      topRowEl.dataset.phase = "closed";
+      toolsScrimEl.hidden = true;
+      toolsScrimEl.dataset.phase = "closed";
+    }
     toolsController.setOpen(state.toolsVisible);
   }
 
@@ -4865,33 +4970,69 @@ async function init(): Promise<void> {
   pdfViewport.addEventListener(
     "scroll",
     () => {
-      if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
-      if (pdfViewerStage.hidden || pdfViewport.clientHeight <= 0) return;
-      if (pdfRestoringScroll || pdfPendingRestore || pdfProgrammaticScrolling) return;
-      const container = mountedPdfEntry?.container.root ?? pdfPagesContainer;
-      const visible = computeVisiblePdfPage(
-        collectPdfFrameMetrics(container),
-        pdfViewport.getBoundingClientRect().top,
-        pdfViewport.clientHeight,
-      );
-      if (!visible) return;
-      if (visible.page !== pdfCurrentPage) {
-        pdfCurrentPage = visible.page;
-        updatePdfToolbar(latestSnapshot.activePage.pageCount);
-      }
-      pdfSessionStore.save(
-        latestSnapshot.activeTab,
-        {
-          path: latestSnapshot.activePage.path,
-          page: visible.page,
-          scrollTop: pdfViewport.scrollTop,
-          scrollLeft: pdfViewport.scrollLeft,
-          pageOffsetRatio: visible.pageOffsetRatio,
-          zoomPercent: pdfZoomPercent,
-          viewportWidth: pdfViewport.clientWidth,
-        },
-        latestSnapshot.activePage.pageCount,
-      );
+      if (pdfScrollRafId !== undefined) return;
+      pdfScrollRafId = window.requestAnimationFrame(() => {
+        pdfScrollRafId = undefined;
+        if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
+        if (pdfViewerStage.hidden || pdfViewport.clientHeight <= 0) return;
+        if (pdfRestoringScroll || pdfPendingRestore || pdfProgrammaticScrolling) return;
+        const container = mountedPdfEntry?.container.root ?? pdfPagesContainer;
+        const visible = computeVisiblePdfPage(
+          collectPdfFrameMetrics(container),
+          pdfViewport.getBoundingClientRect().top,
+          pdfViewport.clientHeight,
+        );
+        if (!visible) return;
+        const pageChanged = visible.page !== pdfCurrentPage;
+        if (pageChanged) {
+          pdfCurrentPage = visible.page;
+          updatePdfToolbar(latestSnapshot.activePage.pageCount);
+        }
+        pdfSessionStore.save(
+          latestSnapshot.activeTab,
+          {
+            path: latestSnapshot.activePage.path,
+            page: visible.page,
+            scrollTop: pdfViewport.scrollTop,
+            scrollLeft: pdfViewport.scrollLeft,
+            pageOffsetRatio: visible.pageOffsetRatio,
+            zoomPercent: pdfZoomPercent,
+            viewportWidth: pdfViewport.clientWidth,
+          },
+          latestSnapshot.activePage.pageCount,
+        );
+        // Lazily sharpen newly visible pages when zoomed in or scrolled past initial window.
+        if (mountedPdfEntry && pdfActivePinch === null) {
+          const desiredDpi = computePdfRenderDpi(pdfZoomPercent, window.devicePixelRatio || 1);
+          const windowPages = computePdfVisibleWindowOrder(
+            Math.min(latestSnapshot.activePage.pageCount, MAX_PDF_RENDER_PAGES),
+            visible.page,
+            1,
+          );
+          const needsWindowUpgrade = windowPages.some((p) => {
+            const slot = mountedPdfEntry?.container.slots[p - 1];
+            return slot && slotNeedsPdfRender(slot, desiredDpi);
+          });
+          if (needsWindowUpgrade) {
+            if (pdfScrollRerenderTimer !== undefined) {
+              window.clearTimeout(pdfScrollRerenderTimer);
+            }
+            const tabId = latestSnapshot.activeTab;
+            const { path, filename, pageCount } = latestSnapshot.activePage;
+            pdfScrollRerenderTimer = window.setTimeout(() => {
+              pdfScrollRerenderTimer = undefined;
+              if (
+                pdfActivePinch === null &&
+                activePdfTabId === tabId &&
+                activePdfPath === path &&
+                !pdfViewerStage.hidden
+              ) {
+                void renderPdfDocument(tabId, path, filename, pageCount, true);
+              }
+            }, 140);
+          }
+        }
+      });
     },
     { passive: true },
   );
@@ -5847,6 +5988,7 @@ async function init(): Promise<void> {
         (event.key === "f" || event.key === "F"))
     ) {
       event.preventDefault();
+      if (event.repeat) return;
       void invoke("window_action", { action: "toggle-fullscreen" }).catch(console.error);
       return;
     }
@@ -5893,22 +6035,43 @@ async function init(): Promise<void> {
       }
     }
 
-    if (
-      latestSnapshot?.activePage.kind === "web" &&
-      ((os === "windows" && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowLeft") ||
-        (os === "macos" && primaryMod && !event.altKey && !event.shiftKey && event.key === "["))
-    ) {
+    const activeEl = document.activeElement as HTMLElement | null;
+    const isEditingShellText = Boolean(
+      activeEl &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.isContentEditable),
+    );
+    const navBackShortcut =
+      (!isEditingShellText && matchesAction("navigate-back")) ||
+      (!isShortcutCustomized(customShortcuts, "navigate-back", os) &&
+        (((os === "windows" || os === "linux") &&
+          event.altKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          event.key === "ArrowLeft") ||
+          (os === "macos" && primaryMod && !event.altKey && !event.shiftKey && event.key === "[")));
+    if (latestSnapshot?.activePage.kind === "web" && navBackShortcut) {
       event.preventDefault();
+      if (event.repeat) return;
       void invoke<ShellSnapshot>("navigate_back").then(render).catch(console.error);
       return;
     }
 
-    if (
-      latestSnapshot?.activePage.kind === "web" &&
-      ((os === "windows" && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowRight") ||
-        (os === "macos" && primaryMod && !event.altKey && !event.shiftKey && event.key === "]"))
-    ) {
+    const navForwardShortcut =
+      (!isEditingShellText && matchesAction("navigate-forward")) ||
+      (!isShortcutCustomized(customShortcuts, "navigate-forward", os) &&
+        (((os === "windows" || os === "linux") &&
+          event.altKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          event.key === "ArrowRight") ||
+          (os === "macos" && primaryMod && !event.altKey && !event.shiftKey && event.key === "]")));
+    if (latestSnapshot?.activePage.kind === "web" && navForwardShortcut) {
       event.preventDefault();
+      if (event.repeat) return;
       void invoke<ShellSnapshot>("navigate_forward").then(render).catch(console.error);
       return;
     }
@@ -6097,10 +6260,7 @@ async function init(): Promise<void> {
         if (!isPointInPdfArea(event.clientX, event.clientY)) return;
         const deltaY = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
         if (!Number.isFinite(deltaY) || Math.abs(deltaY) < 0.01) return;
-        applyPdfZoomValue(computeWheelZoomPercent(pdfZoomPercent, deltaY), {
-          clientX: event.clientX,
-          clientY: event.clientY,
-        });
+        applyPdfWheelZoomDelta(deltaY, event.clientX, event.clientY);
         return;
       }
       if (latestSnapshot?.activePage.kind !== "web" || Math.abs(event.deltaY) < 1) return;

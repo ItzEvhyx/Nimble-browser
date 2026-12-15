@@ -191,6 +191,25 @@ export function computePdfPageRenderOrder(
   return order;
 }
 
+export function computePdfVisibleWindowOrder(
+  targetPages: number,
+  focusPage = 1,
+  radius = 2,
+): number[] {
+  const total = Math.max(0, Math.floor(targetPages));
+  if (total === 0) return [];
+  const center = Math.floor(clamp(focusPage, 1, total));
+  const safeRadius = Math.max(0, Math.floor(radius));
+  const order: number[] = [center];
+  for (let offset = 1; offset <= safeRadius; offset += 1) {
+    const next = center + offset;
+    const prev = center - offset;
+    if (next <= total) order.push(next);
+    if (prev >= 1) order.push(prev);
+  }
+  return order;
+}
+
 export function normalizePdfPosition(
   pos: PdfReadingPosition,
   pageCount?: number,

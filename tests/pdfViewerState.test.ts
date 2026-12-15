@@ -5,6 +5,7 @@ import {
   computeAnchoredScrollPosition,
   computePdfPageRenderOrder,
   computePdfRenderDpi,
+  computePdfVisibleWindowOrder,
   computePinchZoomPercent,
   computeTargetScrollTopForPage,
   computeVisiblePdfPage,
@@ -302,6 +303,9 @@ test("prioritizes PDF rendering outward from the active page and scales render D
   assert.deepEqual(computePdfPageRenderOrder(5, 1), [1, 2, 3, 4, 5]);
   assert.deepEqual(computePdfPageRenderOrder(5, 99), [5, 4, 3, 2, 1]);
   assert.deepEqual(computePdfPageRenderOrder(0, 1), []);
+  assert.deepEqual(computePdfVisibleWindowOrder(20, 10, 2), [10, 11, 9, 12, 8]);
+  assert.deepEqual(computePdfVisibleWindowOrder(20, 1, 2), [1, 2, 3]);
+  assert.deepEqual(computePdfVisibleWindowOrder(20, 20, 1), [20, 19]);
 
   const dpi100 = computePdfRenderDpi(100, 1);
   const dpi200 = computePdfRenderDpi(200, 1);

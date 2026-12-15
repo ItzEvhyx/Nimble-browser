@@ -145,3 +145,43 @@ test("matches floating controls shortcut: Alt+S on Windows/Linux and Cmd+S on ma
     "Cmd+Alt+S",
   );
 });
+
+test("matches Ctrl+Left/Right (Cmd+Left/Right on macOS) for back and forward navigation", () => {
+  assert.equal(getEffectiveShortcut(undefined, "navigate-back", "linux"), "Ctrl+ArrowLeft");
+  assert.equal(getEffectiveShortcut(undefined, "navigate-forward", "windows"), "Ctrl+ArrowRight");
+  assert.equal(formatShortcutDisplay("Ctrl+ArrowLeft", "linux"), "Ctrl+←");
+  assert.equal(formatShortcutDisplay("Ctrl+ArrowRight", "macos"), "Cmd+→");
+
+  assert.equal(
+    matchesBrowserShortcut(
+      { key: "ArrowLeft", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false },
+      getEffectiveShortcut(undefined, "navigate-back", "linux"),
+      "linux",
+    ),
+    true,
+  );
+  assert.equal(
+    matchesBrowserShortcut(
+      { key: "ArrowRight", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false },
+      getEffectiveShortcut(undefined, "navigate-forward", "windows"),
+      "windows",
+    ),
+    true,
+  );
+  assert.equal(
+    matchesBrowserShortcut(
+      { key: "ArrowLeft", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true },
+      getEffectiveShortcut(undefined, "navigate-back", "macos"),
+      "macos",
+    ),
+    true,
+  );
+  assert.equal(
+    matchesBrowserShortcut(
+      { key: "ArrowRight", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true },
+      getEffectiveShortcut(undefined, "navigate-forward", "macos"),
+      "macos",
+    ),
+    true,
+  );
+});

@@ -101,8 +101,9 @@ pub use crate::security::{
 };
 use crate::security::{
     PopupWindowHints, is_allowed_content_navigation, is_allowed_content_subresource_url,
-    is_allowed_local_file_url, is_allowed_shell_navigation, is_browser_viewable_local_file_path,
-    is_http_or_https_url, is_local_plain_text_or_code_path, should_open_as_popup_window,
+    is_allowed_external_app_uri, is_allowed_local_file_url, is_allowed_shell_navigation,
+    is_browser_viewable_local_file_path, is_http_or_https_url, is_local_plain_text_or_code_path,
+    should_open_as_popup_window,
 };
 use crate::session::{
     ClosedTabStack, PersistedSession, PersistedTab, select_replacement_index_after_close,
@@ -305,6 +306,59 @@ impl SmoothPinchFilter {
     fn current_scale(&self) -> f64 {
         self.sent_scale
     }
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_MOUSE_SCROLL_MULTIPLIER: f64 = 2.35;
+#[cfg(target_os = "linux")]
+const LINUX_TOUCHPAD_SCROLL_MULTIPLIER: f64 = 1.55;
+
+#[cfg(target_os = "linux")]
+fn dispatch_scaled_linux_scroll(
+    scroll: &gdk::EventScroll,
+    dispatching: &std::cell::Cell<bool>,
+) -> bool {
+    use gdk::prelude::DeviceExt;
+
+    if scroll.state().contains(gdk::ModifierType::CONTROL_MASK) || scroll.is_stop() {
+        return false;
+    }
+    let is_touchpad = scroll
+        .source_device()
+        .or_else(|| scroll.device())
+        .is_some_and(|dev| dev.source() == gdk::InputSource::Touchpad);
+    let mult = if is_touchpad {
+        LINUX_TOUCHPAD_SCROLL_MULTIPLIER
+    } else {
+        LINUX_MOUSE_SCROLL_MULTIPLIER
+    };
+
+    let (dx, dy) = match scroll.direction() {
+        gdk::ScrollDirection::Smooth => {
+            let (raw_x, raw_y) = scroll.delta();
+            if !raw_x.is_finite() || !raw_y.is_finite() || (raw_x == 0.0 && raw_y == 0.0) {
+                return false;
+            }
+            (raw_x * mult, raw_y * mult)
+        }
+        gdk::ScrollDirection::Up => (0.0, -LINUX_MOUSE_SCROLL_MULTIPLIER),
+        gdk::ScrollDirection::Down => (0.0, LINUX_MOUSE_SCROLL_MULTIPLIER),
+        gdk::ScrollDirection::Left => (-LINUX_MOUSE_SCROLL_MULTIPLIER, 0.0),
+        gdk::ScrollDirection::Right => (LINUX_MOUSE_SCROLL_MULTIPLIER, 0.0),
+        _ => return false,
+    };
+
+    let mut cloned = scroll.clone();
+    {
+        let raw = cloned.as_mut();
+        raw.direction = gdk::ffi::GDK_SCROLL_SMOOTH;
+        raw.delta_x = dx;
+        raw.delta_y = dy;
+    }
+    dispatching.set(true);
+    gtk::main_do_event(&mut cloned);
+    dispatching.set(false);
+    true
 }
 
 #[cfg(target_os = "linux")]
@@ -1724,10 +1778,10 @@ pub(crate) fn should_intercept_dropped_file_navigation(
     if committed_url.is_none() && initial_file_url.is_some_and(|init| same_file(init.as_str())) {
         return false;
     }
-    if intended_url.is_some_and(&same_file) {
+    if intended_url.is_some_and(same_file) {
         return false;
     }
-    if committed_url.is_some_and(&same_file) {
+    if committed_url.is_some_and(same_file) {
         return false;
     }
     true
@@ -1854,6 +1908,17 @@ fn remove_windows_shields_fast_tab(tab_id: u64) {
 /// Lock-free (RwLock read-only) subresource blocker check called from WebView2's UI-thread
 /// `WebResourceRequested` handler. Never contends on `ShellState::browser`, respects first-party
 /// and brand-sibling domains (fixing Facebook QR login & Google OAuth), and runs in O(depth).
+#[cfg(target_os = "windows")]
+pub(crate) fn is_windows_shields_enabled_fast(tab_id: u64) -> bool {
+    let Ok(guard) = windows_shields_fast_state().read() else {
+        return false;
+    };
+    guard
+        .tabs
+        .get(&tab_id)
+        .is_some_and(|(level, _)| *level != shields::BlockingLevel::Off)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn check_windows_shields_block_fast(tab_id: u64, req_uri: &str) -> Option<String> {
     let guard = windows_shields_fast_state().read().ok()?;
@@ -2310,47 +2375,59 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         return true;
     }
 
-    // Back / Forward navigation (Alt+Left/Right on Windows, Cmd+[/] on macOS)
-    let nav_back =
-        (cfg!(target_os = "windows") && alt_held && !ctrl_held && !shift_held && key_str == "Left")
-            || (cfg!(target_os = "macos")
-                && ctrl_held
-                && !alt_held
+    // Back / Forward navigation (Ctrl+Left/Right on Windows/Linux, Cmd+Left/Right on macOS,
+    // plus standard Alt+Left/Right on Windows and Cmd+[/] on macOS)
+    let nav_back = matches_action("navigate-back")
+        || (!prefs.is_shortcut_custom("navigate-back")
+            && ((cfg!(target_os = "windows")
+                && alt_held
+                && !ctrl_held
                 && !shift_held
-                && key_str == "bracketleft");
+                && key_str == "Left")
+                || (cfg!(target_os = "macos")
+                    && ctrl_held
+                    && !alt_held
+                    && !shift_held
+                    && key_str == "bracketleft")));
     if nav_back && !active_is_internal {
-        let app_h = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Some(view) = app_h.get_webview(&content_label(active_tab)) {
-                #[cfg(target_os = "windows")]
-                platform::webview::windows::navigate_back(&view);
-                #[cfg(target_os = "macos")]
-                platform::webview::macos::navigate_back(&view);
-            }
-        });
+        if !is_repeat {
+            let app_h = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(view) = app_h.get_webview(&content_label(active_tab)) {
+                    #[cfg(target_os = "windows")]
+                    platform::webview::windows::navigate_back(&view);
+                    #[cfg(target_os = "macos")]
+                    platform::webview::macos::navigate_back(&view);
+                }
+            });
+        }
         return true;
     }
 
-    let nav_forward = (cfg!(target_os = "windows")
-        && alt_held
-        && !ctrl_held
-        && !shift_held
-        && key_str == "Right")
-        || (cfg!(target_os = "macos")
-            && ctrl_held
-            && !alt_held
-            && !shift_held
-            && key_str == "bracketright");
+    let nav_forward = matches_action("navigate-forward")
+        || (!prefs.is_shortcut_custom("navigate-forward")
+            && ((cfg!(target_os = "windows")
+                && alt_held
+                && !ctrl_held
+                && !shift_held
+                && key_str == "Right")
+                || (cfg!(target_os = "macos")
+                    && ctrl_held
+                    && !alt_held
+                    && !shift_held
+                    && key_str == "bracketright")));
     if nav_forward && !active_is_internal {
-        let app_h = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Some(view) = app_h.get_webview(&content_label(active_tab)) {
-                #[cfg(target_os = "windows")]
-                platform::webview::windows::navigate_forward(&view);
-                #[cfg(target_os = "macos")]
-                platform::webview::macos::navigate_forward(&view);
-            }
-        });
+        if !is_repeat {
+            let app_h = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(view) = app_h.get_webview(&content_label(active_tab)) {
+                    #[cfg(target_os = "windows")]
+                    platform::webview::windows::navigate_forward(&view);
+                    #[cfg(target_os = "macos")]
+                    platform::webview::macos::navigate_forward(&view);
+                }
+            });
+        }
         return true;
     }
 
@@ -2373,12 +2450,14 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
             && !shift_held
             && key_str == "f")
     {
-        let app_h = app.clone();
-        let w = win.to_string();
-        tauri::async_runtime::spawn(async move {
-            let shell_state = app_h.state::<ShellState>();
-            let _ = toggle_fullscreen_for_window(&app_h, &shell_state, &w);
-        });
+        if !is_repeat {
+            let app_h = app.clone();
+            let w = win.to_string();
+            tauri::async_runtime::spawn(async move {
+                let shell_state = app_h.state::<ShellState>();
+                let _ = toggle_fullscreen_for_window(&app_h, &shell_state, &w);
+            });
+        }
         return true;
     }
 
@@ -2862,7 +2941,11 @@ fn init_linux_shell_layers(
             let win_for_scroll = win_label.clone();
             let zoom_acc = RefCell::new(SmoothZoomAccumulator::default());
             let last_pinch_emit = RefCell::new(Option::<Instant>::None);
+            let dispatching_topbar_scroll = std::cell::Cell::new(false);
             topbar_wv.connect_event(move |_, ev| {
+                if dispatching_topbar_scroll.get() {
+                    return glib::Propagation::Proceed;
+                }
                 if ev.event_type() == gdk::EventType::TouchpadPinch {
                     if let Some(pinch) = ev.downcast_ref::<gdk::EventTouchpadPinch>()
                         && pinch.n_fingers() <= 2
@@ -2883,7 +2966,8 @@ fn init_linux_shell_layers(
                                 let should_emit = if phase == "update" {
                                     let prev = *last_pinch_emit.borrow();
                                     prev.is_none_or(|t| {
-                                        now.saturating_duration_since(t) >= Duration::from_millis(8)
+                                        now.saturating_duration_since(t)
+                                            >= Duration::from_millis(16)
                                     })
                                 } else {
                                     true
@@ -2966,6 +3050,13 @@ fn init_linux_shell_layers(
                         let _ =
                             apply_tab_zoom(&app_for_scroll, &shell_state, &win_for_scroll, action);
                     }
+                    return glib::Propagation::Stop;
+                }
+                if ev.event_type() == gdk::EventType::Scroll
+                    && let Some(scroll) = ev.downcast_ref::<gdk::EventScroll>()
+                    && !scroll.state().contains(gdk::ModifierType::CONTROL_MASK)
+                    && dispatch_scaled_linux_scroll(scroll, &dispatching_topbar_scroll)
+                {
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -3109,6 +3200,10 @@ fn init_linux_shell_layers(
         content_host.set_visible_window(true);
         content_host.set_above_child(false);
         content_host.set_size_request(vw, vh);
+        // Prevent `gtk_widget_show_all()` (called by Tauri/tao `window.show()`) from blindly
+        // re-showing hidden background tabs, `inspector_dock`, or `stage_scroller` on top of
+        // the active tab.
+        content_host.set_no_show_all(true);
 
         let provider = gtk::CssProvider::new();
         let _ = provider.load_from_data(b"eventbox { background-color: #1f1f23; }");
@@ -3118,10 +3213,12 @@ fn init_linux_shell_layers(
 
         let content_fixed = gtk::Fixed::new();
         content_fixed.set_size_request(vw, vh);
+        content_fixed.set_no_show_all(true);
         content_host.add(&content_fixed);
 
         let inspector_dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
         inspector_dock.set_size_request(1, 1);
+        inspector_dock.set_no_show_all(true);
         let dock_css = gtk::CssProvider::new();
         let _ = dock_css.load_from_data(b"box { background-color: #1f1f23; }");
         inspector_dock
@@ -3134,6 +3231,7 @@ fn init_linux_shell_layers(
         scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         scroller.set_overlay_scrolling(false);
         scroller.set_size_request(1, 1);
+        scroller.set_no_show_all(true);
 
         let stage_viewport = gtk::Viewport::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
         stage_viewport.set_shadow_type(gtk::ShadowType::None);
@@ -3944,17 +4042,33 @@ fn apply_chrome_bounds(app: &AppHandle, win: &str, snapshot: &ShellSnapshot) {
     sync_chrome_input_from_state(app, win);
 }
 
-fn update_shell_viewport(app: &AppHandle, win: &str, metrics: ViewportMetrics) {
+fn update_shell_viewport_and_fullscreen(
+    app: &AppHandle,
+    win: &str,
+    metrics: Option<ViewportMetrics>,
+    fullscreen: Option<bool>,
+) {
     let state = app.state::<ShellState>();
     let (updated, unchanged_snapshot) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         let Some(inner) = browser.windows.get_mut(win) else {
             return;
         };
-        if inner.snapshot.viewport == metrics {
+        let viewport_changed = metrics.is_some_and(|m| inner.snapshot.viewport != m);
+        let fs_changed = fullscreen.is_some_and(|fs| inner.snapshot.fullscreen != fs);
+        if !viewport_changed && !fs_changed {
             (None, Some(inner.snapshot.clone()))
         } else {
-            inner.snapshot.viewport = metrics;
+            if let Some(m) = metrics {
+                inner.snapshot.viewport = m;
+            }
+            if let Some(fs) = fullscreen {
+                inner.snapshot.fullscreen = fs;
+                if fs {
+                    inner.tools_requested = false;
+                    inner.snapshot.active_overlay = None;
+                }
+            }
             (
                 recompute_window_in_browser(&mut browser, win, &state.home_url),
                 None,
@@ -3975,7 +4089,13 @@ fn update_shell_viewport(app: &AppHandle, win: &str, metrics: ViewportMetrics) {
     } else if let Some(snapshot) = unchanged_snapshot {
         #[cfg(target_os = "linux")]
         ensure_linux_content_bounds_synced(app, win, &snapshot);
+        #[cfg(not(target_os = "linux"))]
+        let _ = snapshot;
     }
+}
+
+fn update_shell_viewport(app: &AppHandle, win: &str, metrics: ViewportMetrics) {
+    update_shell_viewport_and_fullscreen(app, win, Some(metrics), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -4025,31 +4145,51 @@ fn observe_linux_window_allocation(app: &AppHandle, win: &str, window: &tauri::W
     let Ok(gtk_window) = window.gtk_window() else {
         return;
     };
-    let app_for_state = app.clone();
-    let win_for_state = win.to_string();
     let app = app.clone();
     let win = win.to_string();
-    let pending = Rc::new(Cell::new(None));
-    let queue_viewport = move |width: i32, height: i32, scale: i32| {
-        if width <= 1 || height <= 1 {
-            return;
-        }
-        let viewport = ViewportMetrics {
-            width: f64::from(width),
-            height: f64::from(height),
-            scale_factor: f64::from(scale.max(1)),
-        };
-        if pending.replace(Some(viewport)).is_some() {
-            return;
-        }
+    let pending_viewport = Rc::new(Cell::new(None::<ViewportMetrics>));
+    let pending_fullscreen = Rc::new(Cell::new(None::<bool>));
+    let flush_scheduled = Rc::new(Cell::new(false));
+    let schedule_flush = {
         let app = app.clone();
         let win = win.clone();
-        let pending = Rc::clone(&pending);
-        glib::idle_add_local_once(move || {
-            if let Some(viewport) = pending.take() {
-                update_shell_viewport(&app, &win, viewport);
+        let pending_viewport = Rc::clone(&pending_viewport);
+        let pending_fullscreen = Rc::clone(&pending_fullscreen);
+        let flush_scheduled = Rc::clone(&flush_scheduled);
+        move || {
+            if flush_scheduled.replace(true) {
+                return;
             }
-        });
+            let app = app.clone();
+            let win = win.clone();
+            let pending_viewport = Rc::clone(&pending_viewport);
+            let pending_fullscreen = Rc::clone(&pending_fullscreen);
+            let flush_scheduled = Rc::clone(&flush_scheduled);
+            glib::idle_add_local_once(move || {
+                flush_scheduled.set(false);
+                let vp = pending_viewport.take();
+                let fs = pending_fullscreen.take();
+                if vp.is_some() || fs.is_some() {
+                    update_shell_viewport_and_fullscreen(&app, &win, vp, fs);
+                }
+            });
+        }
+    };
+    let queue_viewport = {
+        let pending_viewport = Rc::clone(&pending_viewport);
+        let schedule_flush = schedule_flush.clone();
+        move |width: i32, height: i32, scale: i32| {
+            if width <= 1 || height <= 1 {
+                return;
+            }
+            let viewport = ViewportMetrics {
+                width: f64::from(width),
+                height: f64::from(height),
+                scale_factor: f64::from(scale.max(1)),
+            };
+            pending_viewport.set(Some(viewport));
+            schedule_flush();
+        }
     };
     let on_scale = queue_viewport.clone();
     let on_map = queue_viewport.clone();
@@ -4077,26 +4217,22 @@ fn observe_linux_window_allocation(app: &AppHandle, win: &str, window: &tauri::W
         );
     });
 
-    gtk_window.connect_window_state_event(move |_widget, event| {
+    gtk_window.connect_window_state_event(move |widget, event| {
         if event.changed_mask().contains(gdk::WindowState::FULLSCREEN) {
             let is_fs = event
                 .new_window_state()
                 .contains(gdk::WindowState::FULLSCREEN);
-            let app_h = app_for_state.clone();
-            let w = win_for_state.clone();
-            glib::idle_add_local_once(move || {
-                let state = app_h.state::<ShellState>();
-                let current = state.snapshot_for(&w).map(|s| s.fullscreen);
-                if current != Some(is_fs) {
-                    sync_shell_after_mutation(&app_h, &state, &w, |inner| {
-                        inner.snapshot.fullscreen = is_fs;
-                        if is_fs {
-                            inner.tools_requested = false;
-                            inner.snapshot.active_overlay = None;
-                        }
-                    });
-                }
-            });
+            let w = widget.allocated_width();
+            let h = widget.allocated_height();
+            if w > 1 && h > 1 {
+                pending_viewport.set(Some(ViewportMetrics {
+                    width: f64::from(w),
+                    height: f64::from(h),
+                    scale_factor: f64::from(widget.scale_factor().max(1)),
+                }));
+            }
+            pending_fullscreen.set(Some(is_fs));
+            schedule_flush();
         }
         glib::Propagation::Proceed
     });
@@ -5095,15 +5231,25 @@ fn attach_webkit_downloads(
 #[cfg(target_os = "linux")]
 fn build_memory_pressure_settings() -> webkit2gtk::MemoryPressureSettings {
     let mut mps = webkit2gtk::MemoryPressureSettings::new();
-    // 1 GiB soft cap with kill disabled: trims off-screen decoded image buffers & JS heaps on
-    // heavy infinite-scroll sites (Pinterest/Facebook) before they balloon to 700+ MiB, while
-    // never killing or crashing tabs.
-    mps.set_memory_limit(1024);
+    // Scale the soft memory limit with host RAM (2–4 GiB on modern desktops, kill disabled)
+    // so WebAssembly/WebGL apps like Figma never thrash GC or purge decoded tiles at ~600 MiB,
+    // while still trimming runaway infinite-scroll heaps.
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total_mib = (sys.total_memory() / (1024 * 1024)) as u32;
+    let limit_mib = if total_mib >= 12 * 1024 {
+        (total_mib / 4).clamp(2560, 4096)
+    } else if total_mib >= 6 * 1024 {
+        2048
+    } else {
+        1536
+    };
+    mps.set_memory_limit(limit_mib);
     // Raise strict threshold before conservative threshold so conservative < strict holds.
-    mps.set_strict_threshold(0.85);
-    mps.set_conservative_threshold(0.58);
+    mps.set_strict_threshold(0.90);
+    mps.set_conservative_threshold(0.75);
     mps.set_kill_threshold(0.0);
-    mps.set_poll_interval(20.0);
+    mps.set_poll_interval(30.0);
     mps
 }
 
@@ -5865,10 +6011,10 @@ fn nimble_spell_and_a11y_user_script(
   }}, true);
   document.addEventListener("scroll", function() {{
     syncMirrorPosition();
-  }}, true);
+  }}, {{ passive: true, capture: true }});
   window.addEventListener("resize", function() {{
     syncMirrorPosition();
-  }}, true);
+  }}, {{ passive: true }});
   document.addEventListener("mousedown", function(ev) {{
     if (ev.button === 2) captureContextTarget(ev);
   }}, true);
@@ -5877,8 +6023,10 @@ fn nimble_spell_and_a11y_user_script(
   }}, true);
   var selTimer = 0;
   document.addEventListener("selectionchange", function() {{
+    var sel = window.getSelection && window.getSelection();
+    if ((!sel || sel.isCollapsed) && !isEditableField(document.activeElement)) return;
     clearTimeout(selTimer);
-    selTimer = setTimeout(function() {{ captureContextTarget(null); }}, 120);
+    selTimer = setTimeout(function() {{ captureContextTarget(null); }}, 160);
   }}, true);
 }})();"#,
     );
@@ -6406,6 +6554,90 @@ fn attach_zoom_handler_to_manager(
 }
 
 #[cfg(target_os = "linux")]
+fn nimble_file_drop_bridge_user_script() -> webkit2gtk::UserScript {
+    webkit2gtk::UserScript::new(
+        r#"(function() {
+  if (window.__nimbleFileDropBridgeInstalled) return;
+  window.__nimbleFileDropBridgeInstalled = true;
+  window.__nimbleNativeDropHadFilesAt = 0;
+
+  // On GTK3 + Wayland, WebKitGTK 2.54 can deliver a native `drop` event whose
+  // `dataTransfer.files` is empty even though `text/uri-list` was received from the OS.
+  // Suppress that empty native drop so Nimble's native file-drop bridge can deliver a
+  // genuine `DragEvent('drop')` populated with real `File` objects.
+  window.addEventListener("drop", function(ev) {
+    if (!ev.isTrusted) return;
+    var dt = ev.dataTransfer;
+    if (dt && dt.files && dt.files.length > 0) {
+      window.__nimbleNativeDropHadFilesAt = Date.now();
+      return;
+    }
+    var types = dt && dt.types ? Array.from(dt.types) : [];
+    if (types.indexOf("text/uri-list") !== -1 || types.indexOf("Files") !== -1) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }
+  }, true);
+
+  window.__nimbleDeliverDroppedFiles = function(clientX, clientY, payload) {
+    try {
+      if (Date.now() - (window.__nimbleNativeDropHadFilesAt || 0) < 1500) {
+        return "native-handled";
+      }
+      if (!Array.isArray(payload) || payload.length === 0) {
+        return "empty";
+      }
+      var dt = new DataTransfer();
+      for (var i = 0; i < payload.length; i++) {
+        var item = payload[i];
+        var bin = atob(item.b64 || "");
+        var bytes = new Uint8Array(bin.length);
+        for (var j = 0; j < bin.length; j++) {
+          bytes[j] = bin.charCodeAt(j);
+        }
+        var file = new File([bytes], item.name || "file", {
+          type: item.type || "application/octet-stream",
+          lastModified: Number(item.lastModified) || Date.now()
+        });
+        dt.items.add(file);
+      }
+      var x = Number.isFinite(clientX) ? clientX : Math.round(window.innerWidth / 2);
+      var y = Number.isFinite(clientY) ? clientY : Math.round(window.innerHeight / 2);
+      var target = document.elementFromPoint(x, y) || document.body || document.documentElement;
+      while (target && target.shadowRoot && typeof target.shadowRoot.elementFromPoint === "function") {
+        var deep = target.shadowRoot.elementFromPoint(x, y);
+        if (!deep || deep === target) break;
+        target = deep;
+      }
+      if (target && target.tagName === "INPUT" && (target.type || "").toLowerCase() === "file") {
+        target.files = dt.files;
+        target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        target.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        return "handled";
+      }
+      var dropEv = new DragEvent("drop", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX: x,
+        clientY: y,
+        dataTransfer: dt
+      });
+      target.dispatchEvent(dropEv);
+      return dropEv.defaultPrevented ? "handled" : "unhandled";
+    } catch (_) {
+      return "error";
+    }
+  };
+})();"#,
+        webkit2gtk::UserContentInjectedFrames::TopFrame,
+        webkit2gtk::UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn create_tab_user_content_manager(
     app: &AppHandle,
     win: &str,
@@ -6429,6 +6661,7 @@ fn create_tab_user_content_manager(
 
     attach_spellcheck_handler_to_manager(app, win, id, &manager, &prefs);
     attach_zoom_handler_to_manager(app, win, &manager);
+    manager.add_script(&nimble_file_drop_bridge_user_script());
 
     if !is_private_win && manager.register_script_message_handler("nimbleAuth") {
         let auth_script = nimble_auth_user_script();
@@ -6590,6 +6823,7 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
             &prefs.default_font_family,
         ));
         manager.add_script(&nimble_zoom_user_script());
+        manager.add_script(&nimble_file_drop_bridge_user_script());
     }
 }
 
@@ -6969,12 +7203,15 @@ fn attach_webkit_policy_and_new_window(
             }
             if ev.event_type() == gdk::EventType::Scroll
                 && let Some(scroll) = ev.downcast_ref::<gdk::EventScroll>()
-                && scroll.state().contains(gdk::ModifierType::CONTROL_MASK)
             {
-                // Defer backdrop capture during Ctrl+Wheel, but let the event reach WebKit so
-                // canvas/map apps (Figma, Canva, Google Maps, Excalidraw) can preventDefault()
-                // before `nimble_zoom_user_script` falls back to browser zoom.
-                backdrop::defer_during_zoom(&win_for_scroll);
+                if scroll.state().contains(gdk::ModifierType::CONTROL_MASK) {
+                    // Defer backdrop capture during Ctrl+Wheel, but let the event reach WebKit so
+                    // canvas/map apps (Figma, Canva, Google Maps, Excalidraw) can preventDefault()
+                    // before `nimble_zoom_user_script` falls back to browser zoom.
+                    backdrop::defer_during_zoom(&win_for_scroll);
+                } else if dispatch_scaled_linux_scroll(scroll, &synth_for_event) {
+                    return glib::Propagation::Stop;
+                }
             }
             glib::Propagation::Proceed
         });
@@ -6988,12 +7225,18 @@ fn attach_webkit_policy_and_new_window(
             && let Some(action) = nav_decision.navigation_action()
             && let Some(uri) = action.request().and_then(|r| r.uri())
         {
-            // Hand off external scheme links (`mailto:`, `tel:`) on explicit user clicks.
-            let lower_uri = uri.as_str().to_ascii_lowercase();
-            if action.navigation_type() == webkit2gtk::NavigationType::LinkClicked
-                && (lower_uri.starts_with("mailto:") || lower_uri.starts_with("tel:"))
+            // Hand off external desktop/app protocol URIs (`codex://`, `antigravity://`,
+            // `cursor://`, `vscode://`, `claude-cli://`, `figma://`, `notion://`, `mailto:`,
+            // `tel:`, etc.) to the OS handler on clicks, form submits, or OAuth redirects.
+            if matches!(
+                action.navigation_type(),
+                webkit2gtk::NavigationType::LinkClicked
+                    | webkit2gtk::NavigationType::FormSubmitted
+                    | webkit2gtk::NavigationType::Other
+            ) && let Ok(parsed) = Url::parse(uri.as_str())
+                && is_allowed_external_app_uri(&parsed)
             {
-                let _ = open_uri_with_os_app(uri.as_str());
+                let _ = handoff_external_app_uri(parsed.as_str());
                 decision.ignore();
                 return true;
             }
@@ -7209,6 +7452,13 @@ fn attach_webkit_policy_and_new_window(
         let opener_url = opener_wv.uri().map(|u| u.to_string());
         let is_link_click = action.navigation_type() == webkit2gtk::NavigationType::LinkClicked;
         let is_user_gesture = action.is_user_gesture();
+
+        if let Ok(parsed) = Url::parse(&initial_url)
+            && is_allowed_external_app_uri(&parsed)
+        {
+            let _ = handoff_external_app_uri(parsed.as_str());
+            return None;
+        }
 
         let allowed_popup = if let Ok(parsed) = Url::parse(&initial_url)
             && is_allowed_local_file_url(&parsed)
@@ -7526,6 +7776,7 @@ fn place_native_content_view(
     });
     let content_fixed = handles.ok_or("native content layer is unavailable")?;
     {
+        view.set_no_show_all(true);
         view.hide();
         view.set_size_request(w, h);
         content_fixed.put(view, x, y);
@@ -8957,6 +9208,17 @@ fn attach_webkit_content_signals_on_view(
             let Some(req_uri) = request.uri().map(|u| u.to_string()) else {
                 return;
             };
+            if !(req_uri.starts_with("https://") || req_uri.starts_with("http://")) {
+                return;
+            }
+            // Fast-path: only attach a GObject `failed` signal handler when the URL can
+            // actually match a Shields block rule. Avoids hundreds of allocations/closures
+            // per page load on heavy apps like Figma and trythocci.app.
+            if shields::linux::match_blocked_resource(&req_uri, shields::BlockingLevel::Strict)
+                .is_none()
+            {
+                return;
+            }
             let top_uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
             if req_uri == top_uri {
                 return;
@@ -8994,8 +9256,8 @@ fn attach_webkit_content_signals_on_view(
             let progress = view.estimated_load_progress().clamp(0.0, 1.0);
             let is_loading = view.is_loading();
             let (prev_loading, prev_progress, prev_at) = last_emitted.get();
-            let meaningful_step = (progress - prev_progress).abs() >= 0.05
-                && prev_at.elapsed() >= Duration::from_millis(75);
+            let meaningful_step = (progress - prev_progress).abs() >= 0.08
+                && prev_at.elapsed() >= Duration::from_millis(140);
             if is_loading == prev_loading && progress < 0.99 && !meaningful_step {
                 return;
             }
@@ -9310,6 +9572,10 @@ fn create_content_with_session(
                         return false;
                     }
                 }
+                if is_allowed_external_app_uri(target_url) {
+                    let _ = handoff_external_app_uri(target_url.as_str());
+                    return false;
+                }
                 #[cfg(target_os = "windows")]
                 if matches!(target_url.scheme(), "http" | "https") {
                     let level =
@@ -9438,6 +9704,10 @@ fn create_content_with_session(
             .on_new_window(move |target_url, features| {
                 let raw_url = target_url.as_str();
                 let is_blank = raw_url.eq_ignore_ascii_case("about:blank");
+                if !is_blank && is_allowed_external_app_uri(&target_url) {
+                    let _ = handoff_external_app_uri(target_url.as_str());
+                    return NewWindowResponse::Deny;
+                }
                 if !is_blank && !is_allowed_content_navigation(&target_url) {
                     return NewWindowResponse::Deny;
                 }
@@ -10539,6 +10809,32 @@ fn attach_browser_window_chrome(
                     tauri::DragDropEvent::Enter { position, .. }
                     | tauri::DragDropEvent::Over { position } => {
                         let accept = should_accept_drop_at(*position);
+                        if !accept {
+                            // If a dismissable floating toolbar is open over a live webpage
+                            // (e.g. macOS/Windows floating mode), lower it immediately so the
+                            // webpage's native HTML5 dropzone receives the file drop.
+                            let should_dismiss = app_drop_ev
+                                .state::<ShellState>()
+                                .snapshot_for(&win_drop_ev)
+                                .is_some_and(|snap| has_dismissable_floating_tools(&snap));
+                            if should_dismiss {
+                                let app_d = app_drop_ev.clone();
+                                let win_d = win_drop_ev.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let state = app_d.state::<ShellState>();
+                                    let _ = sync_shell_after_mutation(
+                                        &app_d,
+                                        &state,
+                                        &win_d,
+                                        |inner| {
+                                            inner.tools_requested = false;
+                                            inner.snapshot.active_overlay = None;
+                                            inner.suggestions_open = false;
+                                        },
+                                    );
+                                });
+                            }
+                        }
                         let _ = app_drop_ev.emit_to(
                             &topbar_target,
                             "shell:file-drop-preview",
@@ -12844,6 +13140,9 @@ fn open_url_in_window_tab(
         inner.snapshot.navigation.error_summary = None;
     })
     .ok_or("window is unavailable")?;
+    #[cfg(target_os = "linux")]
+    sync_linux_content_views(app, win, &snapshot, true);
+    focus_content_tab(app, win, tab_id);
     persist_regular_window_session(state, win);
     Ok(snapshot)
 }
@@ -13941,7 +14240,7 @@ fn set_chrome_input_region(
     Ok(())
 }
 
-fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
+pub(crate) fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
     let Some(topbar) = app.get_webview(&topbar_label_for_window(win)) else {
         return;
     };
@@ -14117,6 +14416,22 @@ fn toggle_fullscreen_for_window(
     state: &ShellState,
     win: &str,
 ) -> Result<(), String> {
+    static LAST_TOGGLE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let now = Instant::now();
+    {
+        let mut map = LAST_TOGGLE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("fullscreen toggle debounce lock poisoned");
+        if map
+            .get(win)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < Duration::from_millis(200))
+        {
+            return Ok(());
+        }
+        map.insert(win.to_string(), now);
+    }
+
     let window = app.get_window(win).ok_or("window is unavailable")?;
     let current_fs = state
         .snapshot_for(win)
@@ -14124,17 +14439,14 @@ fn toggle_fullscreen_for_window(
         .unwrap_or_else(|| window.is_fullscreen().unwrap_or(false));
     let next_fs = !current_fs;
 
-    sync_shell_after_mutation(app, state, win, |inner| {
-        inner.snapshot.fullscreen = next_fs;
-        if next_fs {
-            inner.tools_requested = false;
-            inner.snapshot.active_overlay = None;
-        }
-    });
-
     #[cfg(target_os = "linux")]
     {
+        // Request the OS/compositor fullscreen transition FIRST so `connect_window_state_event`
+        // + `connect_size_allocate` apply the new fullscreen state and window dimensions in one
+        // atomic layout pass (eliminating the pre-transition double-resize flicker).
         let win_handle = window.clone();
+        let app_fallback = app.clone();
+        let win_fallback = win.to_string();
         let _ = app.run_on_main_thread(move || {
             use gtk::prelude::GtkWindowExt;
             if let Ok(gtk_win) = win_handle.gtk_window() {
@@ -14146,11 +14458,36 @@ fn toggle_fullscreen_for_window(
             } else {
                 let _ = win_handle.set_fullscreen(next_fs);
             }
+            // Safety fallback for WMs that do not emit `window_state_event` promptly.
+            glib::timeout_add_local_once(Duration::from_millis(140), move || {
+                let state = app_fallback.state::<ShellState>();
+                if state.snapshot_for(&win_fallback).map(|s| s.fullscreen) != Some(next_fs) {
+                    update_shell_viewport_and_fullscreen(
+                        &app_fallback,
+                        &win_fallback,
+                        None,
+                        Some(next_fs),
+                    );
+                }
+            });
         });
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // Toggle native fullscreen BEFORE syncing shell bounds so the updated inner size and
+        // fullscreen layout commit together in a single surface pass without double-resize flicker.
         window.set_fullscreen(next_fs).map_err(|e| e.to_string())?;
+        let updated_viewport = window.inner_size().ok().map(|size| {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let chrome_scale = resolve_windows_chrome_scale(&window);
+            platform::webview::effective_shell_viewport(
+                size.width,
+                size.height,
+                scale,
+                chrome_scale,
+            )
+        });
+        update_shell_viewport_and_fullscreen(app, win, updated_viewport, Some(next_fs));
     }
 
     Ok(())
@@ -14522,6 +14859,30 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             if matches_action("focus-address-bar") {
                 focus_address_bar(&app_handle, &w);
                 return true;
+            }
+            if !inspector_focused && !is_shell_focused(&gtk_window, &w) {
+                let nav_back = matches_action("navigate-back")
+                    || (!prefs.is_shortcut_custom("navigate-back") && alt && key == keys::Left);
+                let nav_forward = matches_action("navigate-forward")
+                    || (!prefs.is_shortcut_custom("navigate-forward") && alt && key == keys::Right);
+                if nav_back || nav_forward {
+                    let shell_state = app_handle.state::<ShellState>();
+                    if let Some(snap) = shell_state.snapshot_for(&w)
+                        && !snap.active_page.is_internal()
+                    {
+                        with_linux_content_tab(&app_handle, &w, snap.active_tab, move |wv| {
+                            use webkit2gtk::WebViewExt;
+                            if nav_back {
+                                if wv.can_go_back() {
+                                    wv.go_back();
+                                }
+                            } else if wv.can_go_forward() {
+                                wv.go_forward();
+                            }
+                        });
+                        return true;
+                    }
+                }
             }
             if matches_action("hard-reload") {
                 let shell_state = app_handle.state::<ShellState>();
@@ -15837,7 +16198,26 @@ fn probe_pdf_page_count(path: &Path) -> u32 {
 }
 
 fn open_uri_with_os_app(uri: &str) -> Result<(), String> {
-    platform::open_path_with_os(Path::new(uri))
+    platform::open_uri_with_os(uri)
+}
+
+/// Hands off an external desktop/app protocol URI to the OS while deduplicating rapid
+/// back-to-back attempts (e.g. an auth page firing both `window.location` and an `<iframe>`).
+fn handoff_external_app_uri(uri: &str) -> bool {
+    static RECENT_HANDOFFS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let now = Instant::now();
+    {
+        let mut recent = RECENT_HANDOFFS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("external URI handoff lock poisoned");
+        recent.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_millis(1500));
+        if recent.contains_key(uri) {
+            return false;
+        }
+        recent.insert(uri.to_string(), now);
+    }
+    open_uri_with_os_app(uri).is_ok()
 }
 
 fn sanitize_pdf_cache_filename(suggested: &str, url: &str) -> String {
@@ -19164,6 +19544,31 @@ async fn render_pdf_page(
 
         #[cfg(not(target_os = "windows"))]
         {
+            // High-quality JPEG encoding in `pdftoppm` is ~5-6x faster than libpng deflate on
+            // high-DPI PDF pages while staying crisp for text; fall back to `-png` if `-jpegopt`
+            // is unavailable on an older Poppler build.
+            let jpeg_output = Command::new("pdftoppm")
+                .args([
+                    "-jpeg",
+                    "-jpegopt",
+                    "quality=92",
+                    "-r",
+                    &safe_dpi.to_string(),
+                    "-f",
+                    &safe_page.to_string(),
+                    "-l",
+                    &safe_page.to_string(),
+                    "-singlefile",
+                ])
+                .arg(&target)
+                .output();
+            if let Ok(output) = jpeg_output
+                && output.status.success()
+                && !output.stdout.is_empty()
+            {
+                return Ok(output.stdout);
+            }
+
             let output = Command::new("pdftoppm")
                 .args([
                     "-png",
@@ -19415,6 +19820,45 @@ fn pick_target_regular_window(app: &AppHandle, state: &ShellState) -> Option<Str
     candidates.into_iter().next()
 }
 
+fn present_browser_window(app: &AppHandle, win: &str) {
+    let Some(window) = app.get_window(win) else {
+        return;
+    };
+    let _ = window.unminimize();
+
+    #[cfg(target_os = "linux")]
+    {
+        // Do NOT call `window.show()` on Linux: tao's `Window::show()` invokes
+        // `gtk_widget_show_all()`, which re-shows hidden background tab WebViews on top of the
+        // newly activated tab. Present the GtkWindow directly and re-sync visible layers + focus.
+        let app_h = app.clone();
+        let win_l = win.to_string();
+        let win_handle = window.clone();
+        run_on_gtk_main_now(app, move || {
+            use gtk::prelude::GtkWindowExt;
+            if let Ok(gtk_win) = win_handle.gtk_window() {
+                gtk_win.present();
+            }
+            if let Some(snapshot) = app_h.state::<ShellState>().snapshot_for(&win_l) {
+                sync_linux_content_views(&app_h, &win_l, &snapshot, true);
+                sync_chrome_input_from_state(&app_h, &win_l);
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window.show();
+        let _ = window.set_focus();
+        sync_non_linux_layers(app, win);
+        if let Some(snapshot) = app.state::<ShellState>().snapshot_for(win)
+            && matches!(snapshot.active_page, ShellPage::Web)
+        {
+            focus_content_tab(app, win, snapshot.active_tab);
+        }
+    }
+}
+
 fn handle_external_open_on_main(
     app: &AppHandle,
     payload: ExternalOpenPayload,
@@ -19446,10 +19890,8 @@ fn handle_external_open_on_main(
         }
     }
 
-    if opened_any && let Some(window) = app.get_window(&target_win) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+    if opened_any {
+        present_browser_window(app, &target_win);
     }
 
     Ok(())
@@ -20268,9 +20710,8 @@ pub fn run() {
                 .get_window(MAIN_WINDOW_LABEL)
                 .or_else(|| app.windows().into_values().next())
             {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+                let label = window.label().to_string();
+                present_browser_window(app, &label);
             } else {
                 // No open windows remain (process is mid-teardown): release lock and exit cleanly.
                 tauri_plugin_single_instance::destroy(app);
@@ -22709,6 +23150,17 @@ mod tests {
             &inner.snapshot,
             200.0,
             12.0
+        ));
+        // Outer side/bottom rim pixels beside a live webpage must NEVER steal file drops.
+        assert!(!tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            content.x + content.width + 2.0,
+            content.y + 120.0
+        ));
+        assert!(!tab_drag::should_topbar_accept_file_drop(
+            &inner.snapshot,
+            content.x + 120.0,
+            content.y + content.height + 2.0
         ));
 
         // Vertical tab rail: dropping on the left rail accepts, dropping on web pane passes through.

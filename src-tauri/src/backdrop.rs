@@ -21,8 +21,10 @@ use crate::{ShellSnapshot, ShellState};
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(300);
 // Once an initial glass backdrop is rendered, throttle steady-state re-snapshots on
-// continuously animating pages (e.g. CSS/SVG hero loops) to avoid hammering GPU readback.
-const STEADY_RESAMPLE_INTERVAL: Duration = Duration::from_millis(900);
+// continuously animating pages (e.g. CSS/SVG hero loops, Figma, trythocci.app) to avoid
+// hammering GPU readback on the main thread.
+const STEADY_RESAMPLE_INTERVAL: Duration = Duration::from_millis(1200);
+const LOADING_RESAMPLE_INTERVAL: Duration = Duration::from_millis(1600);
 const TOOLBAR_SETTLE: Duration = Duration::from_millis(120);
 const ZOOM_SETTLE: Duration = Duration::from_millis(600);
 const DOWNSAMPLE: f64 = 6.0;
@@ -284,8 +286,11 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
 
     {
         let win_for_draw = win_label.clone();
-        view.connect_draw(move |_, _| {
-            if !BACKDROP_ACTIVE.load(Ordering::Relaxed) || ZOOM_PAUSED.load(Ordering::Relaxed) {
+        view.connect_draw(move |wv, _| {
+            if !BACKDROP_ACTIVE.load(Ordering::Relaxed)
+                || ZOOM_PAUSED.load(Ordering::Relaxed)
+                || wv.is_loading()
+            {
                 return glib::Propagation::Proceed;
             }
             let now = Instant::now();
@@ -295,7 +300,7 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
                     && !coord.dirty
                     && coord.last_target.is_some_and(|t| t.tab_id == id)
                     && coord.last_snapshot_at.is_none_or(|last| {
-                        now.saturating_duration_since(last) >= Duration::from_millis(450)
+                        now.saturating_duration_since(last) >= Duration::from_millis(600)
                     })
                 {
                     coord.dirty = true;
@@ -401,6 +406,16 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 return Some(None);
             };
             if !view.is_drawable() {
+                recompute_active_flag(&map);
+                return Some(None);
+            }
+            // Defer heavy GPU->CPU surface readback while a page is actively loading
+            // so heavy apps (Figma, WebGL, SPA hero animations) don't stall on load.
+            if view.is_loading()
+                && coord.last_snapshot_at.is_some_and(|last| {
+                    now.saturating_duration_since(last) < LOADING_RESAMPLE_INTERVAL
+                })
+            {
                 recompute_active_flag(&map);
                 return Some(None);
             }

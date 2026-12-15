@@ -38,12 +38,41 @@ pub fn should_topbar_accept_file_drop(snapshot: &crate::ShellSnapshot, x: f64, y
     if snapshot.active_overlay.is_some() || snapshot.tab_ui.is_some() {
         return true;
     }
-    for (_tab_id, rect) in snapshot.visible_web_tabs() {
+    let visible_web = snapshot.visible_web_tabs();
+    if visible_web.is_empty() {
+        return true;
+    }
+    let mut min_web_y = f64::INFINITY;
+    let mut min_web_x = f64::INFINITY;
+    for (_tab_id, rect) in &visible_web {
+        min_web_y = min_web_y.min(rect.y);
+        min_web_x = min_web_x.min(rect.x);
         if x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height {
             return false;
         }
     }
-    true
+    // Accept drops only inside the actual top chrome strip or vertical tab rail (or an
+    // internal split-view pane), never on outer border/rim pixels beside a live webpage.
+    if y < min_web_y {
+        return true;
+    }
+    if snapshot.preferences.vertical_tabs && x < min_web_x {
+        return true;
+    }
+    if let Some(split) = snapshot.visible_split() {
+        let (left, right) = split.bounds(snapshot.content_rect);
+        for (id, pane) in [(split.left, left), (split.right, right)] {
+            if x >= pane.x
+                && x <= pane.x + pane.width
+                && y >= pane.y
+                && y <= pane.y + pane.height
+                && !visible_web.iter().any(|(web_id, _)| *web_id == id)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Parses an RFC 2483 `text/uri-list` payload (or newline-separated local paths) into
@@ -257,7 +286,8 @@ pub mod linux {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
     use std::f64::consts::FRAC_PI_2;
-    use std::path::PathBuf;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::process;
 
     use base64::Engine;
@@ -266,6 +296,7 @@ pub mod linux {
     use glib::object::{ObjectExt, ObjectType};
     use gtk::cairo::{Context, Extend, Filter, Format, ImageSurface, Surface};
     use gtk::prelude::{DragContextExtManual, WidgetExt, WidgetExtManual};
+    use serde::Serialize;
     use tauri::{AppHandle, Emitter, Manager};
     use url::Url;
     use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
@@ -320,6 +351,258 @@ pub mod linux {
             RefCell::new(HashMap::new());
         static FILE_DROP_PREVIEWS: RefCell<HashMap<String, bool>> =
             RefCell::new(HashMap::new());
+        static PENDING_TOPBAR_FILE_DROPS: RefCell<HashMap<String, std::time::Instant>> =
+            RefCell::new(HashMap::new());
+        static PENDING_CONTENT_FILE_DROPS: RefCell<HashMap<usize, (std::time::Instant, i32, i32)>> =
+            RefCell::new(HashMap::new());
+        static HOVERED_CONTENT_FILE_DROPS: RefCell<HashMap<usize, (std::time::Instant, Vec<PathBuf>)>> =
+            RefCell::new(HashMap::new());
+        static TOPBAR_DND_PASSTHROUGH: RefCell<HashMap<String, (std::time::Instant, bool)>> =
+            RefCell::new(HashMap::new());
+        static PENDING_DROP_BRIDGE_VIEWS: RefCell<HashMap<u64, glib::WeakRef<webkit2gtk::WebView>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    static NEXT_DROP_BRIDGE_TOKEN: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+
+    const MAX_DROP_UPLOAD_FILE_BYTES: u64 = 48 * 1024 * 1024;
+
+    fn guess_mime_type(path: &Path) -> &'static str {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("pdf") => "application/pdf",
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            Some("svg") => "image/svg+xml",
+            Some("bmp") => "image/bmp",
+            Some("ico") => "image/x-icon",
+            Some("mp4") => "video/mp4",
+            Some("webm") => "video/webm",
+            Some("mp3") => "audio/mpeg",
+            Some("wav") => "audio/wav",
+            Some("ogg") => "audio/ogg",
+            Some("txt" | "log") => "text/plain",
+            Some("md") => "text/markdown",
+            Some("html" | "htm") => "text/html",
+            Some("css") => "text/css",
+            Some("js" | "mjs") => "text/javascript",
+            Some("json") => "application/json",
+            Some("csv") => "text/csv",
+            Some("xml") => "application/xml",
+            Some("zip") => "application/zip",
+            Some("gz") => "application/gzip",
+            Some("docx") => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            }
+            Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            Some("pptx") => {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            }
+            _ => "application/octet-stream",
+        }
+    }
+
+    fn dispatch_linux_file_drop_bridge(
+        app: &AppHandle,
+        win: &str,
+        content_wv: &webkit2gtk::WebView,
+        x: i32,
+        y: i32,
+        paths: Vec<PathBuf>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let app_h = app.clone();
+        let win_l = win.to_string();
+        let token = NEXT_DROP_BRIDGE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PENDING_DROP_BRIDGE_VIEWS.with(|cell| {
+            cell.borrow_mut().insert(token, content_wv.downgrade());
+        });
+        let paths_for_fallback = paths.clone();
+        std::thread::spawn(move || {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct DropFileJs {
+                name: String,
+                r#type: &'static str,
+                last_modified: u64,
+                b64: String,
+            }
+
+            let mut encoded = Vec::new();
+            for path in paths.into_iter().take(MAX_DROPPED_FILES) {
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > MAX_DROP_UPLOAD_FILE_BYTES {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let last_modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                encoded.push(DropFileJs {
+                    name,
+                    r#type: guess_mime_type(&path),
+                    last_modified,
+                    b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                });
+            }
+            let payload_json = if encoded.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&encoded).ok()
+            };
+            let app_main = app_h.clone();
+            let _ = app_h.run_on_main_thread(move || {
+                let wv_weak =
+                    PENDING_DROP_BRIDGE_VIEWS.with(|cell| cell.borrow_mut().remove(&token));
+                let (Some(wv_weak), Some(payload_json)) = (wv_weak, payload_json) else {
+                    return;
+                };
+                let js = format!(
+                    "(function(){{ return typeof window.__nimbleDeliverDroppedFiles === 'function' ? window.__nimbleDeliverDroppedFiles({x}, {y}, {payload_json}) : 'missing'; }})()"
+                );
+                // Wait a brief beat so WebKitGTK's native `drop` event runs first (if native
+                // `dataTransfer.files` already worked, the JS bridge detects it and is a no-op).
+                glib::timeout_add_local_once(std::time::Duration::from_millis(35), move || {
+                    let Some(wv) = wv_weak.upgrade() else {
+                        return;
+                    };
+                    let app_cb = app_main.clone();
+                    let win_cb = win_l.clone();
+                    let fallback_paths = paths_for_fallback.clone();
+                    wv.evaluate_javascript(
+                        &js,
+                        None,
+                        None,
+                        None::<&gio::Cancellable>,
+                        move |res| {
+                            if let Ok(val) = res
+                                && val.to_string().trim() == "unhandled"
+                            {
+                                let _ = crate::open_dropped_local_files(
+                                    &app_cb,
+                                    &win_cb,
+                                    fallback_paths,
+                                );
+                            }
+                        },
+                    );
+                });
+            });
+        });
+    }
+
+    /// Temporarily shrinks `topbar_wv` out of the live webpage area during an active external
+    /// OS drag (e.g. dragging files from Nautilus/Dolphin into Google Drive, Gemini, or ChatGPT).
+    /// GTK3's `gtk_drag_find_widget()` tests widget allocations rather than `input_shape_combine_region`,
+    /// so a full-viewport `topbar_wv` layered above `content_host` would otherwise intercept all
+    /// `drag-motion`/`drag-drop` events before `content_wv` ever sees them.
+    fn begin_topbar_dnd_passthrough(
+        app: &AppHandle,
+        win: &str,
+        topbar_widget: &gtk::Widget,
+        snap: &crate::ShellSnapshot,
+    ) {
+        let now = std::time::Instant::now();
+        let newly_entered = TOPBAR_DND_PASSTHROUGH.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let was_active = map.contains_key(win);
+            let inside_content = map.get(win).is_some_and(|(_, active)| *active);
+            map.insert(win.to_string(), (now, inside_content));
+            !was_active
+        });
+
+        let vw = snap.viewport.width.round().max(1.0) as i32;
+        let visible_web = snap.visible_web_tabs();
+        let min_web_y = visible_web
+            .iter()
+            .map(|(_, r)| r.y)
+            .fold(f64::INFINITY, f64::min);
+        let strip_h = if min_web_y.is_finite() && min_web_y >= 1.0 {
+            min_web_y.floor() as i32
+        } else {
+            1
+        };
+        topbar_widget.set_size_request(vw, strip_h);
+        topbar_widget.queue_resize();
+
+        if newly_entered {
+            let app_w = app.clone();
+            let win_w = win.to_string();
+            glib::timeout_add_local(std::time::Duration::from_millis(240), move || {
+                // Never expire while the user is actively holding/hovering a drag inside
+                // `content_wv` (even if motionless for several seconds while aiming at a folder).
+                // Only expire if the drag left `content_wv` (or never entered it) for >= 400ms.
+                let should_restore =
+                    TOPBAR_DND_PASSTHROUGH.with(|cell| match cell.borrow().get(&win_w) {
+                        None => false,
+                        Some((ts, inside_content)) => {
+                            !*inside_content
+                                && ts.elapsed() >= std::time::Duration::from_millis(400)
+                        }
+                    });
+                let still_tracked =
+                    TOPBAR_DND_PASSTHROUGH.with(|cell| cell.borrow().contains_key(&win_w));
+                if !still_tracked {
+                    glib::ControlFlow::Break
+                } else if should_restore {
+                    restore_topbar_dnd_passthrough(&app_w, &win_w);
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        }
+    }
+
+    fn set_content_dnd_active(win: &str, active: bool) {
+        TOPBAR_DND_PASSTHROUGH.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(entry) = map.get_mut(win) {
+                entry.0 = std::time::Instant::now();
+                entry.1 = active;
+            }
+        });
+    }
+
+    fn restore_topbar_dnd_passthrough(app: &AppHandle, win: &str) {
+        let was_active =
+            TOPBAR_DND_PASSTHROUGH.with(|cell| cell.borrow_mut().remove(win).is_some());
+        if !was_active {
+            return;
+        }
+        let Some(snap) = app.state::<ShellState>().snapshot_for(win) else {
+            return;
+        };
+        let vw = snap.viewport.width.round().max(1.0) as i32;
+        let vh = snap.viewport.height.round().max(1.0) as i32;
+        TOPBAR_WIDGETS.with(|cell| {
+            if let Some(widget) = cell.borrow().get(win) {
+                widget.set_size_request(vw, vh);
+                widget.queue_resize();
+            }
+        });
+        crate::sync_chrome_input_from_state(app, win);
     }
 
     pub fn detach_window(win: &str) {
@@ -336,6 +619,12 @@ pub mod linux {
             m.borrow_mut().remove(win);
         });
         FILE_DROP_PREVIEWS.with(|m| {
+            m.borrow_mut().remove(win);
+        });
+        PENDING_TOPBAR_FILE_DROPS.with(|m| {
+            m.borrow_mut().remove(win);
+        });
+        TOPBAR_DND_PASSTHROUGH.with(|m| {
             m.borrow_mut().remove(win);
         });
     }
@@ -977,7 +1266,7 @@ pub mod linux {
         {
             let app_h = app.clone();
             let w = win_label.clone();
-            topbar_widget.connect_drag_motion(move |_widget, ctx, x, y, time| {
+            topbar_widget.connect_drag_motion(move |widget, ctx, x, y, time| {
                 if context_has_nimble_tab(ctx) {
                     emit_file_drop_preview(&app_h, &w, false);
                     let is_source_window = ACTIVE_DRAG.with(|cell| {
@@ -1004,30 +1293,48 @@ pub mod linux {
                             emit_tear_preview(&app_h, &w, Some((side, has_peer)));
                         }
                         ctx.drag_status(gdk::DragAction::empty(), time);
+                        widget.stop_signal_emission_by_name("drag-motion");
                         return true;
                     }
                     emit_tear_preview(&app_h, &w, None);
                     ctx.drag_status(gdk::DragAction::MOVE, time);
                     let insert_index = drop_index(&app_h, &w, x, y, true);
                     emit_drop_target(&app_h, &w, true, Some(insert_index));
+                    widget.stop_signal_emission_by_name("drag-motion");
                     return true;
                 }
+                let snap_opt = app_h.state::<ShellState>().snapshot_for(&w);
+                let over_topbar_dropzone = snap_opt.as_ref().is_none_or(|snap| {
+                    super::should_topbar_accept_file_drop(snap, f64::from(x), f64::from(y))
+                });
                 if context_has_uri_list(ctx) {
+                    PENDING_TOPBAR_FILE_DROPS.with(|cell| {
+                        cell.borrow_mut().remove(&w);
+                    });
                     emit_drop_target(&app_h, &w, false, None);
                     emit_tear_preview(&app_h, &w, None);
-                    let accept = app_h
-                        .state::<ShellState>()
-                        .snapshot_for(&w)
-                        .is_none_or(|snap| {
-                            super::should_topbar_accept_file_drop(&snap, f64::from(x), f64::from(y))
-                        });
-                    if !accept {
+                    if !over_topbar_dropzone {
                         emit_file_drop_preview(&app_h, &w, false);
+                        if let Some(ref snap) = snap_opt {
+                            begin_topbar_dnd_passthrough(&app_h, &w, widget, snap);
+                        }
+                        // Stop WebKitWebViewBase's default drag-motion handler on `topbar_wv`
+                        // so it neither calls `gtk_drag_get_data` during hover nor steals the
+                        // drag from the live webpage `content_wv` layered underneath.
+                        widget.stop_signal_emission_by_name("drag-motion");
                         return false;
                     }
                     emit_file_drop_preview(&app_h, &w, true);
                     ctx.drag_status(gdk::DragAction::COPY, time);
+                    // Prevent WebKitWebViewBase from calling `gtk_drag_get_data` on hover.
+                    widget.stop_signal_emission_by_name("drag-motion");
                     return true;
+                }
+                if !over_topbar_dropzone {
+                    if let Some(ref snap) = snap_opt {
+                        begin_topbar_dnd_passthrough(&app_h, &w, widget, snap);
+                    }
+                    widget.stop_signal_emission_by_name("drag-motion");
                 }
                 false
             });
@@ -1056,21 +1363,33 @@ pub mod linux {
                         return false;
                     }
                     widget.drag_get_data(ctx, &nimble_tab_atom(), time);
+                    widget.stop_signal_emission_by_name("drag-drop");
                     return true;
                 }
-                if context_has_uri_list(ctx) {
-                    let accept = app_h
+                let over_topbar_dropzone =
+                    app_h
                         .state::<ShellState>()
                         .snapshot_for(&w)
                         .is_none_or(|snap| {
                             super::should_topbar_accept_file_drop(&snap, f64::from(x), f64::from(y))
                         });
-                    if !accept {
+                if context_has_uri_list(ctx) {
+                    if !over_topbar_dropzone {
                         emit_file_drop_preview(&app_h, &w, false);
+                        // Pass the drop cleanly through `topbar_wv` to `content_wv` underneath.
+                        widget.stop_signal_emission_by_name("drag-drop");
                         return false;
                     }
+                    PENDING_TOPBAR_FILE_DROPS.with(|cell| {
+                        cell.borrow_mut()
+                            .insert(w.clone(), std::time::Instant::now());
+                    });
                     widget.drag_get_data(ctx, &uri_list_atom(), time);
+                    widget.stop_signal_emission_by_name("drag-drop");
                     return true;
+                }
+                if !over_topbar_dropzone {
+                    widget.stop_signal_emission_by_name("drag-drop");
                 }
                 false
             });
@@ -1088,9 +1407,26 @@ pub mod linux {
                     }
                     if selection.target() == uri_list_atom() {
                         emit_file_drop_preview(&app_h, &w, false);
-                        let paths = extract_selection_file_paths(selection);
-                        let opened = crate::open_dropped_local_files(&app_h, &w, paths);
-                        ctx.drag_finish(opened > 0, false, time);
+                        let was_real_drop = PENDING_TOPBAR_FILE_DROPS.with(|cell| {
+                            cell.borrow_mut()
+                                .remove(&w)
+                                .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(2))
+                        });
+                        let over_topbar_dropzone = app_h
+                            .state::<ShellState>()
+                            .snapshot_for(&w)
+                            .is_none_or(|snap| {
+                                super::should_topbar_accept_file_drop(
+                                    &snap,
+                                    f64::from(x),
+                                    f64::from(y),
+                                )
+                            });
+                        if was_real_drop && over_topbar_dropzone {
+                            let paths = extract_selection_file_paths(selection);
+                            let opened = crate::open_dropped_local_files(&app_h, &w, paths);
+                            ctx.drag_finish(opened > 0, false, time);
+                        }
                         widget.stop_signal_emission_by_name("drag-data-received");
                     }
                 },
@@ -1194,6 +1530,7 @@ pub mod linux {
             let w = win_label.clone();
             content_wv.connect_drag_motion(move |_widget, ctx, x, _y, time| {
                 if !context_has_nimble_tab(ctx) {
+                    set_content_dnd_active(&w, true);
                     return false;
                 }
                 let is_source_window = ACTIVE_DRAG.with(|cell| {
@@ -1234,13 +1571,43 @@ pub mod linux {
             let w = win_label.clone();
             content_wv.connect_drag_leave(move |_widget, _ctx, _time| {
                 emit_drop_target(&app_h, &w, false, None);
+                set_content_dnd_active(&w, false);
             });
         }
 
         {
+            let app_h = app.clone();
             let w = win_label.clone();
-            content_wv.connect_drag_drop(move |widget, ctx, _x, _y, time| {
+            content_wv.connect_drag_drop(move |widget, ctx, x, y, time| {
                 if !context_has_nimble_tab(ctx) {
+                    set_content_dnd_active(&w, false);
+                    if context_has_uri_list(ctx) {
+                        let view_ptr = widget.as_ptr() as usize;
+                        let hovered_paths = HOVERED_CONTENT_FILE_DROPS.with(|cell| {
+                            let mut map = cell.borrow_mut();
+                            map.retain(|_, (ts, _)| {
+                                ts.elapsed() < std::time::Duration::from_secs(30)
+                            });
+                            map.remove(&view_ptr).map(|(_, p)| p)
+                        });
+                        if let Some(paths) = hovered_paths {
+                            crate::record_pending_local_file_drop(view_ptr, paths.clone());
+                            dispatch_linux_file_drop_bridge(&app_h, &w, widget, x, y, paths);
+                        } else {
+                            PENDING_CONTENT_FILE_DROPS.with(|cell| {
+                                cell.borrow_mut()
+                                    .insert(view_ptr, (std::time::Instant::now(), x, y));
+                            });
+                        }
+                    }
+                    let app_r = app_h.clone();
+                    let win_r = w.clone();
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(140),
+                        move || {
+                            restore_topbar_dnd_passthrough(&app_r, &win_r);
+                        },
+                    );
                     return false;
                 }
                 let is_source_window = ACTIVE_DRAG.with(|cell| {
@@ -1267,11 +1634,32 @@ pub mod linux {
                         return;
                     }
                     if selection.target() == uri_list_atom() {
-                        // Record the user-dropped local paths without intercepting WebKit's native
-                        // drag handling so webpage upload dropzones still receive the files first.
                         let paths = extract_selection_file_paths(selection);
-                        if !paths.is_empty() {
-                            crate::record_pending_local_file_drop(widget.as_ptr() as usize, paths);
+                        if paths.is_empty() {
+                            return;
+                        }
+                        let view_ptr = widget.as_ptr() as usize;
+                        let pending_drop = PENDING_CONTENT_FILE_DROPS.with(|cell| {
+                            let mut map = cell.borrow_mut();
+                            map.retain(|_, (ts, _, _)| {
+                                ts.elapsed() < std::time::Duration::from_secs(3)
+                            });
+                            map.remove(&view_ptr)
+                        });
+                        if let Some((_, dx, dy)) = pending_drop {
+                            crate::record_pending_local_file_drop(view_ptr, paths.clone());
+                            dispatch_linux_file_drop_bridge(&app_h, &w, widget, dx, dy, paths);
+                        } else {
+                            // On Wayland/GTK3, WebKitGTK queries `text/uri-list` during hover
+                            // `drag-motion` before `drag-drop`. Cache the paths so `drag-drop`
+                            // has them immediately when the user releases the mouse.
+                            HOVERED_CONTENT_FILE_DROPS.with(|cell| {
+                                let mut map = cell.borrow_mut();
+                                map.retain(|_, (ts, _)| {
+                                    ts.elapsed() < std::time::Duration::from_secs(30)
+                                });
+                                map.insert(view_ptr, (std::time::Instant::now(), paths));
+                            });
                         }
                     }
                 },

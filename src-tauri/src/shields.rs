@@ -1506,10 +1506,17 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
 
   function isClickTrapOverlay(el) {
     if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
+    if (document.readyState === 'loading') return false;
     const tag = el.tagName;
     if (tag !== 'A' && tag !== 'DIV' && tag !== 'INS' && tag !== 'IFRAME') return false;
+    // Fast-path: real click-trap DIV/INS overlays are injected directly under body/html.
+    // Never force getComputedStyle/getBoundingClientRect on deep app DOM nodes (e.g. Figma, React SPAs).
+    if (tag === 'DIV' || tag === 'INS') {
+      const parent = el.parentElement;
+      if (parent !== document.body && parent !== document.documentElement) return false;
+    }
     // Fast-path: never touch real modals, dialogs, media players, or elements with visible text.
-    if (el.getAttribute && (el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true')) return false;
+    if (el.getAttribute && (el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true' || el.getAttribute('role') === 'application')) return false;
     if (tag !== 'IFRAME' && el.children && el.children.length > 0 && tag !== 'A') return false;
     if (tag !== 'IFRAME' && el.textContent && el.textContent.trim().length > 0) return false;
 
@@ -1578,8 +1585,9 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
 
   // Proactively strip invisible full-screen click-traps on hover so the very first click reaches the site.
   window.addEventListener('pointermove', function(ev) {
+    if (document.readyState === 'loading') return;
     const now = Date.now();
-    if (now - lastHoverSweepAt < 350) return;
+    if (now - lastHoverSweepAt < 500) return;
     lastHoverSweepAt = now;
     const el = ev && ev.target;
     if (el && el.nodeType === 1) {

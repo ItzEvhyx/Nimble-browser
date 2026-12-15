@@ -151,6 +151,83 @@ pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
         .map_err(|err| format!("failed to copy image to clipboard: {err}"))
 }
 
+/// Opens an external protocol URI (e.g. `codex://connector/...`, `antigravity://...`,
+/// `vscode://...`, `mailto:...`) with the OS default handler without invoking a shell that
+/// would mangle `&` or `?` OAuth query parameters.
+pub fn open_uri_with_os(uri: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(uri).encode_wide().chain(Some(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("failed to open external URI (ShellExecuteW={rc})"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(uri)
+            .spawn()
+            .map_err(|err| format!("failed to open URI: {err}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        use std::process::Stdio;
+        // Strip Nimble's WebKit process-name LD_PRELOAD shim before launching external desktop apps.
+        let gio_attempt = Command::new("gio")
+            .env_remove("LD_PRELOAD")
+            .arg("open")
+            .arg(uri)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if gio_attempt.is_ok() {
+            return Ok(());
+        }
+        Command::new("xdg-open")
+            .env_remove("LD_PRELOAD")
+            .arg(uri)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("failed to open URI: {err}"))?;
+        Ok(())
+    }
+}
+
 /// Opens a local file or folder with the OS default handler.
 pub fn open_path_with_os(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]

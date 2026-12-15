@@ -1175,6 +1175,10 @@ pub mod windows {
                         {
                             return Ok(());
                         }
+                        // Fast-path skip COM Request/Uri calls entirely when Shields is off for this tab.
+                        if !crate::is_windows_shields_enabled_fast(tab_id) {
+                            return Ok(());
+                        }
                         let Ok(request) = args.Request() else {
                             return Ok(());
                         };

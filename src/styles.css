@@ -1562,12 +1562,25 @@ body[data-internal-page="true"] :is(.floating-glass, .sidebar-drawer, .popup-pan
   max-height: min(22rem, calc(100vh - var(--toolbar-top) - var(--toolbar-button-size) - 18px));
   overflow-y: auto;
   overscroll-behavior: contain;
-  z-index: 2;
+  z-index: 80;
   padding: 5px;
   border: 1px solid var(--glass-border);
   border-radius: 17px;
   color: var(--text-primary);
   box-shadow: var(--glass-panel-shadow);
+}
+
+/* Keep the omnibox suggestion dropdown floating above all chrome rows, tab bars,
+   and window controls across every layout preset (especially Centered layout where
+   the tab bar sits below .top-row at z-index: 11). */
+body[data-suggestions-open="true"] .top-row,
+.top-row:has(#address-suggestions:not([hidden])) {
+  z-index: 80 !important;
+}
+
+body[data-suggestions-open="true"] .omnibox,
+.omnibox:has(#address-suggestions:not([hidden])) {
+  z-index: 80;
 }
 
 .address-suggestion {
@@ -8666,6 +8679,12 @@ body[data-fullscreen="true"] .tab-bar,
 body[data-fullscreen="true"] .chrome-tray,
 body[data-fullscreen="true"] .canvas-rim {
   display: none !important;
+}
+
+/* Suppress docked-to-fullscreen toolbar/scrim transition flashes when toggling Alt+F / F11 */
+body[data-fullscreen="true"] .top-row[data-phase="closed"],
+body[data-fullscreen="true"] .tools-scrim[data-phase="closed"] {
+  transition: none !important;
 }
 
 .tab-ended-stage {

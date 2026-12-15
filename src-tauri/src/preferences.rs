@@ -267,6 +267,8 @@ pub fn default_browser_shortcut(action: &str) -> Option<&'static str> {
         "new-private-window" => Some("Ctrl+Shift+N"),
         "toggle-fullscreen" => Some("F11"),
         "focus-address-bar" => Some("Ctrl+L"),
+        "navigate-back" => Some("Ctrl+ArrowLeft"),
+        "navigate-forward" => Some("Ctrl+ArrowRight"),
         "reload" => Some("Ctrl+R"),
         "hard-reload" => Some("Ctrl+Shift+R"),
         "find-in-page" => Some("Ctrl+F"),
