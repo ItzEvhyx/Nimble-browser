@@ -807,7 +807,7 @@ function syncChromeInput(force = false): void {
 
 const toolsController = new DrawerController({
   prefersReducedMotion: () => reducedMotionQuery.matches,
-  closeDurationMs: 180,
+  closeDurationMs: 140,
   onPhaseChange: (phase, reducedMotion) => {
     if (phase !== "closed") {
       topRowEl.hidden = false;
@@ -884,12 +884,16 @@ async function runTabAction(action: TabAction): Promise<void> {
     return;
   }
 
+  const previousId = pendingTabSelection?.id ?? latestSnapshot?.activeTab;
   pendingTabSelection = action;
   try {
-    for (const [id, item] of tabItems) {
+    // Only touch the two changed tabs on pointerdown. Leave the content swap to the compositor.
+    for (const id of [previousId, action.id]) {
+      const item = id === undefined ? undefined : tabItems.get(id);
+      if (!item) continue;
       const active = id === action.id;
       item.classList.toggle("is-active", active);
-      item.querySelector(".tab-select")?.setAttribute("aria-current", active ? "page" : "false");
+      tabItemRefs.get(item)?.select.setAttribute("aria-current", active ? "page" : "false");
     }
     const state = await invoke<ShellSnapshot>("tab_action", { action });
     if (pendingTabSelection === action) pendingTabSelection = null;
@@ -945,39 +949,6 @@ function setTabIcon(iconEl: SVGSVGElement, pageKind: TabPageKind): void {
     iconEl.innerHTML =
       '<path fill-rule="evenodd" d="M5.2 4h13.6A3.2 3.2 0 0 1 22 7.2v9.6a3.2 3.2 0 0 1-3.2 3.2H5.2A3.2 3.2 0 0 1 2 16.8V7.2A3.2 3.2 0 0 1 5.2 4Zm0 5.6v7.2c0 .44.36.8.8.8h12c.44 0 .8-.36.8-.8V9.6H5.2Z"/>';
   }
-}
-
-const tabSpinUntil = new Map<number, number>();
-const tabSpinTimers = new Map<number, number>();
-const MIN_TAB_SPIN_MS = 340;
-
-function markTabSpinning(tabId: number): void {
-  const until = performance.now() + MIN_TAB_SPIN_MS;
-  tabSpinUntil.set(tabId, until);
-  const existing = tabSpinTimers.get(tabId);
-  if (existing !== undefined) window.clearTimeout(existing);
-  tabSpinTimers.set(
-    tabId,
-    window.setTimeout(() => {
-      tabSpinTimers.delete(tabId);
-      tabSpinUntil.delete(tabId);
-      if (latestSnapshot) renderTabs(latestSnapshot);
-    }, MIN_TAB_SPIN_MS + 20)
-  );
-}
-
-function clearTabSpinning(tabId: number): void {
-  const existing = tabSpinTimers.get(tabId);
-  if (existing !== undefined) window.clearTimeout(existing);
-  tabSpinTimers.delete(tabId);
-  tabSpinUntil.delete(tabId);
-}
-
-function isTabVisuallyLoading(tab: BrowserTab): boolean {
-  if (tab.pageKind !== "web") return false;
-  if (tab.isLoading) return true;
-  const until = tabSpinUntil.get(tab.id);
-  return until !== undefined && performance.now() < until;
 }
 
 function applyTabFaviconOrFallback(
@@ -1370,10 +1341,7 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
     }
 
     const active = tab.id === displayedActiveTab;
-    if (tab.isLoading && tab.pageKind === "web") {
-      markTabSpinning(tab.id);
-    }
-    const loading = isTabVisuallyLoading(tab);
+    const loading = tab.pageKind === "web" && tab.isLoading;
     item.classList.toggle("is-active", active);
     item.classList.toggle("is-loading", loading);
     item.classList.toggle("is-unloaded", tab.isUnloaded);
@@ -1449,7 +1417,7 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
             { maxWidth: `${Math.max(39, targetRect.width)}px`, minWidth: `${Math.min(132, targetRect.width)}px`, flexBasis: `${Math.max(39, targetRect.width)}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
           ];
       const anim = item.animate(keyframes, {
-        duration: 210,
+        duration: 155,
         easing: "cubic-bezier(0.22, 1, 0.36, 1)",
       });
       const cleanup = () => {
@@ -1474,22 +1442,20 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
             { transform: `translate3d(${dx}px, ${dy}px, 0)` },
             { transform: "translate3d(0, 0, 0)" },
           ],
-          { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          { duration: 145, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
         );
       }
     }
   }
   hasRenderedTabs = true;
 
-  if (activeChanged || activeWasNewlyCreated) {
-    if (activeTabEl) {
-      scrollTabIntoView(activeTabEl, false);
-      requestAnimationFrame(() => {
-        if (activeTabEl.isConnected) {
-          scrollTabIntoView(activeTabEl, false);
-        }
-      });
-    }
+  if (activeTabEl && (activeChanged || activeWasNewlyCreated)) {
+    // Measure once after the DOM changes. Rapid switches can supersede this frame.
+    requestAnimationFrame(() => {
+      if ((pendingTabSelection?.id ?? latestSnapshot?.activeTab) === state.activeTab) {
+        scrollTabIntoView(activeTabEl, false);
+      }
+    });
   }
 }
 
@@ -4168,8 +4134,15 @@ function renderCloseConfirmDialog(prompt: import("./types").CloseWindowPrompt | 
 
   if (!wasOpen) {
     closeConfirmDialog.showModal();
-    closeConfirmCancelBtn.focus({ preventScroll: true });
+    closeConfirmOkBtn.focus({ preventScroll: true });
     return true;
+  }
+  if (
+    document.activeElement !== closeConfirmCancelBtn &&
+    document.activeElement !== closeConfirmOkBtn &&
+    document.activeElement !== closeConfirmDontAsk
+  ) {
+    closeConfirmOkBtn.focus({ preventScroll: true });
   }
   return false;
 }
@@ -5148,8 +5121,14 @@ async function init(): Promise<void> {
   await currentWebview.listen<ShellSnapshot>("shell:state", (event) => {
     const payload = event.payload;
     if (!payload) return;
-    if (latestSnapshot && payload.revision < latestSnapshot.revision) return;
+    if (latestSnapshot && payload.revision <= latestSnapshot.revision) return;
+    if (queuedShellState && payload.revision < queuedShellState.revision) return;
     queuedShellState = payload;
+    // Keyboard/native switches should paint the new highlight with the new view.
+    if (latestSnapshot && payload.activeTab !== latestSnapshot.activeTab) {
+      flushPendingShellState();
+      return;
+    }
     if (shellStateRaf === 0) {
       shellStateRaf = window.requestAnimationFrame(flushPendingShellState);
     }
@@ -5490,12 +5469,36 @@ async function init(): Promise<void> {
     void submitCloseConfirmResponse(true);
   });
   closeConfirmDialog.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const button = event.key === "ArrowLeft" ? closeConfirmCancelBtn : closeConfirmOkBtn;
-    if (button.disabled) return;
-    event.preventDefault();
-    button.focus({ preventScroll: true });
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const button = event.key === "ArrowLeft" ? closeConfirmCancelBtn : closeConfirmOkBtn;
+      if (button.disabled) return;
+      event.preventDefault();
+      button.focus({ preventScroll: true });
+      return;
+    }
+    if (
+      event.key === "Enter" &&
+      !pendingLayoutRestartConfirm &&
+      document.activeElement !== closeConfirmCancelBtn &&
+      document.activeElement !== closeConfirmOkBtn &&
+      !closeConfirmOkBtn.disabled
+    ) {
+      event.preventDefault();
+      void submitCloseConfirmResponse(true);
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (
+      closeConfirmDialog.open &&
+      !pendingLayoutRestartConfirm &&
+      document.activeElement !== closeConfirmCancelBtn &&
+      document.activeElement !== closeConfirmOkBtn &&
+      document.activeElement !== closeConfirmDontAsk &&
+      !closeConfirmOkBtn.disabled
+    ) {
+      closeConfirmOkBtn.focus({ preventScroll: true });
+    }
   });
   closeConfirmDialog.addEventListener("click", (event) => {
     if (isBackdropClick(closeConfirmDialog, event)) {
@@ -5792,14 +5795,6 @@ async function init(): Promise<void> {
   });
 
   reloadBtn.addEventListener("click", async (event) => {
-    if (latestSnapshot && latestSnapshot.activePage.kind === "web") {
-      if (latestSnapshot.navigation.isLoading && !event.shiftKey) {
-        clearTabSpinning(latestSnapshot.activeTab);
-      } else {
-        markTabSpinning(latestSnapshot.activeTab);
-        renderTabs(latestSnapshot);
-      }
-    }
     const next = event.shiftKey
       ? await invoke<ShellSnapshot>("reload_tab", { tabId: null, bypassCache: true })
       : await invoke<ShellSnapshot>("reload_or_stop");

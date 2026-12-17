@@ -15,8 +15,8 @@ fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
     {
         // Configure WebView2's shared Chromium environment before Tauri initializes any WebView:
-        // cap renderer process sprawl by host RAM and disable in-RAM BackForwardCache to mirror
-        // Linux's bounded WebProcess pool and page-cache memory budget.
+        // cap renderer process sprawl by host RAM (mirroring Linux's bounded WebProcess pool)
+        // while keeping BackForwardCache enabled for instant history navigation.
         // SAFETY: Called at process start before any threads are spawned.
         if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
             let total_ram_mib =
@@ -31,6 +31,21 @@ fn main() -> ExitCode {
                     "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
                     nimble_lib::platform::default_windows_webview2_browser_args(effective_mib),
                 );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // Let JavaScriptCore age out cold startup code earlier on 8 GiB-or-smaller Macs,
+        // mirroring Linux's WebKit tuning while keeping JIT compilation and normal GC intact.
+        // SAFETY: Called at process start before any threads are spawned.
+        let ram = nimble_lib::task_manager::read_system_total_memory_bytes();
+        if nimble_lib::platform::should_enable_jsc_eager_code_jettison(ram)
+            && std::env::var_os("JSC_useEagerCodeBlockJettisonTiming").is_none()
+        {
+            unsafe {
+                std::env::set_var("JSC_useEagerCodeBlockJettisonTiming", "true");
             }
         }
     }
@@ -52,6 +67,15 @@ fn main() -> ExitCode {
         unsafe {
             if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
                 std::env::set_var("MALLOC_ARENA_MAX", "2");
+            }
+            // Let JavaScriptCore age out cold startup code earlier on small
+            // machines. Keep JIT compilation and normal GC scheduling intact.
+            // This WebKit port option is inherited by the web processes.
+            let ram = nimble_lib::task_manager::read_system_total_memory_bytes();
+            if nimble_lib::platform::should_enable_jsc_eager_code_jettison(ram)
+                && std::env::var_os("JSC_useEagerCodeBlockJettisonTiming").is_none()
+            {
+                std::env::set_var("JSC_useEagerCodeBlockJettisonTiming", "true");
             }
             if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
                 std::env::set_var(

@@ -1481,6 +1481,76 @@ pub mod macos {
         let _ = webview.eval(build_media_mute_js(muted));
     }
 
+    /// Queries whether a `WKWebView` tab is currently playing audio (used by the tab
+    /// sleeper and Task Manager so active media tabs are never unloaded on macOS).
+    pub fn is_playing_audio(webview: &Webview) -> bool {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if webview
+            .with_webview(move |platform| unsafe {
+                let ptr = platform.inner().cast::<WKWebView>();
+                let playing = ptr.as_ref().is_some_and(|wk| {
+                    if wk.respondsToSelector(sel!(_isPlayingAudio)) {
+                        objc2::msg_send![wk, _isPlayingAudio]
+                    } else {
+                        false
+                    }
+                });
+                let _ = tx.send(playing);
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv_timeout(std::time::Duration::from_millis(120))
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when AppKit reports that no part of `window` is visible on any
+    /// display or Mission Control Space (`NSWindowOcclusionStateVisible` is clear).
+    /// Split/side-by-side windows and windows on secondary monitors return `false`.
+    pub fn is_window_occluded(app: &AppHandle, win_label: &str) -> bool {
+        fn check_on_main(app: &AppHandle, win_label: &str) -> bool {
+            let Some(window) = app.get_window(win_label) else {
+                return false;
+            };
+            let Ok(raw) = window.ns_window() else {
+                return false;
+            };
+            if raw.is_null() {
+                return false;
+            }
+            unsafe {
+                let ptr = raw.cast::<objc2_app_kit::NSWindow>();
+                let Some(ns_win) = ptr.as_ref() else {
+                    return false;
+                };
+                if !ns_win.respondsToSelector(sel!(occlusionState)) {
+                    return false;
+                }
+                let state: usize = objc2::msg_send![ns_win, occlusionState];
+                // NSWindowOcclusionStateVisible == 1 << 1
+                (state & (1 << 1)) == 0
+            }
+        }
+
+        if MainThreadMarker::new().is_some() {
+            return check_on_main(app, win_label);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let app_h = app.clone();
+        let label = win_label.to_string();
+        if app
+            .run_on_main_thread(move || {
+                let _ = tx.send(check_on_main(&app_h, &label));
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv_timeout(std::time::Duration::from_millis(120))
+            .unwrap_or(false)
+    }
+
     /// Configures macOS `WKWebView` preferences for full HTML5 video fullscreen support
     /// (Facebook/Messenger, YouTube, Vimeo) and automatic background-tab CPU/memory throttling
     /// when hidden (Apple WebKit never throttles tabs that are actively playing media or loading).

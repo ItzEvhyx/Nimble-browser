@@ -38,6 +38,10 @@ pub mod uninstall;
 mod updater;
 mod wallpapers;
 mod webapp;
+#[cfg(target_os = "linux")]
+mod wheel;
+#[cfg(target_os = "linux")]
+mod workspace_visibility;
 mod workspaces;
 
 pub use uninstall::run_standalone_uninstall;
@@ -309,59 +313,6 @@ impl SmoothPinchFilter {
 }
 
 #[cfg(target_os = "linux")]
-const LINUX_MOUSE_SCROLL_MULTIPLIER: f64 = 2.35;
-#[cfg(target_os = "linux")]
-const LINUX_TOUCHPAD_SCROLL_MULTIPLIER: f64 = 1.55;
-
-#[cfg(target_os = "linux")]
-fn dispatch_scaled_linux_scroll(
-    scroll: &gdk::EventScroll,
-    dispatching: &std::cell::Cell<bool>,
-) -> bool {
-    use gdk::prelude::DeviceExt;
-
-    if scroll.state().contains(gdk::ModifierType::CONTROL_MASK) || scroll.is_stop() {
-        return false;
-    }
-    let is_touchpad = scroll
-        .source_device()
-        .or_else(|| scroll.device())
-        .is_some_and(|dev| dev.source() == gdk::InputSource::Touchpad);
-    let mult = if is_touchpad {
-        LINUX_TOUCHPAD_SCROLL_MULTIPLIER
-    } else {
-        LINUX_MOUSE_SCROLL_MULTIPLIER
-    };
-
-    let (dx, dy) = match scroll.direction() {
-        gdk::ScrollDirection::Smooth => {
-            let (raw_x, raw_y) = scroll.delta();
-            if !raw_x.is_finite() || !raw_y.is_finite() || (raw_x == 0.0 && raw_y == 0.0) {
-                return false;
-            }
-            (raw_x * mult, raw_y * mult)
-        }
-        gdk::ScrollDirection::Up => (0.0, -LINUX_MOUSE_SCROLL_MULTIPLIER),
-        gdk::ScrollDirection::Down => (0.0, LINUX_MOUSE_SCROLL_MULTIPLIER),
-        gdk::ScrollDirection::Left => (-LINUX_MOUSE_SCROLL_MULTIPLIER, 0.0),
-        gdk::ScrollDirection::Right => (LINUX_MOUSE_SCROLL_MULTIPLIER, 0.0),
-        _ => return false,
-    };
-
-    let mut cloned = scroll.clone();
-    {
-        let raw = cloned.as_mut();
-        raw.direction = gdk::ffi::GDK_SCROLL_SMOOTH;
-        raw.delta_x = dx;
-        raw.delta_y = dy;
-    }
-    dispatching.set(true);
-    gtk::main_do_event(&mut cloned);
-    dispatching.set(false);
-    true
-}
-
-#[cfg(target_os = "linux")]
 fn dispatch_synthetic_pinch(
     template: &gdk::EventTouchpadPinch,
     phase: gdk::ffi::GdkTouchpadGesturePhase,
@@ -500,7 +451,10 @@ struct ContentLayer {
 }
 
 #[cfg(target_os = "linux")]
-type WebProcessBucket = Vec<glib::WeakRef<webkit2gtk::WebView>>;
+struct WebProcessBucket {
+    views: Vec<glib::WeakRef<webkit2gtk::WebView>>,
+    last_trim: Option<Instant>,
+}
 
 #[cfg(target_os = "linux")]
 thread_local! {
@@ -1539,6 +1493,7 @@ fn clear_non_linux_content_caches(label: &str) {
             && let Ok(tab_id) = id_str.parse::<u64>()
         {
             remove_windows_shields_fast_tab(tab_id);
+            remove_windows_tab_trim_entry(tab_id);
         }
     }
     #[cfg(target_os = "macos")]
@@ -1677,7 +1632,7 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
         {
             let _ = view.hide();
             #[cfg(target_os = "windows")]
-            platform::webview::windows::set_memory_usage_low(&view, true);
+            schedule_windows_tab_idle_trim(app, win, tab.id);
         }
     }
 
@@ -1704,7 +1659,7 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
                 }
                 if newly_shown {
                     #[cfg(target_os = "windows")]
-                    platform::webview::windows::set_memory_usage_low(&view, false);
+                    mark_windows_tab_visible(*tab_id, &view);
                     let _ = view.show();
                 }
             }
@@ -2954,11 +2909,7 @@ fn init_linux_shell_layers(
             let win_for_scroll = win_label.clone();
             let zoom_acc = RefCell::new(SmoothZoomAccumulator::default());
             let last_pinch_emit = RefCell::new(Option::<Instant>::None);
-            let dispatching_topbar_scroll = std::cell::Cell::new(false);
             topbar_wv.connect_event(move |_, ev| {
-                if dispatching_topbar_scroll.get() {
-                    return glib::Propagation::Proceed;
-                }
                 if ev.event_type() == gdk::EventType::TouchpadPinch {
                     if let Some(pinch) = ev.downcast_ref::<gdk::EventTouchpadPinch>()
                         && pinch.n_fingers() <= 2
@@ -3063,13 +3014,6 @@ fn init_linux_shell_layers(
                         let _ =
                             apply_tab_zoom(&app_for_scroll, &shell_state, &win_for_scroll, action);
                     }
-                    return glib::Propagation::Stop;
-                }
-                if ev.event_type() == gdk::EventType::Scroll
-                    && let Some(scroll) = ev.downcast_ref::<gdk::EventScroll>()
-                    && !scroll.state().contains(gdk::ModifierType::CONTROL_MASK)
-                    && dispatch_scaled_linux_scroll(scroll, &dispatching_topbar_scroll)
-                {
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -5296,7 +5240,9 @@ fn web_process_memory_pressure_budget(total_ram_mib: u64) -> (u32, f64, f64, f64
     } else if total_ram_mib >= 10 * 1024 {
         (768, 0.50, 0.80, 10.0)
     } else {
-        (512, 0.50, 0.80, 8.0)
+        // Start reclaiming decoded resources at 224 MiB on small machines.
+        // Keep the existing poll interval and never kill a renderer for this.
+        (448, 0.50, 0.80, 8.0)
     }
 }
 
@@ -5313,13 +5259,21 @@ fn host_total_ram_mib() -> u64 {
 #[cfg(target_os = "linux")]
 fn prune_profile_pool_buckets(buckets: &mut Vec<WebProcessBucket>) {
     for bucket in buckets.iter_mut() {
-        bucket.retain(|w| w.upgrade().is_some());
+        bucket.views.retain(|w| w.upgrade().is_some());
     }
-    buckets.retain(|bucket| !bucket.is_empty());
+    buckets.retain(|bucket| !bucket.views.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+fn renderer_load(tabs: usize, busy: bool) -> (usize, bool) {
+    // Count loading or audible work as one extra tab. Break ties in favor of
+    // the quiet renderer without moving existing pages or growing the pool.
+    (tabs + usize::from(busy), busy)
 }
 
 #[cfg(target_os = "linux")]
 fn acquire_pooled_anchor_view(profile: Option<u64>) -> Option<(usize, webkit2gtk::WebView)> {
+    use webkit2gtk::WebViewExt;
     let limit = linux_web_process_pool_limit(host_total_ram_mib());
     WEB_PROCESS_POOL.with(|cell| {
         let mut pool = cell.borrow_mut();
@@ -5331,9 +5285,17 @@ fn acquire_pooled_anchor_view(profile: Option<u64>) -> Option<(usize, webkit2gtk
         buckets
             .iter()
             .enumerate()
-            .min_by_key(|(_, b)| b.len())
+            .min_by_key(|(_, bucket)| {
+                let busy = bucket
+                    .views
+                    .iter()
+                    .filter_map(|w| w.upgrade())
+                    .any(|view| view.is_playing_audio() || view.is_loading());
+                renderer_load(bucket.views.len(), busy)
+            })
             .and_then(|(idx, b)| {
-                b.iter()
+                b.views
+                    .iter()
                     .find_map(|w| w.upgrade())
                     .map(|anchor| (idx, anchor))
             })
@@ -5350,10 +5312,13 @@ fn register_pooled_view(profile: Option<u64>, slot_idx: Option<usize>, view: &we
         if let Some(idx) = slot_idx
             && let Some(bucket) = buckets.get_mut(idx)
         {
-            bucket.push(weak);
+            bucket.views.push(weak);
             return;
         }
-        buckets.push(vec![weak]);
+        buckets.push(WebProcessBucket {
+            views: vec![weak],
+            last_trim: None,
+        });
     });
 }
 
@@ -5366,11 +5331,11 @@ fn register_related_child_view(opener: &webkit2gtk::WebView, child: &webkit2gtk:
         let mut pool = cell.borrow_mut();
         for buckets in pool.values_mut() {
             for bucket in buckets.iter_mut() {
-                if bucket.iter().any(|w| {
+                if bucket.views.iter().any(|w| {
                     w.upgrade()
                         .is_some_and(|v| v.as_ptr() as usize == opener_ptr)
                 }) {
-                    bucket.push(weak_child);
+                    bucket.views.push(weak_child);
                     return;
                 }
             }
@@ -5380,17 +5345,42 @@ fn register_related_child_view(opener: &webkit2gtk::WebView, child: &webkit2gtk:
 
 #[cfg(target_os = "linux")]
 fn remove_view_from_web_process_pool(view: &webkit2gtk::WebView) {
-    use glib::object::ObjectType;
+    use glib::object::{ObjectExt, ObjectType};
+    use gtk::prelude::WidgetExt;
+    use webkit2gtk::WebViewExt;
     let ptr = view.as_ptr() as usize;
-    WEB_PROCESS_POOL.with(|cell| {
+    let remaining_quiet = WEB_PROCESS_POOL.with(|cell| {
         let mut pool = cell.borrow_mut();
+        let mut candidate = None;
         for buckets in pool.values_mut() {
             for bucket in buckets.iter_mut() {
-                bucket.retain(|w| w.upgrade().is_some_and(|v| v.as_ptr() as usize != ptr));
+                let before = bucket.views.len();
+                bucket
+                    .views
+                    .retain(|w| w.upgrade().is_some_and(|v| v.as_ptr() as usize != ptr));
+                if bucket.views.len() < before && !bucket.views.is_empty() && candidate.is_none() {
+                    let live: Vec<_> = bucket.views.iter().filter_map(|w| w.upgrade()).collect();
+                    let busy = live.iter().any(|peer| {
+                        peer.is_mapped() || peer.is_playing_audio() || peer.is_loading()
+                    });
+                    if !busy {
+                        candidate = live.first().map(|v| v.downgrade());
+                    }
+                }
             }
-            buckets.retain(|b| !b.is_empty());
+            buckets.retain(|b| !b.views.is_empty());
         }
+        candidate
     });
+    if let Some(weak) = remaining_quiet {
+        glib::timeout_add_local_once(Duration::from_secs(8), move || {
+            if let Some(view) = weak.upgrade()
+                && claim_idle_trim(&view)
+            {
+                send_idle_trim_message(&view);
+            }
+        });
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5414,10 +5404,15 @@ fn build_memory_pressure_settings() -> webkit2gtk::MemoryPressureSettings {
     mps
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn network_memory_pressure_limit_mib(total_ram_mib: u64) -> u32 {
+    if total_ram_mib >= 10 * 1024 { 192 } else { 128 }
+}
+
 #[cfg(target_os = "linux")]
 fn build_network_memory_pressure_settings() -> webkit2gtk::MemoryPressureSettings {
     let mut mps = webkit2gtk::MemoryPressureSettings::new();
-    mps.set_memory_limit(192);
+    mps.set_memory_limit(network_memory_pressure_limit_mib(host_total_ram_mib()));
     mps.set_strict_threshold(0.80);
     mps.set_conservative_threshold(0.50);
     mps.set_kill_threshold(0.0);
@@ -6415,8 +6410,8 @@ const LINUX_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebK
 /// Modern web apps (Facebook/Messenger E2EE chat videos & calling, Telegram Web K/A WebM/AV1,
 /// Vimeo MSE, etc.) disable MSE/WebM/video playback or reject the unsupported `Safari on Linux`
 /// combination when they see `Version/18.0 Safari/605.1.15`, whereas they enable full MSE/media
-/// support under a standard Linux Chrome User-Agent. Only identity providers that strictly verify
-/// WebKit identity (Google Accounts & Apple ID top-level sign-in pages) keep the WebKit Safari UA.
+/// support under a standard Linux Chrome User-Agent. Use the WebKit identity for sign-in
+/// and YouTube's web player so it can select its WebKit-compatible streaming path.
 #[cfg(target_os = "linux")]
 fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
@@ -6436,7 +6431,8 @@ fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
     let is_embedded_google_widget = path_lower.starts_with("/gsi/")
         || path_lower.contains("/rotatecookiespage")
         || path_lower.contains("/iframe");
-    if (is_google_auth && !is_embedded_google_widget)
+    if is_youtube_player_host(&host_lower)
+        || (is_google_auth && !is_embedded_google_widget)
         || host_lower == "appleid.apple.com"
         || host_lower == "idmsa.apple.com"
         || host_lower == "icloud.com"
@@ -6445,6 +6441,614 @@ fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
         return LINUX_SAFARI_USER_AGENT;
     }
     LINUX_CHROME_USER_AGENT
+}
+
+#[cfg(target_os = "linux")]
+fn is_youtube_player_host(host: &str) -> bool {
+    matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com")
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn can_trim_renderer(last: Option<Instant>, now: Instant, busy: bool) -> bool {
+    !busy && last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60))
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn all_windows_offscreen(offscreen_states: &[bool]) -> bool {
+    !offscreen_states.is_empty() && offscreen_states.iter().all(|offscreen| *offscreen)
+}
+
+#[cfg(target_os = "linux")]
+fn send_idle_trim_message(view: &webkit2gtk::WebView) {
+    use webkit2gtk::WebViewExt;
+    view.send_message_to_page(
+        &webkit2gtk::UserMessage::new("nimble-idle-trim", None),
+        None::<&gio::Cancellable>,
+        |_| {},
+    );
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn trim_host_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that returns free
+        // top-of-heap pages to the OS without invalidating live allocations.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn trim_host_allocator() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut std::ffi::c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+    // SAFETY: Passing `usize::MAX` (`(SIZE_T)-1`) for both bounds is the documented
+    // Win32 call to trim unused pages from the current process's working set safely.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn trim_host_allocator() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: Passing a null zone and goal 0 is the documented Darwin `<malloc/malloc.h>`
+    // call to purge unused pages across all malloc zones without invalidating allocations.
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub(crate) fn trim_host_allocator() {}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct WindowsTabTrimEntry {
+    generation: u64,
+    pending_until: Option<Instant>,
+    last_trim: Option<Instant>,
+    is_low: bool,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct WindowsMemoryTrimTracker {
+    tabs: HashMap<u64, WindowsTabTrimEntry>,
+    last_topbar_trim: Option<Instant>,
+    topbar_low: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_memory_trim_tracker() -> &'static Mutex<WindowsMemoryTrimTracker> {
+    static TRACKER: OnceLock<Mutex<WindowsMemoryTrimTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(WindowsMemoryTrimTracker::default()))
+}
+
+#[cfg(target_os = "windows")]
+fn remove_windows_tab_trim_entry(tab_id: u64) {
+    if let Ok(mut tracker) = windows_memory_trim_tracker().lock() {
+        tracker.tabs.remove(&tab_id);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn mark_windows_tab_visible(tab_id: u64, view: &Webview) {
+    let was_low = {
+        let mut tracker = windows_memory_trim_tracker()
+            .lock()
+            .expect("windows trim tracker lock poisoned");
+        let entry = tracker.tabs.entry(tab_id).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.pending_until = None;
+        let prev = entry.is_low;
+        entry.is_low = false;
+        prev
+    };
+    if was_low {
+        platform::webview::windows::set_memory_usage_low(view, false);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_windows_tab_idle_trim(app: &AppHandle, win: &str, tab_id: u64) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let spawn_gen = {
+        let mut tracker = windows_memory_trim_tracker()
+            .lock()
+            .expect("windows trim tracker lock poisoned");
+        let entry = tracker.tabs.entry(tab_id).or_default();
+        if entry.is_low {
+            entry.pending_until = None;
+            return;
+        }
+        let already_waiting = entry.pending_until.is_some();
+        entry.pending_until = Some(deadline);
+        if already_waiting {
+            return;
+        }
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.generation
+    };
+
+    let app_h = app.clone();
+    let win_l = win.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        loop {
+            let sleep_for = {
+                let mut tracker = windows_memory_trim_tracker()
+                    .lock()
+                    .expect("windows trim tracker lock poisoned");
+                let Some(entry) = tracker.tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                if entry.generation != spawn_gen || entry.is_low {
+                    return;
+                }
+                let Some(until) = entry.pending_until else {
+                    return;
+                };
+                let now = Instant::now();
+                if now >= until {
+                    entry.pending_until = None;
+                    None
+                } else {
+                    Some(until.saturating_duration_since(now))
+                }
+            };
+            if let Some(dur) = sleep_for {
+                std::thread::sleep(dur);
+                continue;
+            }
+            break;
+        }
+
+        let is_quiet_hidden = {
+            let state = app_h.state::<ShellState>();
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            browser.windows.get(&win_l).is_some_and(|inner| {
+                let visible = inner.snapshot.active_tab == tab_id
+                    || inner
+                        .snapshot
+                        .visible_split()
+                        .is_some_and(|pair| pair.contains(tab_id));
+                if visible
+                    || !inner.navigated_tabs.contains(&tab_id)
+                    || inner.pending_restore_urls.contains_key(&tab_id)
+                {
+                    return false;
+                }
+                let loading = inner
+                    .background_navigation
+                    .get(&tab_id)
+                    .is_some_and(|nav| nav.is_loading);
+                !loading
+            })
+        };
+        if !is_quiet_hidden {
+            return;
+        }
+        let Some(view) = app_h.get_webview(&content_label(tab_id)) else {
+            return;
+        };
+        if platform::webview::windows::is_playing_audio(&view) {
+            return;
+        }
+        let should_trim = {
+            let mut tracker = windows_memory_trim_tracker()
+                .lock()
+                .expect("windows trim tracker lock poisoned");
+            let Some(entry) = tracker.tabs.get_mut(&tab_id) else {
+                return;
+            };
+            let now = Instant::now();
+            if entry.generation != spawn_gen
+                || entry.is_low
+                || !can_trim_renderer(entry.last_trim, now, false)
+            {
+                false
+            } else {
+                entry.last_trim = Some(now);
+                entry.is_low = true;
+                true
+            }
+        };
+        if should_trim {
+            platform::webview::windows::set_memory_usage_low(&view, true);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn trim_idle_windows_views(app: &AppHandle, state: &ShellState, include_visible_and_topbar: bool) {
+    let start_offscreen_gen = NON_LINUX_OFFSCREEN_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let (candidates, topbar_labels): (Vec<u64>, Vec<String>) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let mut tabs = Vec::new();
+        let mut topbars = Vec::new();
+        for (win_label, inner) in &browser.windows {
+            if include_visible_and_topbar {
+                topbars.push(topbar_label_for_window(win_label));
+            }
+            for tab in &inner.snapshot.tabs {
+                let id = tab.id;
+                if !inner.navigated_tabs.contains(&id)
+                    || inner.pending_restore_urls.contains_key(&id)
+                    || !matches!(inner.tab_pages.get(&id), Some(ShellPage::Web))
+                {
+                    continue;
+                }
+                let is_visible = inner.snapshot.active_tab == id
+                    || inner
+                        .snapshot
+                        .visible_split()
+                        .is_some_and(|pair| pair.contains(id));
+                if !include_visible_and_topbar && is_visible {
+                    continue;
+                }
+                let is_loading = if inner.snapshot.active_tab == id {
+                    inner.snapshot.navigation.is_loading
+                } else {
+                    inner
+                        .background_navigation
+                        .get(&id)
+                        .is_some_and(|nav| nav.is_loading)
+                };
+                if !is_loading {
+                    tabs.push(id);
+                }
+            }
+        }
+        (tabs, topbars)
+    };
+
+    for tab_id in candidates {
+        if include_visible_and_topbar
+            && NON_LINUX_OFFSCREEN_GEN.load(std::sync::atomic::Ordering::Acquire)
+                != start_offscreen_gen
+        {
+            return;
+        }
+        let eligible = {
+            let tracker = windows_memory_trim_tracker()
+                .lock()
+                .expect("windows trim tracker lock poisoned");
+            let now = Instant::now();
+            tracker
+                .tabs
+                .get(&tab_id)
+                .is_none_or(|e| !e.is_low && can_trim_renderer(e.last_trim, now, false))
+        };
+        if !eligible {
+            continue;
+        }
+        let Some(view) = app.get_webview(&content_label(tab_id)) else {
+            continue;
+        };
+        if platform::webview::windows::is_playing_audio(&view) {
+            continue;
+        }
+        if include_visible_and_topbar
+            && NON_LINUX_OFFSCREEN_GEN.load(std::sync::atomic::Ordering::Acquire)
+                != start_offscreen_gen
+        {
+            return;
+        }
+        let claimed = {
+            let mut tracker = windows_memory_trim_tracker()
+                .lock()
+                .expect("windows trim tracker lock poisoned");
+            let entry = tracker.tabs.entry(tab_id).or_default();
+            let now = Instant::now();
+            if !entry.is_low && can_trim_renderer(entry.last_trim, now, false) {
+                entry.last_trim = Some(now);
+                entry.is_low = true;
+                entry.pending_until = None;
+                true
+            } else {
+                false
+            }
+        };
+        if claimed {
+            platform::webview::windows::set_memory_usage_low(&view, true);
+        }
+    }
+
+    if include_visible_and_topbar {
+        if NON_LINUX_OFFSCREEN_GEN.load(std::sync::atomic::Ordering::Acquire) != start_offscreen_gen
+        {
+            return;
+        }
+        let allow_topbar = {
+            let mut tracker = windows_memory_trim_tracker()
+                .lock()
+                .expect("windows trim tracker lock poisoned");
+            let now = Instant::now();
+            if !tracker.topbar_low && can_trim_renderer(tracker.last_topbar_trim, now, false) {
+                tracker.last_topbar_trim = Some(now);
+                tracker.topbar_low = true;
+                true
+            } else {
+                false
+            }
+        };
+        if allow_topbar {
+            for label in topbar_labels {
+                if let Some(topbar) = app.get_webview(&label) {
+                    platform::webview::windows::set_memory_usage_low(&topbar, true);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn restore_windows_visible_memory_targets(app: &AppHandle, state: &ShellState) {
+    let restore_topbar = {
+        let mut tracker = windows_memory_trim_tracker()
+            .lock()
+            .expect("windows trim tracker lock poisoned");
+        let prev = tracker.topbar_low;
+        tracker.topbar_low = false;
+        prev
+    };
+    let (visible_tabs, topbars): (Vec<u64>, Vec<String>) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let mut tabs = Vec::new();
+        let mut bars = Vec::new();
+        for (win_label, inner) in &browser.windows {
+            if restore_topbar {
+                bars.push(topbar_label_for_window(win_label));
+            }
+            for (tab_id, _) in inner.snapshot.visible_web_tabs() {
+                tabs.push(tab_id);
+            }
+        }
+        (tabs, bars)
+    };
+    for label in topbars {
+        if let Some(topbar) = app.get_webview(&label) {
+            platform::webview::windows::set_memory_usage_low(&topbar, false);
+        }
+    }
+    for tab_id in visible_tabs {
+        if let Some(view) = app.get_webview(&content_label(tab_id)) {
+            mark_windows_tab_visible(tab_id, &view);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+static NON_LINUX_OFFSCREEN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_os = "linux"))]
+fn non_linux_windows_all_offscreen(app: &AppHandle) -> bool {
+    let labels = app.state::<ShellState>().open_window_labels();
+    let mut states = Vec::with_capacity(labels.len());
+    for label in labels {
+        let Some(window) = app.get_window(&label) else {
+            continue;
+        };
+        let minimized = window.is_minimized().unwrap_or(false);
+        let hidden = !window.is_visible().unwrap_or(true);
+        #[cfg(target_os = "macos")]
+        let occluded = platform::webview::macos::is_window_occluded(app, &label);
+        #[cfg(not(target_os = "macos"))]
+        let occluded = false;
+        states.push(minimized || hidden || occluded);
+    }
+    all_windows_offscreen(&states)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resume_non_linux_visibility(app: &AppHandle) {
+    NON_LINUX_OFFSCREEN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(target_os = "windows")]
+    {
+        let state = app.state::<ShellState>();
+        restore_windows_visible_memory_targets(app, &state);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
+}
+
+#[cfg(not(target_os = "linux"))]
+fn schedule_non_linux_visibility_check(app: &AppHandle) {
+    let generation = NON_LINUX_OFFSCREEN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let app_h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Mirror Linux's workspace_visibility.rs: ignore brief peeks/minimizes (750ms),
+        // then wait 4s before reclaiming idle renderer and host memory.
+        std::thread::sleep(Duration::from_millis(750));
+        if NON_LINUX_OFFSCREEN_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return;
+        }
+        if !non_linux_windows_all_offscreen(&app_h) {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        if NON_LINUX_OFFSCREEN_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return;
+        }
+        if !non_linux_windows_all_offscreen(&app_h) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let state = app_h.state::<ShellState>();
+            trim_idle_windows_views(&app_h, &state, true);
+        }
+        trim_host_allocator();
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn trim_idle_renderers(include_topbar: bool) {
+    use gtk::prelude::WidgetExt;
+    use webkit2gtk::WebViewExt;
+
+    if backdrop::is_gesture_active() {
+        return;
+    }
+
+    let targets: Vec<webkit2gtk::WebView> = WEB_PROCESS_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let now = Instant::now();
+        let mut to_trim = Vec::new();
+        for buckets in pool.values_mut() {
+            prune_profile_pool_buckets(buckets);
+            for bucket in buckets.iter_mut() {
+                let live: Vec<_> = bucket.views.iter().filter_map(|w| w.upgrade()).collect();
+                let busy = live
+                    .iter()
+                    .any(|peer| peer.is_mapped() || peer.is_playing_audio() || peer.is_loading());
+                if can_trim_renderer(bucket.last_trim, now, busy)
+                    && let Some(first) = live.into_iter().next()
+                {
+                    bucket.last_trim = Some(now);
+                    to_trim.push(first);
+                }
+            }
+        }
+        to_trim
+    });
+    for view in targets {
+        send_idle_trim_message(&view);
+    }
+
+    if include_topbar {
+        thread_local! {
+            static LAST_TOPBAR_TRIM: std::cell::Cell<Option<Instant>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let now = Instant::now();
+        let allow_topbar = LAST_TOPBAR_TRIM.with(|cell| {
+            if can_trim_renderer(cell.get(), now, false) {
+                cell.set(Some(now));
+                true
+            } else {
+                false
+            }
+        });
+        if allow_topbar {
+            let topbars: Vec<webkit2gtk::WebView> = CONTENT_LAYERS.with(|cell| {
+                cell.borrow()
+                    .values()
+                    .map(|layer| layer.topbar.clone())
+                    .collect()
+            });
+            for topbar in topbars {
+                send_idle_trim_message(&topbar);
+            }
+        }
+    }
+}
+
+// A WebKit heap can back multiple tabs. Reclaim only when the whole renderer
+// is quiet, at most once per minute even if several tabs were hidden together.
+#[cfg(target_os = "linux")]
+fn claim_idle_trim(view: &webkit2gtk::WebView) -> bool {
+    use gtk::prelude::WidgetExt;
+    use webkit2gtk::WebViewExt;
+    WEB_PROCESS_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let Some(bucket) = pool.values_mut().flatten().find(|bucket| {
+            bucket
+                .views
+                .iter()
+                .any(|w| w.upgrade().as_ref() == Some(view))
+        }) else {
+            return false;
+        };
+        let busy = bucket
+            .views
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .any(|peer| peer.is_mapped() || peer.is_playing_audio() || peer.is_loading());
+        let now = Instant::now();
+        if !can_trim_renderer(bucket.last_trim, now, busy) {
+            return false;
+        }
+        bucket.last_trim = Some(now);
+        true
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn attach_idle_trim(view: &webkit2gtk::WebView) {
+    use gtk::prelude::{ObjectExt, WidgetExt};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use webkit2gtk::{LoadEvent, WebViewExt};
+
+    let pending = Rc::new(Cell::new(None::<glib::SourceId>));
+    let schedule = {
+        let pending = pending.clone();
+        move |view: &webkit2gtk::WebView| {
+            if let Some(id) = pending.take() {
+                id.remove();
+            }
+            if view.is_mapped() || view.is_playing_audio() || view.is_loading() {
+                return;
+            }
+            let weak = view.downgrade();
+            let source = pending.clone();
+            pending.set(Some(glib::timeout_add_local_once(
+                Duration::from_secs(8),
+                move || {
+                    source.take();
+                    let Some(view) = weak.upgrade() else { return };
+                    if !claim_idle_trim(&view) {
+                        return;
+                    }
+                    send_idle_trim_message(&view);
+                },
+            )));
+        }
+    };
+
+    let cancel_on_map = pending.clone();
+    view.connect_map(move |_| {
+        if let Some(id) = cancel_on_map.take() {
+            id.remove();
+        }
+    });
+    let cancel_on_destroy = pending.clone();
+    view.connect_destroy(move |_| {
+        if let Some(id) = cancel_on_destroy.take() {
+            id.remove();
+        }
+    });
+
+    let schedule_unmap = schedule.clone();
+    view.connect_unmap(move |view| {
+        schedule_unmap(view);
+    });
+    let schedule_load = schedule.clone();
+    view.connect_load_changed(move |view, event| {
+        if event == LoadEvent::Finished {
+            schedule_load(view);
+        }
+    });
+    view.connect_notify_local(Some("is-playing-audio"), move |view, _| {
+        if !view.is_playing_audio() {
+            schedule(view);
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -6564,8 +7168,12 @@ fn enable_webkit_features_by_id(settings: &webkit2gtk::Settings, feature_ids: &[
 // `navigator.storage.getDirectory()` tricks E2EE apps like Facebook Messenger into taking their
 // OPFS path instead of their working IndexedDB path and breaks video uploads/blob loading.
 #[cfg(target_os = "linux")]
-const LINUX_CONTENT_WEBKIT_FEATURES: &[&str] =
-    &["SourceBufferChangeType", "StorageAPI", "StorageAPIEstimate"];
+const LINUX_CONTENT_WEBKIT_FEATURES: &[&str] = &[
+    "SourceBufferChangeType",
+    "StorageAPI",
+    "StorageAPIEstimate",
+    "HiddenPageDOMTimerThrottlingAutoIncreases",
+];
 
 #[cfg(target_os = "linux")]
 fn apply_content_webview_settings(settings: &webkit2gtk::Settings) {
@@ -6591,9 +7199,9 @@ fn apply_content_webview_settings(settings: &webkit2gtk::Settings) {
     settings.set_enable_webaudio(true);
     settings.set_media_playback_allows_inline(true);
     let _ = enable_webkit_features_by_id(settings, LINUX_CONTENT_WEBKIT_FEATURES);
-    // Disable WebKit's in-RAM back/forward page cache so navigated-away pages release
-    // their DOM, JS heap, and decoded images promptly (HTTP disk cache still keeps back/forward fast).
-    settings.set_enable_page_cache(false);
+    // Let WebKit restore eligible history entries. Keep the DocumentBrowser cache
+    // model and per-process memory pressure limits instead of retaining views ourselves.
+    settings.set_enable_page_cache(true);
     settings.set_enable_smooth_scrolling(true);
     settings.set_enable_site_specific_quirks(true);
     // Enable Web Inspector in both dev and personal release builds for local development workflows.
@@ -6607,7 +7215,7 @@ fn apply_content_webview_settings(settings: &webkit2gtk::Settings) {
     // Default to a standard Linux Chrome User-Agent so sites like Facebook/Messenger chat,
     // Telegram Web, and Vimeo do not reject the synthetic `Safari on Linux` combination or
     // disable MSE/WebM/video playback (`sync_webview_user_agent_for_url` switches to WebKit
-    // Safari UA automatically on Google Accounts / Apple ID sign-in pages).
+    // Safari UA for YouTube and Google Accounts / Apple ID sign-in pages).
     settings.set_user_agent(Some(LINUX_CHROME_USER_AGENT));
 }
 
@@ -6920,6 +7528,7 @@ fn attach_zoom_handler_to_manager(
     use webkit2gtk::UserContentManagerExt;
 
     manager.add_script(&nimble_zoom_user_script());
+    manager.add_script(&wheel::script());
     if !manager.register_script_message_handler("nimbleZoom") {
         return;
     }
@@ -7211,6 +7820,7 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
             &prefs.default_font_family,
         ));
         manager.add_script(&nimble_zoom_user_script());
+        manager.add_script(&wheel::script());
         manager.add_script(&nimble_file_drop_bridge_user_script());
     }
 }
@@ -7449,6 +8059,8 @@ fn attach_webkit_policy_and_new_window(
         use std::rc::Rc;
 
         wv.add_events(gdk::EventMask::TOUCHPAD_GESTURE_MASK);
+        wheel::attach(wv);
+        attach_idle_trim(wv);
 
         #[derive(Default)]
         struct LinuxPinchState {
@@ -7465,7 +8077,7 @@ fn attach_webkit_policy_and_new_window(
 
         if wv.find_property("magnification").is_some() {
             wv.connect_notify_local(Some("magnification"), move |_, _| {
-                backdrop::defer_during_zoom(&win_for_mag);
+                backdrop::defer_during_gesture(&win_for_mag);
             });
         }
 
@@ -7483,7 +8095,7 @@ fn attach_webkit_policy_and_new_window(
                 if pinch.n_fingers() > 2 {
                     return glib::Propagation::Stop;
                 }
-                backdrop::defer_during_zoom(&win_for_scroll);
+                backdrop::defer_during_gesture(&win_for_scroll);
 
                 let phase_raw = pinch.as_ref().phase as gdk::ffi::GdkTouchpadGesturePhase;
                 match phase_raw {
@@ -7512,7 +8124,7 @@ fn attach_webkit_policy_and_new_window(
                                     })
                                 };
                                 if let Some((tpl, sc)) = next_event {
-                                    backdrop::defer_during_zoom(&win_tick);
+                                    backdrop::defer_during_gesture(&win_tick);
                                     dispatch_synthetic_pinch(
                                         &tpl,
                                         gdk::ffi::GDK_TOUCHPAD_GESTURE_PHASE_UPDATE,
@@ -7589,17 +8201,9 @@ fn attach_webkit_policy_and_new_window(
                     _ => return glib::Propagation::Proceed,
                 }
             }
-            if ev.event_type() == gdk::EventType::Scroll
-                && let Some(scroll) = ev.downcast_ref::<gdk::EventScroll>()
-            {
-                if scroll.state().contains(gdk::ModifierType::CONTROL_MASK) {
-                    // Defer backdrop capture during Ctrl+Wheel, but let the event reach WebKit so
-                    // canvas/map apps (Figma, Canva, Google Maps, Excalidraw) can preventDefault()
-                    // before `nimble_zoom_user_script` falls back to browser zoom.
-                    backdrop::defer_during_zoom(&win_for_scroll);
-                } else if dispatch_scaled_linux_scroll(scroll, &synth_for_event) {
-                    return glib::Propagation::Stop;
-                }
+            if ev.event_type() == gdk::EventType::Scroll {
+                // Defer expensive glass readback for wheel and touchpad scrolls too.
+                backdrop::defer_during_gesture(&win_for_scroll);
             }
             glib::Propagation::Proceed
         });
@@ -10084,6 +10688,24 @@ fn create_content_with_session(
                                 nav.security = classify_url_security(&url_copy);
                                 nav.error_summary = None;
                             });
+                            #[cfg(target_os = "windows")]
+                            {
+                                let is_hidden = {
+                                    let state = app_h.state::<ShellState>();
+                                    let browser =
+                                        state.browser.lock().expect("shell state lock poisoned");
+                                    browser.windows.get(&win_l).is_some_and(|inner| {
+                                        inner.snapshot.active_tab != id
+                                            && !inner
+                                                .snapshot
+                                                .visible_split()
+                                                .is_some_and(|pair| pair.contains(id))
+                                    })
+                                };
+                                if is_hidden {
+                                    schedule_windows_tab_idle_trim(&app_h, &win_l, id);
+                                }
+                            }
                             if matches!(page_url.scheme(), "http" | "https") {
                                 let origin = page_url.origin().ascii_serialization();
                                 let page_url_s = page_url.to_string();
@@ -10405,7 +11027,7 @@ fn create_content_with_session(
         if !show_now {
             let _ = view.hide();
             #[cfg(target_os = "windows")]
-            platform::webview::windows::set_memory_usage_low(&view, true);
+            schedule_windows_tab_idle_trim(app, win, id);
         } else {
             sync_non_linux_layers(app, win);
             let should_focus_content =
@@ -10931,6 +11553,7 @@ fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
                 }
             }
         });
+        trim_host_allocator();
     }
 }
 
@@ -10998,6 +11621,10 @@ fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
                 if platform::webview::windows::is_playing_audio(&view) {
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                if platform::webview::macos::is_playing_audio(&view) {
+                    continue;
+                }
                 let _ = view.close();
                 clear_non_linux_content_caches(&label);
             }
@@ -11023,6 +11650,7 @@ fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
                 }
             }
         });
+        trim_host_allocator();
     }
 }
 
@@ -11476,6 +12104,14 @@ fn attach_browser_window_chrome(
         #[cfg(not(target_os = "linux"))]
         match event {
             WindowEvent::Resized(size) => {
+                if size.width == 0 || size.height == 0 {
+                    // Minimized on Windows: keep the last non-zero viewport intact
+                    // and evaluate offscreen memory reclamation instead of shrinking
+                    // webviews to 1x1.
+                    schedule_non_linux_visibility_check(&app_handle_for_events);
+                    return;
+                }
+                resume_non_linux_visibility(&app_handle_for_events);
                 let scale = window_for_events.scale_factor().unwrap_or(1.0);
                 let chrome_scale = resolve_windows_chrome_scale(&window_for_events);
                 let changed_scale = {
@@ -11555,6 +12191,13 @@ fn attach_browser_window_chrome(
                         chrome_scale,
                     ),
                 );
+            }
+            WindowEvent::Focused(focused) => {
+                if *focused {
+                    resume_non_linux_visibility(&app_handle_for_events);
+                } else {
+                    schedule_non_linux_visibility_check(&app_handle_for_events);
+                }
             }
             _ => {}
         }
@@ -15603,6 +16246,10 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
             }
         }
     });
+    gtk_window.connect_focus_in_event(|_, _| {
+        workspace_visibility::resume();
+        glib::Propagation::Proceed
+    });
     gtk_window.connect_focus_out_event(move |_, _| {
         super_pressed.set(false);
         last_super_tap.set(None);
@@ -16137,13 +16784,6 @@ async fn reload_or_stop(webview: Webview, app: AppHandle) -> Result<ShellSnapsho
                 with_linux_content_tab(app, &win, tab_id, move |wv| {
                     use webkit2gtk::WebViewExt;
                     wv.stop_loading();
-                    wv.evaluate_javascript(
-                        "if(document.documentElement){document.documentElement.style.opacity='';document.documentElement.style.transition='';}",
-                        None,
-                        None,
-                        None::<&gio::Cancellable>,
-                        |_| {},
-                    );
                     update_tab_navigation(&app_handle, &win_label, tab_id, |nav| {
                         nav.is_loading = false;
                         nav.load_progress = 0.0;
@@ -16271,22 +16911,6 @@ fn run_on_gtk_main_sync<T: Send + 'static>(
 }
 
 #[cfg(target_os = "linux")]
-fn trigger_reload_visual_flash(wv: &webkit2gtk::WebView) {
-    use webkit2gtk::WebViewExt;
-    // Brief Chromium/Brave-style document fade pulse before reload commits so reloads give
-    // unmistakable visual feedback even when WebKitGTK holds the previous painted frame.
-    // The new document replaces `documentElement` on commit; the timeout guarantees cleanup if
-    // a `beforeunload` prompt or Stop cancels the reload.
-    wv.evaluate_javascript(
-        "(function(){var r=document.documentElement;if(!r)return;r.style.transition='opacity 90ms ease';r.style.opacity='0.14';clearTimeout(window.__nimbleReloadFlashTimer);window.__nimbleReloadFlashTimer=setTimeout(function(){if(document.documentElement){document.documentElement.style.opacity='';document.documentElement.style.transition='';}},1600);})();",
-        None,
-        None,
-        None::<&gio::Cancellable>,
-        |_| {},
-    );
-}
-
-#[cfg(target_os = "linux")]
 fn trigger_webkit_reload(
     wv: &webkit2gtk::WebView,
     tab_id: u64,
@@ -16304,7 +16928,6 @@ fn trigger_webkit_reload(
         BYPASS_RELOAD_ON_COMMIT.with(|cell| {
             cell.borrow_mut().remove(&tab_id);
         });
-        trigger_reload_visual_flash(wv);
         if wv.is_loading() {
             wv.stop_loading();
         }
@@ -16331,7 +16954,6 @@ fn trigger_webkit_reload(
                 cell.borrow_mut().insert(tab_id);
             });
         }
-        trigger_reload_visual_flash(wv);
         load_uri_allowing_local_html(wv, url.as_str());
         return Ok(());
     }
@@ -17000,7 +17622,7 @@ fn apply_tab_zoom(
         with_linux_content_tab(app, win, active_tab, move |wv| {
             use glib::object::ObjectExt;
             use webkit2gtk::WebViewExt;
-            backdrop::defer_during_zoom(&win_for_defer);
+            backdrop::defer_during_gesture(&win_for_defer);
             if changed {
                 wv.set_zoom_level(level);
             }
@@ -17696,66 +18318,94 @@ fn set_as_default_browser(
 }
 
 #[tauri::command]
-fn get_task_manager_snapshot(
+async fn get_task_manager_snapshot(
     webview: Webview,
     app: AppHandle,
-    state: State<'_, ShellState>,
 ) -> Result<TaskManagerSnapshot, String> {
-    let _win = trusted_caller_window(&webview, &state)?;
-    let (processes, total_memory_bytes, total_cpu_percent, raw_tabs) = {
-        let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        let (processes, total_mem, total_cpu) = collect_process_entries(&mut browser.cpu_sampler);
-        let mut raw_tabs = Vec::new();
-        for (win_label, inner) in &browser.windows {
-            for tab in &inner.snapshot.tabs {
-                let is_web = tab.page_kind == "web";
-                raw_tabs.push(TaskManagerTabEntry {
-                    id: tab.id,
-                    window_label: win_label.clone(),
-                    title: tab.title.clone(),
-                    url: tab.url.clone(),
-                    page_kind: tab.page_kind.clone(),
-                    favicon_data_url: tab.favicon_data_url.clone(),
-                    is_active: inner.snapshot.active_tab == tab.id,
-                    is_sleeping: tab.is_unloaded,
-                    is_playing_audio: false,
-                    is_muted: tab.muted || tab.site_muted,
-                    is_pinned: tab.pinned,
-                    can_end_process: is_web && !tab.is_unloaded,
-                });
-            }
-        }
-        (processes, total_mem, total_cpu, raw_tabs)
-    };
-
-    #[cfg(target_os = "linux")]
-    let tabs = run_on_gtk_main_sync(&app, move || {
-        use webkit2gtk::WebViewExt;
-        let mut out = raw_tabs;
-        CONTENT_LAYERS.with(|cell| {
-            let layers = cell.borrow();
-            for entry in &mut out {
-                if let Some(wv) = layers
-                    .get(&entry.window_label)
-                    .and_then(|l| l.content_views.get(&entry.id))
-                {
-                    entry.is_playing_audio = wv.is_playing_audio();
+    let _win = trusted_caller_window_from_app(&webview, &app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ShellState>();
+        let (processes, total_memory_bytes, total_cpu_percent, raw_tabs) = {
+            let mut browser = state.browser.lock().expect("shell state lock poisoned");
+            let (processes, total_mem, total_cpu) =
+                collect_process_entries(&mut browser.cpu_sampler);
+            let mut raw_tabs = Vec::new();
+            for (win_label, inner) in &browser.windows {
+                for tab in &inner.snapshot.tabs {
+                    let is_web = tab.page_kind == "web";
+                    raw_tabs.push(TaskManagerTabEntry {
+                        id: tab.id,
+                        window_label: win_label.clone(),
+                        title: tab.title.clone(),
+                        url: tab.url.clone(),
+                        page_kind: tab.page_kind.clone(),
+                        favicon_data_url: tab.favicon_data_url.clone(),
+                        is_active: inner.snapshot.active_tab == tab.id,
+                        is_sleeping: tab.is_unloaded,
+                        is_playing_audio: false,
+                        is_muted: tab.muted || tab.site_muted,
+                        is_pinned: tab.pinned,
+                        can_end_process: is_web && !tab.is_unloaded,
+                    });
                 }
             }
-        });
-        Ok(out)
-    })?;
-    #[cfg(not(target_os = "linux"))]
-    let tabs = raw_tabs;
+            (processes, total_mem, total_cpu, raw_tabs)
+        };
 
-    Ok(TaskManagerSnapshot {
-        total_memory_bytes,
-        system_memory_bytes: task_manager::read_system_total_memory_bytes(),
-        total_cpu_percent,
-        cpu_cores: task_manager::available_cpu_cores(),
-        processes,
-        tabs,
+        #[cfg(target_os = "linux")]
+        let tabs = run_on_gtk_main_sync(&app, move || {
+            use webkit2gtk::WebViewExt;
+            let mut out = raw_tabs;
+            CONTENT_LAYERS.with(|cell| {
+                let layers = cell.borrow();
+                for entry in &mut out {
+                    if let Some(wv) = layers
+                        .get(&entry.window_label)
+                        .and_then(|l| l.content_views.get(&entry.id))
+                    {
+                        entry.is_playing_audio = wv.is_playing_audio();
+                    }
+                }
+            });
+            Ok(out)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let tabs = {
+            let mut out = raw_tabs;
+            for entry in &mut out {
+                if entry.is_sleeping || entry.page_kind != "web" {
+                    continue;
+                }
+                if let Some(view) = app.get_webview(&content_label(entry.id)) {
+                    #[cfg(target_os = "windows")]
+                    {
+                        entry.is_playing_audio =
+                            platform::webview::windows::is_playing_audio(&view);
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        entry.is_playing_audio = platform::webview::macos::is_playing_audio(&view);
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = view;
+                    }
+                }
+            }
+            out
+        };
+
+        Ok(TaskManagerSnapshot {
+            total_memory_bytes,
+            system_memory_bytes: task_manager::read_system_total_memory_bytes(),
+            total_cpu_percent,
+            cpu_cores: task_manager::available_cpu_cores(),
+            processes,
+            tabs,
+        })
     })
+    .await
+    .map_err(|err| format!("task manager command failed: {err}"))?
 }
 
 #[tauri::command]
@@ -21803,10 +22453,15 @@ pub fn run() {
             // and puts inactive background web tabs to sleep without closing them.
             #[cfg(target_os = "linux")]
             {
+                workspace_visibility::watch();
                 let app_for_sleep = app.handle().clone();
                 glib::timeout_add_seconds_local(60, move || {
                     let state = app_for_sleep.state::<ShellState>();
                     sleep_inactive_tabs(&app_for_sleep, &state);
+                    trim_idle_renderers(false);
+                    if !backdrop::is_gesture_active() {
+                        trim_host_allocator();
+                    }
                     glib::ControlFlow::Continue
                 });
                 if persist_session {
@@ -21823,6 +22478,12 @@ pub fn run() {
                             std::thread::sleep(Duration::from_secs(60));
                             let state = app_for_sleep.state::<ShellState>();
                             sleep_inactive_tabs(&app_for_sleep, &state);
+                            #[cfg(target_os = "windows")]
+                            {
+                                let all_offscreen = non_linux_windows_all_offscreen(&app_for_sleep);
+                                trim_idle_windows_views(&app_for_sleep, &state, all_offscreen);
+                            }
+                            trim_host_allocator();
                         }
                     });
             }
@@ -23911,6 +24572,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_content_webview_settings_enable_media_and_mse_features() {
+        for host in ["youtube.com", "www.youtube.com", "m.youtube.com"] {
+            assert_eq!(
+                linux_user_agent_for_url(&format!("https://{host}/watch?v=example")),
+                LINUX_SAFARI_USER_AGENT
+            );
+        }
+        assert_eq!(
+            linux_user_agent_for_url("https://youtube.com.example.org/"),
+            LINUX_CHROME_USER_AGENT
+        );
         assert_eq!(
             linux_user_agent_for_url("https://www.facebook.com/messages/t/123"),
             LINUX_CHROME_USER_AGENT
@@ -23945,6 +24616,8 @@ mod tests {
 
             let settings = webkit2gtk::Settings::new();
             apply_content_webview_settings(&settings);
+            assert!(settings.enables_page_cache());
+            assert!(settings.enables_smooth_scrolling());
             assert!(settings.enables_media());
             assert!(settings.enables_mediasource());
             assert!(settings.enables_media_capabilities());
@@ -24053,6 +24726,46 @@ mod tests {
         assert!(!inner.snapshot.tools_visible);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pooled_tabs_favor_quiet_renderers_with_bounded_skew() {
+        assert!(renderer_load(1, false) < renderer_load(1, true));
+        assert!(renderer_load(2, false) < renderer_load(1, true));
+        assert!(renderer_load(3, false) > renderer_load(1, true));
+        assert!(renderer_load(1, true) < renderer_load(2, true));
+    }
+
+    #[test]
+    fn renderer_reclamation_waits_for_all_peers_and_respects_cooldown() {
+        let now = Instant::now();
+        assert!(!can_trim_renderer(None, now, true));
+        assert!(can_trim_renderer(None, now, false));
+        assert!(!can_trim_renderer(
+            Some(now),
+            now + Duration::from_secs(59),
+            false
+        ));
+        assert!(can_trim_renderer(
+            Some(now),
+            now + Duration::from_secs(60),
+            false
+        ));
+        assert!(!can_trim_renderer(
+            Some(now),
+            now + Duration::from_secs(60),
+            true
+        ));
+    }
+
+    #[test]
+    fn offscreen_reclamation_requires_every_browser_window_to_be_offscreen() {
+        assert!(!all_windows_offscreen(&[]));
+        assert!(all_windows_offscreen(&[true]));
+        assert!(all_windows_offscreen(&[true, true]));
+        assert!(!all_windows_offscreen(&[true, false]));
+        assert!(!all_windows_offscreen(&[false]));
+    }
+
     #[test]
     fn linux_web_process_pool_and_memory_pressure_scale_with_ram() {
         assert_eq!(linux_web_process_pool_limit(4 * 1024), 2);
@@ -24061,12 +24774,15 @@ mod tests {
         assert_eq!(linux_web_process_pool_limit(32 * 1024), 4);
 
         let (lim8, cons8, strict8, poll8) = web_process_memory_pressure_budget(8 * 1024);
-        assert_eq!(lim8, 512);
+        assert_eq!(lim8, 448);
         assert!(cons8 > 0.0 && cons8 < strict8 && strict8 < 1.0);
         assert!(poll8 > 0.0 && poll8 <= 10.0);
 
         let (lim16, cons16, strict16, _) = web_process_memory_pressure_budget(16 * 1024);
         assert_eq!(lim16, 1024);
         assert!(cons16 > 0.0 && cons16 < strict16 && strict16 < 1.0);
+
+        assert_eq!(network_memory_pressure_limit_mib(8 * 1024), 128);
+        assert_eq!(network_memory_pressure_limit_mib(16 * 1024), 192);
     }
 }

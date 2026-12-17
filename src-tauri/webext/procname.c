@@ -5,6 +5,10 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <webkit2/webkit-web-extension.h>
+#include <JavaScriptCore/JSBase.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 /*
  * Loaded via LD_PRELOAD into WebKit helper subprocesses (WebKitWebProcess,
@@ -180,6 +184,39 @@ static gboolean nimble_on_send_request(
     return FALSE;
 }
 
+// This library is also preloaded by non-WebKit helpers, so resolve WebKit
+// entry points only when running as a web extension.
+static gboolean nimble_on_idle_trim(WebKitWebPage *page, WebKitUserMessage *message,
+                                    gpointer user_data) {
+    (void)user_data;
+    const char *(*get_name)(WebKitUserMessage *) =
+        dlsym(RTLD_DEFAULT, "webkit_user_message_get_name");
+    const char *name = get_name ? get_name(message) : NULL;
+    if (!name || strcmp(name, "nimble-idle-trim") != 0)
+        return FALSE;
+
+    WebKitFrame *(*main_frame)(WebKitWebPage *) =
+        dlsym(RTLD_DEFAULT, "webkit_web_page_get_main_frame");
+    JSGlobalContextRef (*js_context)(WebKitFrame *) =
+        dlsym(RTLD_DEFAULT, "webkit_frame_get_javascript_global_context");
+    void (*collect)(JSContextRef) = dlsym(RTLD_DEFAULT, "JSGarbageCollect");
+    WebKitFrame *frame = main_frame ? main_frame(page) : NULL;
+    JSGlobalContextRef context = frame && js_context ? js_context(frame) : NULL;
+    if (context && collect)
+        collect(context);
+#ifdef __GLIBC__
+    // Return already unused heap pages, never release live media buffers.
+    malloc_trim(0);
+#endif
+    WebKitUserMessage *(*make_reply)(const char *, GVariant *) =
+        dlsym(RTLD_DEFAULT, "webkit_user_message_new");
+    void (*reply)(WebKitUserMessage *, WebKitUserMessage *) =
+        dlsym(RTLD_DEFAULT, "webkit_user_message_send_reply");
+    if (make_reply && reply)
+        reply(message, make_reply("nimble-idle-trim-done", NULL));
+    return TRUE;
+}
+
 static void nimble_on_page_created(
     WebKitWebExtension *extension,
     WebKitWebPage *page,
@@ -189,6 +226,8 @@ static void nimble_on_page_created(
     (void)user_data;
 
     if (page && fn_signal_connect_data) {
+        fn_signal_connect_data(page, "user-message-received", G_CALLBACK(nimble_on_idle_trim),
+                               NULL, NULL, (GConnectFlags)0);
         fn_signal_connect_data(
             page,
             "send-request",

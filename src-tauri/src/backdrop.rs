@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +26,7 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(300);
 const STEADY_RESAMPLE_INTERVAL: Duration = Duration::from_millis(1200);
 const LOADING_RESAMPLE_INTERVAL: Duration = Duration::from_millis(1600);
 const TOOLBAR_SETTLE: Duration = Duration::from_millis(120);
-const ZOOM_SETTLE: Duration = Duration::from_millis(600);
+const GESTURE_SETTLE: Duration = Duration::from_millis(600);
 const DOWNSAMPLE: f64 = 6.0;
 const BLUR_RADIUS: f32 = 11.0;
 const BLEED: f64 = 48.0;
@@ -35,7 +35,7 @@ const BLEED: f64 = 48.0;
 const MEAN_DIFF_THRESHOLD: f64 = 2.0;
 
 static BACKDROP_ACTIVE: AtomicBool = AtomicBool::new(false);
-static ZOOM_PAUSED: AtomicBool = AtomicBool::new(false);
+static GESTURE_PAUSED: AtomicBool = AtomicBool::new(false);
 
 struct RawFrame {
     width: u32,
@@ -108,7 +108,7 @@ struct BackdropCoordinator {
     generation: u64,
     last_target: Option<BackdropTarget>,
     ready_at: Option<Instant>,
-    zoom_paused_until: Option<Instant>,
+    gesture_paused_until: Option<Instant>,
     last_snapshot_at: Option<Instant>,
     last_frame: Option<(u32, u32, Vec<u8>)>,
     has_image: bool,
@@ -117,6 +117,7 @@ struct BackdropCoordinator {
 thread_local! {
     static COORDINATORS: RefCell<HashMap<String, BackdropCoordinator>> =
         RefCell::new(HashMap::new());
+    static LAST_GESTURE_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn recompute_active_flag(map: &HashMap<String, BackdropCoordinator>) {
@@ -125,8 +126,8 @@ fn recompute_active_flag(map: &HashMap<String, BackdropCoordinator>) {
     let now = Instant::now();
     let any_paused = map
         .values()
-        .any(|c| c.zoom_paused_until.is_some_and(|until| now < until));
-    ZOOM_PAUSED.store(any_paused, Ordering::Relaxed);
+        .any(|c| c.gesture_paused_until.is_some_and(|until| now < until));
+    GESTURE_PAUSED.store(any_paused, Ordering::Relaxed);
 }
 
 fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
@@ -173,8 +174,10 @@ fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
 
 fn current_target(app: &AppHandle, win: &str) -> Option<BackdropTarget> {
     let state = app.state::<ShellState>();
-    let snap = state.snapshot_for(win)?;
-    target_from_snapshot(&snap)
+    // The sampler needs only one small copy of the current geometry. Avoid
+    // cloning every tab, favicon and panel on every check.
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    target_from_snapshot(&browser.windows.get(win)?.snapshot)
 }
 
 pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
@@ -188,7 +191,7 @@ pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
             let Some(target) = target else {
                 coord.last_target = None;
                 coord.ready_at = None;
-                coord.zoom_paused_until = None;
+                coord.gesture_paused_until = None;
                 coord.last_snapshot_at = None;
                 coord.last_frame = None;
                 coord.dirty = false;
@@ -228,25 +231,34 @@ pub(super) fn notify_state_changed(app: &AppHandle, win: &str) {
     });
 }
 
-pub(super) fn defer_during_zoom(win: &str) {
+pub(super) fn is_gesture_active() -> bool {
+    GESTURE_PAUSED.load(Ordering::Relaxed)
+        || LAST_GESTURE_AT.with(|cell| {
+            cell.get()
+                .is_some_and(|at| Instant::now().saturating_duration_since(at) < GESTURE_SETTLE)
+        })
+}
+
+pub(super) fn defer_during_gesture(win: &str) {
+    let now = Instant::now();
+    LAST_GESTURE_AT.with(|cell| cell.set(Some(now)));
     if !BACKDROP_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let now = Instant::now();
     COORDINATORS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut()
             && let Some(coord) = map.get_mut(win)
             && coord.last_target.is_some()
         {
-            if coord.zoom_paused_until.is_none_or(|until| now >= until) {
+            if coord.gesture_paused_until.is_none_or(|until| now >= until) {
                 // Prevent an in-flight capture from repainting the chrome mid-gesture.
                 coord.generation = coord.generation.wrapping_add(1);
                 coord.last_frame = None;
                 coord.dirty = true;
                 coord.immediate = true;
             }
-            coord.zoom_paused_until = Some(now + ZOOM_SETTLE);
-            ZOOM_PAUSED.store(true, Ordering::Relaxed);
+            coord.gesture_paused_until = Some(now + GESTURE_SETTLE);
+            GESTURE_PAUSED.store(true, Ordering::Relaxed);
         }
     });
 }
@@ -288,7 +300,7 @@ pub(super) fn attach_webkit(app: &AppHandle, win: &str, view: &webkit2gtk::WebVi
         let win_for_draw = win_label.clone();
         view.connect_draw(move |wv, _| {
             if !BACKDROP_ACTIVE.load(Ordering::Relaxed)
-                || ZOOM_PAUSED.load(Ordering::Relaxed)
+                || GESTURE_PAUSED.load(Ordering::Relaxed)
                 || wv.is_loading()
             {
                 return glib::Propagation::Proceed;
@@ -359,7 +371,7 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 coord.timer_active = false;
                 coord.last_target = None;
                 coord.ready_at = None;
-                coord.zoom_paused_until = None;
+                coord.gesture_paused_until = None;
                 coord.last_snapshot_at = None;
                 coord.last_frame = None;
                 coord.dirty = false;
@@ -381,13 +393,13 @@ fn start_sampler_loop(app: AppHandle, win: String) {
 
             if coord.pending
                 || coord.ready_at.is_some_and(|ready| now < ready)
-                || coord.zoom_paused_until.is_some_and(|until| now < until)
+                || coord.gesture_paused_until.is_some_and(|until| now < until)
                 || !coord.dirty
             {
                 recompute_active_flag(&map);
                 return Some(None);
             }
-            coord.zoom_paused_until = None;
+            coord.gesture_paused_until = None;
 
             // Throttle steady-state resamples once an image is already displayed.
             if coord.has_image
@@ -441,6 +453,26 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                 SnapshotOptions::NONE,
                 gio::Cancellable::NONE,
                 move |result| {
+                    // A gesture or tab change may have invalidated an in-flight
+                    // snapshot. Check before mapping and downsampling its pixels.
+                    let stale = COORDINATORS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        let Some(coord) = map.get_mut(&win_clone) else {
+                            return true;
+                        };
+                        if coord.generation == expected_gen && coord.last_target == Some(target) {
+                            return false;
+                        }
+                        coord.pending = false;
+                        if coord.last_target.is_some() {
+                            coord.dirty = true;
+                            coord.immediate = true;
+                        }
+                        true
+                    });
+                    if stale {
+                        return;
+                    }
                     let snapshot = result
                         .ok()
                         .and_then(|surface| ImageSurface::try_from(surface).ok());

@@ -285,9 +285,8 @@ pub fn has_pipewire_alsa_bridge_in(conf_dirs: &[&Path], lib_dirs: &[&Path]) -> b
 /// Default `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` for Windows WebView2 memory efficiency.
 ///
 /// Caps Chromium's renderer process pool based on host RAM (mirroring Linux's bounded
-/// WebProcess pool) and disables Chromium's in-RAM BackForwardCache (`BackForwardCache`)
-/// so navigated-away pages release their DOM and V8 heaps promptly while HTTP disk caching
-/// keeps back/forward navigation responsive.
+/// WebProcess pool) while keeping Chromium's BackForwardCache enabled so history
+/// back/forward navigation stays instant (mirroring Linux's WebKit page cache).
 pub fn default_windows_webview2_browser_args(total_ram_mib: u64) -> String {
     let renderer_limit = if total_ram_mib >= 24 * 1024 {
         6
@@ -296,7 +295,13 @@ pub fn default_windows_webview2_browser_args(total_ram_mib: u64) -> String {
     } else {
         3
     };
-    format!("--renderer-process-limit={renderer_limit} --disable-features=BackForwardCache")
+    format!("--renderer-process-limit={renderer_limit}")
+}
+
+/// Returns `true` on 8 GiB-or-smaller machines where WebKit's JavaScriptCore should
+/// age out cold startup code blocks earlier without disabling JIT or normal GC.
+pub fn should_enable_jsc_eager_code_jettison(total_ram_bytes: u64) -> bool {
+    (1..=8 * 1024 * 1024 * 1024).contains(&total_ram_bytes)
 }
 
 /// Default `GST_PLUGIN_FEATURE_RANK` overrides for Linux WebKitGTK media playback.
@@ -451,15 +456,31 @@ mod tests {
     }
 
     #[test]
-    fn windows_webview2_browser_args_scale_renderer_limit_and_disable_bfcache() {
+    fn windows_webview2_browser_args_scale_renderer_limit_and_preserve_bfcache() {
         let low = default_windows_webview2_browser_args(8 * 1024);
         assert!(low.contains("--renderer-process-limit=3"));
-        assert!(low.contains("--disable-features=BackForwardCache"));
+        assert!(!low.contains("BackForwardCache"));
 
         let mid = default_windows_webview2_browser_args(16 * 1024);
         assert!(mid.contains("--renderer-process-limit=4"));
+        assert!(!mid.contains("BackForwardCache"));
 
         let high = default_windows_webview2_browser_args(32 * 1024);
         assert!(high.contains("--renderer-process-limit=6"));
+        assert!(!high.contains("BackForwardCache"));
+    }
+
+    #[test]
+    fn jsc_eager_code_jettison_targets_small_ram_machines() {
+        assert!(!should_enable_jsc_eager_code_jettison(0));
+        assert!(should_enable_jsc_eager_code_jettison(
+            4 * 1024 * 1024 * 1024
+        ));
+        assert!(should_enable_jsc_eager_code_jettison(
+            8 * 1024 * 1024 * 1024
+        ));
+        assert!(!should_enable_jsc_eager_code_jettison(
+            16 * 1024 * 1024 * 1024
+        ));
     }
 }
