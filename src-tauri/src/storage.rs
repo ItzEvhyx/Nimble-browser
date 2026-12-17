@@ -544,10 +544,11 @@ pub mod linux {
         let favicons_dir = profile_dir.join("favicons");
         let _ = fs::create_dir_all(&favicons_dir);
 
-        let mut mps = crate::build_memory_pressure_settings();
+        let mps = crate::build_memory_pressure_settings();
         static NETWORK_PRESSURE_INIT: std::sync::Once = std::sync::Once::new();
         NETWORK_PRESSURE_INIT.call_once(|| {
-            WebsiteDataManager::set_memory_pressure_settings(&mut mps);
+            let mut net_mps = crate::build_network_memory_pressure_settings();
+            WebsiteDataManager::set_memory_pressure_settings(&mut net_mps);
         });
 
         let data_manager = WebsiteDataManager::builder()
@@ -574,7 +575,7 @@ pub mod linux {
             .memory_pressure_settings(&mps)
             .build();
         crate::attach_procname_web_extension(&context);
-        context.set_cache_model(CacheModel::WebBrowser);
+        context.set_cache_model(CacheModel::DocumentBrowser);
         context.set_favicon_database_directory(Some(&favicons_dir.to_string_lossy()));
 
         if let Some(cookie_mgr) = data_manager.cookie_manager() {

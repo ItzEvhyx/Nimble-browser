@@ -553,6 +553,15 @@ pub fn compute_content_corner_mask(snapshot: &ShellSnapshot, tab_id: u64) -> Con
     }
 }
 
+/// Clean macOS Safari User-Agent for `WKWebView` content tabs.
+///
+/// Raw `WKWebView` omits `Version/... Safari/605.1.15`, causing sites such as Facebook,
+/// Messenger, Instagram, and Vimeo to classify Nimble as an unsupported embedded WebView
+/// and break or downgrade chat video / MSE playback. Advertising standard macOS Safari
+/// restores native Apple WebKit AVFoundation video playback and OAuth sign-in flows.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const MACOS_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+
 #[cfg(target_os = "windows")]
 pub mod windows {
     use super::windows_vk_to_key_name;
@@ -562,10 +571,11 @@ pub mod windows {
     use tauri::{AppHandle, Webview};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, GetAvailableCoreWebView2BrowserVersionString,
-        ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2Settings2,
+        ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2_19, ICoreWebView2Settings2,
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -1020,6 +1030,24 @@ pub mod windows {
         });
     }
 
+    /// Hints WebView2 to shed decoded caches, idle V8 heaps, and GPU tile buffers when a tab is
+    /// hidden (`low = true`) and restore normal memory budgets when visible (`low = false`),
+    /// without discarding DOM state or interrupting background audio/downloads.
+    pub fn set_memory_usage_low(webview: &Webview, low: bool) {
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let _ = webview.with_webview(move |platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2()
+                && let Ok(core19) = core.cast::<ICoreWebView2_19>()
+            {
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        });
+    }
+
     pub fn sync_back_forward_state(app: &AppHandle, win: &str, tab_id: u64, webview: &Webview) {
         let app_h = app.clone();
         let win_l = win.to_string();
@@ -1311,10 +1339,11 @@ pub mod windows {
 pub mod macos {
     use super::{build_media_mute_js, macos_key_to_key_name};
     use block2::RcBlock;
-    use objc2::MainThreadMarker;
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::{MainThreadMarker, sel};
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindowOrderingMode};
     use objc2_quartz_core::CACornerMask;
-    use objc2_web_kit::WKWebView;
+    use objc2_web_kit::{WKInactiveSchedulingPolicy, WKWebView};
     use std::collections::HashMap;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1450,6 +1479,25 @@ pub mod macos {
 
     pub fn set_muted(webview: &Webview, muted: bool) {
         let _ = webview.eval(build_media_mute_js(muted));
+    }
+
+    /// Configures macOS `WKWebView` preferences for full HTML5 video fullscreen support
+    /// (Facebook/Messenger, YouTube, Vimeo) and automatic background-tab CPU/memory throttling
+    /// when hidden (Apple WebKit never throttles tabs that are actively playing media or loading).
+    pub fn configure_content_webview(webview: &Webview) {
+        let _ = webview.with_webview(|platform| unsafe {
+            let ptr = platform.inner().cast::<WKWebView>();
+            if let Some(wk) = ptr.as_ref() {
+                let config = wk.configuration();
+                let prefs = config.preferences();
+                if prefs.respondsToSelector(sel!(setElementFullscreenEnabled:)) {
+                    prefs.setElementFullscreenEnabled(true);
+                }
+                if prefs.respondsToSelector(sel!(setInactiveSchedulingPolicy:)) {
+                    prefs.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::Throttle);
+                }
+            }
+        });
     }
 
     pub fn sync_back_forward_state(app: &AppHandle, win: &str, tab_id: u64, webview: &Webview) {
@@ -1830,5 +1878,12 @@ mod tests {
             compute_non_linux_chrome_mode(&snap, false, false),
             NonLinuxChromeMode::AboveFullViewport
         );
+    }
+
+    #[test]
+    fn macos_safari_user_agent_advertises_full_safari_for_media_compatibility() {
+        assert!(MACOS_SAFARI_USER_AGENT.contains("Macintosh"));
+        assert!(MACOS_SAFARI_USER_AGENT.contains("Version/"));
+        assert!(MACOS_SAFARI_USER_AGENT.contains("Safari/605.1.15"));
     }
 }

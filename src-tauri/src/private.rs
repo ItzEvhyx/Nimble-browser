@@ -54,7 +54,7 @@ fn create_context(block_third_party_cookies: bool) -> webkit2gtk::WebContext {
         .memory_pressure_settings(&mps)
         .build();
     crate::attach_procname_web_extension(&context);
-    context.set_cache_model(CacheModel::WebBrowser);
+    context.set_cache_model(CacheModel::DocumentBrowser);
     apply_cookie_policy(&context, block_third_party_cookies);
     context
 }
@@ -108,6 +108,7 @@ pub(super) fn release_context(id: u64) {
             slot.take();
         }
     });
+    crate::clear_web_process_pool_for_profile(Some(id));
 }
 
 pub(super) fn open(app: &AppHandle, state: &ShellState, source: &str) -> Result<(), String> {
@@ -160,32 +161,34 @@ mod tests {
 
     #[test]
     fn private_cookie_switch_sets_webkits_accept_policy() {
-        if gtk::init().is_err() {
-            eprintln!("Skipping the private WebKit policy test without a display");
-            return;
-        }
+        crate::tests::run_on_test_gtk_thread(|| {
+            if gtk::init().is_err() {
+                eprintln!("Skipping the private WebKit policy test without a display");
+                return;
+            }
 
-        let context = create_context(true);
-        assert!(context.is_ephemeral());
-        let data = context.website_data_manager().unwrap();
-        assert!(data.is_ephemeral());
-        assert!(!data.is_itp_enabled());
+            let context = create_context(true);
+            assert!(context.is_ephemeral());
+            let data = context.website_data_manager().unwrap();
+            assert!(data.is_ephemeral());
+            assert!(!data.is_itp_enabled());
 
-        let cookies = context.cookie_manager().unwrap();
-        let main = glib::MainContext::default();
-        assert_eq!(
-            main.block_on(cookies.accept_policy_future()).unwrap(),
-            CookieAcceptPolicy::NoThirdParty
-        );
-        apply_cookie_policy(&context, false);
-        assert_eq!(
-            main.block_on(cookies.accept_policy_future()).unwrap(),
-            CookieAcceptPolicy::Always
-        );
-        apply_cookie_policy(&context, true);
-        assert_eq!(
-            main.block_on(cookies.accept_policy_future()).unwrap(),
-            CookieAcceptPolicy::NoThirdParty
-        );
+            let cookies = context.cookie_manager().unwrap();
+            let main = glib::MainContext::default();
+            assert_eq!(
+                main.block_on(cookies.accept_policy_future()).unwrap(),
+                CookieAcceptPolicy::NoThirdParty
+            );
+            apply_cookie_policy(&context, false);
+            assert_eq!(
+                main.block_on(cookies.accept_policy_future()).unwrap(),
+                CookieAcceptPolicy::Always
+            );
+            apply_cookie_policy(&context, true);
+            assert_eq!(
+                main.block_on(cookies.accept_policy_future()).unwrap(),
+                CookieAcceptPolicy::NoThirdParty
+            );
+        });
     }
 }

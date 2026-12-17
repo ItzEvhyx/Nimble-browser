@@ -561,6 +561,15 @@ export function createWallpaperControls(
     });
   }
 
+  function releasePickerThumbnails(): void {
+    for (const card of cards.values()) {
+      releaseImage(card.thumbnail);
+      card.thumbnail = null;
+      card.root.remove();
+    }
+    cards.clear();
+  }
+
   function finalizeClose(restoreFocus: boolean): void {
     closing = false;
     stopDeckMotion();
@@ -570,6 +579,7 @@ export function createWallpaperControls(
     if (dialog.open) {
       dialog.close();
     }
+    releasePickerThumbnails();
     trigger.setAttribute("aria-expanded", "false");
     if (restoreFocus) {
       trigger.focus({ preventScroll: true });
@@ -846,10 +856,17 @@ export function createWallpaperControls(
       state = next;
       trigger.hidden = !state || !allowPicker;
       if (state) {
-        if (allowPicker) renderPicker(true);
+        if (allowPicker && dialog.open) renderPicker(true);
         void updateBackground();
-      } else if (wasOnNewTab) {
-        closePicker(false, true);
+      } else {
+        if (wasOnNewTab) {
+          closePicker(false, true);
+        }
+        // Release decoded full-resolution wallpaper bitmaps while browsing web pages;
+        // returning to New Tab re-decodes cleanly via `updateBackground()`.
+        requestSequence += 1;
+        requestedAsset = undefined;
+        displayWallpaper(null);
       }
     },
   };

@@ -42,11 +42,9 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     });
   }
 
-  void invoke<BetterMarksState>("ext_bettermarks_load_state")
-    .then((loaded) => {
-      if (loaded.settings.customShortcuts) {
-        cachedShortcuts = { ...BETTERMARKS_DEFAULT_SHORTCUTS, ...loaded.settings.customShortcuts };
-      }
+  void invoke<BetterMarksShortcutMap>("ext_bettermarks_shortcuts")
+    .then((shortcuts) => {
+      cachedShortcuts = { ...BETTERMARKS_DEFAULT_SHORTCUTS, ...shortcuts };
       refreshExtensionsMenu();
     })
     .catch(() => {

@@ -290,15 +290,15 @@ impl DownloadStore {
         };
     }
 
-    pub fn mark_completed(&mut self, id: u64) {
-        self.mark_completed_at(id, now_epoch_ms());
+    pub fn mark_completed(&mut self, id: u64) -> bool {
+        self.mark_completed_at(id, now_epoch_ms())
     }
 
-    pub fn mark_completed_at(&mut self, id: u64, now_ms: u64) {
+    pub fn mark_completed_at(&mut self, id: u64, now_ms: u64) -> bool {
         self.active_metrics.remove(&id);
         if let Some(item) = self.items.iter_mut().find(|d| d.id == id) {
             if item.status != DownloadStatus::InProgress {
-                return;
+                return false;
             }
             item.status = DownloadStatus::Completed;
             item.progress = 1.0;
@@ -319,7 +319,9 @@ impl DownloadStore {
                     item.file_exists = false;
                 }
             }
+            return true;
         }
+        false
     }
 
     pub fn mark_cancelled(&mut self, id: u64) {

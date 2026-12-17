@@ -131,6 +131,7 @@ fn main() {
             "autofill_active_tab",
             "translate_text",
             "copy_plain_text",
+            "ext_bettermarks_shortcuts",
             "ext_bettermarks_load_state",
             "ext_bettermarks_save_state",
             "ext_bettermarks_save_bg",

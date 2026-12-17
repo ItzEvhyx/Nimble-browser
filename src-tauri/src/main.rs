@@ -12,21 +12,54 @@ fn main() -> ExitCode {
         return ExitCode::from(nimble_lib::run_standalone_uninstall(&args[1..]));
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        // Configure WebView2's shared Chromium environment before Tauri initializes any WebView:
+        // cap renderer process sprawl by host RAM and disable in-RAM BackForwardCache to mirror
+        // Linux's bounded WebProcess pool and page-cache memory budget.
+        // SAFETY: Called at process start before any threads are spawned.
+        if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+            let total_ram_mib =
+                nimble_lib::task_manager::read_system_total_memory_bytes() / (1024 * 1024);
+            let effective_mib = if total_ram_mib > 0 {
+                total_ram_mib
+            } else {
+                8 * 1024
+            };
+            unsafe {
+                std::env::set_var(
+                    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                    nimble_lib::platform::default_windows_webview2_browser_args(effective_mib),
+                );
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
-        // On PipeWire desktops, route GStreamer through `alsasink` (via `pipewire-alsa`) by
-        // ranking `alsasink` above `pulsesink` (266). Unlike `pulsesink`, `alsasink` does not
-        // implement GstStreamVolume, so playbin3 mixes HTML5 <video>.volume in software without
-        // overwriting PipeWire/WirePlumber's per-app volume — while avoiding both WebKitGTK's
-        // crashing experimental WEBKIT_GST_ENABLE_AUDIO_MIXER and `pipewiresink`'s MSE stalls.
+        // On Linux, demote GStreamer's stateless VA-API hardware decoders below software decoders
+        // (`avdec_h264`, `avdec_h265`, `vp9dec`, `av1dec`) so real-world chat/mobile videos do not
+        // abort mid-stream with `MEDIA_ERR_DECODE ("Media failed to decode: Failed to decode data")`.
+        // On PipeWire desktops, also route audio through `alsasink` (via `pipewire-alsa`) by
+        // ranking `alsasink` above `pulsesink` (266) so playbin3 mixes HTML5 `<video>.volume` in
+        // software without overwriting PipeWire/WirePlumber's per-app volume — while avoiding both
+        // WebKitGTK's crashing experimental WEBKIT_GST_ENABLE_AUDIO_MIXER and `pipewiresink`'s MSE stalls.
         // SAFETY: Called at process start before any threads are spawned.
         let pipewire_alsa_ready = std::env::var_os("XDG_RUNTIME_DIR")
             .map(|dir| std::path::Path::new(&dir).join("pipewire-0").exists())
             .unwrap_or(false)
             && nimble_lib::platform::has_pipewire_alsa_bridge();
         unsafe {
-            if pipewire_alsa_ready && std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
-                std::env::set_var("GST_PLUGIN_FEATURE_RANK", "alsasink:300");
+            if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+                std::env::set_var("MALLOC_ARENA_MAX", "2");
+            }
+            if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+                std::env::set_var(
+                    "GST_PLUGIN_FEATURE_RANK",
+                    nimble_lib::platform::default_linux_gst_plugin_feature_rank(
+                        pipewire_alsa_ready,
+                    ),
+                );
             }
             if std::env::var_os("PIPEWIRE_PROPS").is_none() {
                 std::env::set_var(

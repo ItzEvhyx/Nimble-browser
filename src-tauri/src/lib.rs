@@ -33,7 +33,7 @@ pub mod system_integration;
 mod tab_actions;
 mod tab_drag;
 mod tab_layout;
-mod task_manager;
+pub mod task_manager;
 pub mod uninstall;
 mod updater;
 mod wallpapers;
@@ -65,8 +65,8 @@ use url::Url;
 
 use crate::downloads::{DownloadRecord, DownloadStore, now_epoch_ms};
 use crate::extensions::bettermarks::{
-    BETTERMARKS_EXT_ID, BetterMarksState, BetterMarksStore, ImportedJsonFile, SavedBgAsset,
-    matches_shortcut_combo,
+    BETTERMARKS_EXT_ID, BetterMarksShortcutMap, BetterMarksState, BetterMarksStore,
+    ImportedJsonFile, SavedBgAsset, matches_shortcut_combo,
 };
 use crate::fixture::LoopbackFixtureServer;
 use crate::history::{HistoryEntry, HistoryStore};
@@ -500,6 +500,9 @@ struct ContentLayer {
 }
 
 #[cfg(target_os = "linux")]
+type WebProcessBucket = Vec<glib::WeakRef<webkit2gtk::WebView>>;
+
+#[cfg(target_os = "linux")]
 thread_local! {
     static ACTIVE_DOWNLOADS: RefCell<HashMap<(Option<u64>, u64), webkit2gtk::Download>> =
         RefCell::new(HashMap::new());
@@ -519,6 +522,12 @@ thread_local! {
     static INSPECTOR_VIEW_HOOKED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     static BYPASS_RELOAD_ON_COMMIT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static CONTEXT_MENU_CSS: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    // Bounded WebProcess pool per profile (`None` = regular, `Some(id)` = private session).
+    // Each bucket holds WeakRefs to content WebViews sharing one WebKitWebProcess via
+    // `related_view`, preventing unbounded per-tab GPU/Mesa/JSC process duplication while
+    // keeping regular, private, and shell contexts strictly isolated.
+    static WEB_PROCESS_POOL: RefCell<HashMap<Option<u64>, Vec<WebProcessBucket>>> =
+        RefCell::new(HashMap::new());
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1667,6 +1676,8 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
             && let Some(view) = app.get_webview(&content_label(tab.id))
         {
             let _ = view.hide();
+            #[cfg(target_os = "windows")]
+            platform::webview::windows::set_memory_usage_low(&view, true);
         }
     }
 
@@ -1692,6 +1703,8 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
                     );
                 }
                 if newly_shown {
+                    #[cfg(target_os = "windows")]
+                    platform::webview::windows::set_memory_usage_low(&view, false);
                     let _ = view.show();
                 }
             }
@@ -3918,6 +3931,9 @@ fn remove_linux_content_tab(app: &AppHandle, win: &str, id: u64, destroy_widget:
         BYPASS_RELOAD_ON_COMMIT.with(|cell| {
             cell.borrow_mut().remove(&id);
         });
+        LAST_SPELL_CONTEXT.with(|cell| {
+            cell.borrow_mut().remove(&(win_label.clone(), id));
+        });
         INSPECTOR_OPEN_TABS.with(|cell| {
             cell.borrow_mut().remove(&id);
         });
@@ -3982,10 +3998,13 @@ fn remove_linux_content_tab(app: &AppHandle, win: &str, id: u64, destroy_widget:
                 }
             }
             if destroy_widget && let Some(wv) = wv {
+                remove_view_from_web_process_pool(&wv);
                 use gtk::prelude::WidgetExtManual;
                 unsafe {
                     wv.destroy();
                 }
+            } else if let Some(ref wv) = wv {
+                remove_view_from_web_process_pool(wv);
             }
         }
     });
@@ -3995,8 +4014,17 @@ fn remove_linux_content_tab(app: &AppHandle, win: &str, id: u64, destroy_widget:
 fn remove_linux_window_layer(app: &AppHandle, win: &str) {
     let win_label = win.to_string();
     let _ = app.run_on_main_thread(move || {
-        CONTENT_LAYERS.with(|cell| {
-            cell.borrow_mut().remove(&win_label);
+        let removed_views: Vec<webkit2gtk::WebView> = CONTENT_LAYERS.with(|cell| {
+            cell.borrow_mut()
+                .remove(&win_label)
+                .map(|layer| layer.content_views.into_values().collect())
+                .unwrap_or_default()
+        });
+        for wv in &removed_views {
+            remove_view_from_web_process_pool(wv);
+        }
+        LAST_SPELL_CONTEXT.with(|cell| {
+            cell.borrow_mut().retain(|(w, _), _| w != &win_label);
         });
         tab_drag::linux::detach_window(&win_label);
     });
@@ -4842,6 +4870,16 @@ fn apply_overlay_selection(
     Some(snapshot)
 }
 
+/// Reveals the floating browser controls (and opens the Downloads overlay when requested or when
+/// no other overlay is currently active) for a download lifecycle event (start or completion).
+/// Users can still dismiss the controls mid-download; progress ticks never re-open them.
+fn reveal_browser_controls_for_download(inner: &mut ShellInner, force_downloads_overlay: bool) {
+    inner.tools_requested = true;
+    if force_downloads_overlay || inner.snapshot.active_overlay.is_none() {
+        inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+    }
+}
+
 fn dismiss_tools_and_overlays(
     app: &AppHandle,
     state: &ShellState,
@@ -5037,7 +5075,7 @@ fn attach_webkit_downloads(
                         )
                     });
                 if let Some(inner) = browser.windows.get_mut(&target_win) {
-                    inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+                    reveal_browser_controls_for_download(inner, true);
                 }
                 (destination_str, id)
             } else {
@@ -5136,7 +5174,7 @@ fn attach_webkit_downloads(
                         )
                     });
                 if let Some(inner) = browser.windows.get_mut(&target_win) {
-                    inner.snapshot.active_overlay = Some(ActiveOverlay::Downloads);
+                    reveal_browser_controls_for_download(inner, true);
                 }
                 (destination_str, id)
             };
@@ -5216,9 +5254,14 @@ fn attach_webkit_downloads(
                     });
                     let state = app_h.state::<ShellState>();
                     sync_shared_mutation_and_broadcast(&app_h, &state, &win_h, |browser| {
-                        browser.edit_downloads(profile, Some(&state.downloads_path), |downloads| {
-                            downloads.mark_completed(download_id);
-                        });
+                        let completed = browser
+                            .edit_downloads(profile, Some(&state.downloads_path), |downloads| {
+                                downloads.mark_completed(download_id)
+                            })
+                            .unwrap_or(false);
+                        if completed && let Some(inner) = browser.windows.get_mut(&win_h) {
+                            reveal_browser_controls_for_download(inner, false);
+                        }
                     });
                 });
             }
@@ -5228,28 +5271,157 @@ fn attach_webkit_downloads(
     });
 }
 
+/// Returns the target maximum number of shared content `WebKitWebProcess` buckets per
+/// profile on Linux, scaled to host RAM so Nimble avoids spawning a fresh Mesa/EGL/Skia/JSC
+/// process for every tab while preserving multi-core responsiveness and fault isolation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_web_process_pool_limit(total_ram_mib: u64) -> usize {
+    if total_ram_mib >= 24 * 1024 {
+        4
+    } else if total_ram_mib >= 10 * 1024 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Returns `(limit_mib, conservative_threshold, strict_threshold, poll_interval_secs)` for a
+/// single `WebKitWebProcess`. Remember `WebKitMemoryPressureSettings::memory_limit` is applied
+/// per-process (not browser-wide), and `kill_threshold` stays `0.0` so heavy apps are trimmed
+/// cleanly via GC and cache eviction without ever being terminated.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn web_process_memory_pressure_budget(total_ram_mib: u64) -> (u32, f64, f64, f64) {
+    if total_ram_mib >= 16 * 1024 {
+        (1024, 0.55, 0.85, 10.0)
+    } else if total_ram_mib >= 10 * 1024 {
+        (768, 0.50, 0.80, 10.0)
+    } else {
+        (512, 0.50, 0.80, 8.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_total_ram_mib() -> u64 {
+    let bytes = task_manager::read_system_total_memory_bytes();
+    if bytes > 0 {
+        bytes / (1024 * 1024)
+    } else {
+        8 * 1024
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prune_profile_pool_buckets(buckets: &mut Vec<WebProcessBucket>) {
+    for bucket in buckets.iter_mut() {
+        bucket.retain(|w| w.upgrade().is_some());
+    }
+    buckets.retain(|bucket| !bucket.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_pooled_anchor_view(profile: Option<u64>) -> Option<(usize, webkit2gtk::WebView)> {
+    let limit = linux_web_process_pool_limit(host_total_ram_mib());
+    WEB_PROCESS_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let buckets = pool.entry(profile).or_default();
+        prune_profile_pool_buckets(buckets);
+        if buckets.len() < limit {
+            return None;
+        }
+        buckets
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| b.len())
+            .and_then(|(idx, b)| {
+                b.iter()
+                    .find_map(|w| w.upgrade())
+                    .map(|anchor| (idx, anchor))
+            })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn register_pooled_view(profile: Option<u64>, slot_idx: Option<usize>, view: &webkit2gtk::WebView) {
+    use glib::object::ObjectExt;
+    let weak = view.downgrade();
+    WEB_PROCESS_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let buckets = pool.entry(profile).or_default();
+        if let Some(idx) = slot_idx
+            && let Some(bucket) = buckets.get_mut(idx)
+        {
+            bucket.push(weak);
+            return;
+        }
+        buckets.push(vec![weak]);
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn register_related_child_view(opener: &webkit2gtk::WebView, child: &webkit2gtk::WebView) {
+    use glib::object::{ObjectExt, ObjectType};
+    let opener_ptr = opener.as_ptr() as usize;
+    let weak_child = child.downgrade();
+    WEB_PROCESS_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        for buckets in pool.values_mut() {
+            for bucket in buckets.iter_mut() {
+                if bucket.iter().any(|w| {
+                    w.upgrade()
+                        .is_some_and(|v| v.as_ptr() as usize == opener_ptr)
+                }) {
+                    bucket.push(weak_child);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn remove_view_from_web_process_pool(view: &webkit2gtk::WebView) {
+    use glib::object::ObjectType;
+    let ptr = view.as_ptr() as usize;
+    WEB_PROCESS_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        for buckets in pool.values_mut() {
+            for bucket in buckets.iter_mut() {
+                bucket.retain(|w| w.upgrade().is_some_and(|v| v.as_ptr() as usize != ptr));
+            }
+            buckets.retain(|b| !b.is_empty());
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_web_process_pool_for_profile(profile: Option<u64>) {
+    WEB_PROCESS_POOL.with(|cell| {
+        cell.borrow_mut().remove(&profile);
+    });
+}
+
 #[cfg(target_os = "linux")]
 fn build_memory_pressure_settings() -> webkit2gtk::MemoryPressureSettings {
     let mut mps = webkit2gtk::MemoryPressureSettings::new();
-    // Scale the soft memory limit with host RAM (2–4 GiB on modern desktops, kill disabled)
-    // so WebAssembly/WebGL apps like Figma never thrash GC or purge decoded tiles at ~600 MiB,
-    // while still trimming runaway infinite-scroll heaps.
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let total_mib = (sys.total_memory() / (1024 * 1024)) as u32;
-    let limit_mib = if total_mib >= 12 * 1024 {
-        (total_mib / 4).clamp(2560, 4096)
-    } else if total_mib >= 6 * 1024 {
-        2048
-    } else {
-        1536
-    };
+    let (limit_mib, conservative, strict, poll_secs) =
+        web_process_memory_pressure_budget(host_total_ram_mib());
     mps.set_memory_limit(limit_mib);
     // Raise strict threshold before conservative threshold so conservative < strict holds.
-    mps.set_strict_threshold(0.90);
-    mps.set_conservative_threshold(0.75);
+    mps.set_strict_threshold(strict);
+    mps.set_conservative_threshold(conservative);
     mps.set_kill_threshold(0.0);
-    mps.set_poll_interval(30.0);
+    mps.set_poll_interval(poll_secs);
+    mps
+}
+
+#[cfg(target_os = "linux")]
+fn build_network_memory_pressure_settings() -> webkit2gtk::MemoryPressureSettings {
+    let mut mps = webkit2gtk::MemoryPressureSettings::new();
+    mps.set_memory_limit(192);
+    mps.set_strict_threshold(0.80);
+    mps.set_conservative_threshold(0.50);
+    mps.set_kill_threshold(0.0);
+    mps.set_poll_interval(15.0);
     mps
 }
 
@@ -5263,7 +5435,7 @@ fn configure_content_web_context(app: &AppHandle, wv: &webkit2gtk::WebView) {
 
     static NETWORK_PRESSURE_CONFIGURED: std::sync::Once = std::sync::Once::new();
     NETWORK_PRESSURE_CONFIGURED.call_once(|| {
-        let mut mps = build_memory_pressure_settings();
+        let mut mps = build_network_memory_pressure_settings();
         WebsiteDataManager::set_memory_pressure_settings(&mut mps);
     });
 
@@ -5279,8 +5451,9 @@ fn configure_content_web_context(app: &AppHandle, wv: &webkit2gtk::WebView) {
         return;
     }
 
-    // Use WebBrowser cache model so image-heavy infinite-scroll sites keep decoded tiles resident.
-    ctx.set_cache_model(CacheModel::WebBrowser);
+    // Use DocumentBrowser cache model to balance fast subresource reuse with bounded per-process
+    // decoded-resource memory (avoiding WebBrowser's oversized dead-resource cache).
+    ctx.set_cache_model(CacheModel::DocumentBrowser);
 
     // Enable WebKitGTK's persistent favicon database so tabs receive native site favicons.
     let state = app.state::<ShellState>();
@@ -5316,13 +5489,13 @@ fn cairo_surface_to_png_data_url(surface: &gtk::cairo::Surface) -> Option<String
         if sw <= 0 || sh <= 0 {
             return None;
         }
-        let max_dim = sw.max(sh).clamp(16, 128);
+        let max_dim = sw.max(sh).clamp(16, 64);
         (max_dim, max_dim, Some((img, f64::from(sw), f64::from(sh))))
     } else {
         (64, 64, None)
     };
 
-    let target = ImageSurface::create(Format::ARgb32, target_w, target_h).ok()?;
+    let mut target = ImageSurface::create(Format::ARgb32, target_w, target_h).ok()?;
     let ctx = Context::new(&target).ok()?;
 
     if let Some((img, sw, sh)) = img_opt {
@@ -5339,8 +5512,43 @@ fn cairo_surface_to_png_data_url(surface: &gtk::cairo::Surface) -> Option<String
     ctx.paint().ok()?;
     drop(ctx);
 
-    let pixbuf = gdk::pixbuf_get_from_surface(&target, 0, 0, target_w, target_h)?;
-    let png = pixbuf.save_to_bufferv("png", &[]).ok()?;
+    // Encode directly in-process via `image`'s PNG encoder instead of gdk-pixbuf
+    // `save_to_bufferv`, avoiding external glycin/bwrap image-loader helper processes.
+    use image::ImageEncoder;
+    let w = target_w as usize;
+    let h = target_h as usize;
+    let stride = target.stride() as usize;
+    let data = target.data().ok()?;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = &data[y * stride..y * stride + w * 4];
+        for px in row.as_chunks::<4>().0 {
+            let pixel = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+            let [a, r_pre, g_pre, b_pre] = pixel.to_be_bytes();
+            let (r, g, b) = if a == 0 {
+                (0, 0, 0)
+            } else if a == 255 {
+                (r_pre, g_pre, b_pre)
+            } else {
+                let af = u32::from(a);
+                (
+                    ((u32::from(r_pre) * 255 + af / 2) / af).min(255) as u8,
+                    ((u32::from(g_pre) * 255 + af / 2) / af).min(255) as u8,
+                    ((u32::from(b_pre) * 255 + af / 2) / af).min(255) as u8,
+                )
+            };
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let mut png = Vec::with_capacity(4096);
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &rgba,
+            target_w as u32,
+            target_h as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
     if png.is_empty() || png.len() > 96 * 1024 {
         return None;
     }
@@ -6197,40 +6405,220 @@ fn apply_preferences_to_open_webviews(app: &AppHandle, prefs: &UserPreferences) 
 }
 
 #[cfg(target_os = "linux")]
+const LINUX_CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+#[cfg(target_os = "linux")]
+const LINUX_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+/// Returns the Linux WebKitGTK User-Agent for `raw_url`.
+///
+/// Modern web apps (Facebook/Messenger E2EE chat videos & calling, Telegram Web K/A WebM/AV1,
+/// Vimeo MSE, etc.) disable MSE/WebM/video playback or reject the unsupported `Safari on Linux`
+/// combination when they see `Version/18.0 Safari/605.1.15`, whereas they enable full MSE/media
+/// support under a standard Linux Chrome User-Agent. Only identity providers that strictly verify
+/// WebKit identity (Google Accounts & Apple ID top-level sign-in pages) keep the WebKit Safari UA.
+#[cfg(target_os = "linux")]
+fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return LINUX_CHROME_USER_AGENT;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return LINUX_CHROME_USER_AGENT;
+    }
+    let Some(host) = parsed.host_str() else {
+        return LINUX_CHROME_USER_AGENT;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let path_lower = parsed.path().to_ascii_lowercase();
+
+    let is_google_auth =
+        host_lower == "accounts.google.com" || host_lower == "accounts.youtube.com";
+    let is_embedded_google_widget = path_lower.starts_with("/gsi/")
+        || path_lower.contains("/rotatecookiespage")
+        || path_lower.contains("/iframe");
+    if (is_google_auth && !is_embedded_google_widget)
+        || host_lower == "appleid.apple.com"
+        || host_lower == "idmsa.apple.com"
+        || host_lower == "icloud.com"
+        || host_lower.ends_with(".icloud.com")
+    {
+        return LINUX_SAFARI_USER_AGENT;
+    }
+    LINUX_CHROME_USER_AGENT
+}
+
+#[cfg(target_os = "linux")]
+fn sync_webview_user_agent_for_url(wv: &webkit2gtk::WebView, raw_url: &str) {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+
+    if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+        return;
+    }
+    // Never let an embedded Google One Tap / cookie-rotation iframe flip the parent tab's UA.
+    if let Ok(parsed) = Url::parse(raw_url.trim())
+        && let Some(host) = parsed.host_str()
+    {
+        let h = host.to_ascii_lowercase();
+        let p = parsed.path().to_ascii_lowercase();
+        if (h == "accounts.google.com" || h == "accounts.youtube.com")
+            && (p.starts_with("/gsi/") || p.contains("/rotatecookiespage") || p.contains("/iframe"))
+        {
+            return;
+        }
+    }
+    let target_ua = linux_user_agent_for_url(raw_url);
+    if let Some(settings) = WebViewExt::settings(wv)
+        && settings.user_agent().as_deref() != Some(target_ua)
+    {
+        settings.set_user_agent(Some(target_ua));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn enable_webkit_features_by_id(settings: &webkit2gtk::Settings, feature_ids: &[&str]) -> usize {
+    use glib::translate::ToGlibPtr;
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    type GetAllFeaturesFn = unsafe extern "C" fn() -> *mut c_void;
+    type FeatureListLenFn = unsafe extern "C" fn(*mut c_void) -> usize;
+    type FeatureListGetFn = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;
+    type FeatureListUnrefFn = unsafe extern "C" fn(*mut c_void);
+    type FeatureGetIdFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    type SetFeatureEnabledFn =
+        unsafe extern "C" fn(*mut webkit2gtk::ffi::WebKitSettings, *mut c_void, c_int);
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    // RTLD_DEFAULT is NULL on glibc Linux.
+    unsafe {
+        let get_all = dlsym(
+            std::ptr::null_mut(),
+            c"webkit_settings_get_all_features".as_ptr(),
+        );
+        let list_len = dlsym(
+            std::ptr::null_mut(),
+            c"webkit_feature_list_get_length".as_ptr(),
+        );
+        let list_get = dlsym(std::ptr::null_mut(), c"webkit_feature_list_get".as_ptr());
+        let list_unref = dlsym(std::ptr::null_mut(), c"webkit_feature_list_unref".as_ptr());
+        let feat_id = dlsym(
+            std::ptr::null_mut(),
+            c"webkit_feature_get_identifier".as_ptr(),
+        );
+        let set_enabled = dlsym(
+            std::ptr::null_mut(),
+            c"webkit_settings_set_feature_enabled".as_ptr(),
+        );
+        if get_all.is_null()
+            || list_len.is_null()
+            || list_get.is_null()
+            || list_unref.is_null()
+            || feat_id.is_null()
+            || set_enabled.is_null()
+        {
+            return 0;
+        }
+
+        let get_all: GetAllFeaturesFn = std::mem::transmute(get_all);
+        let list_len: FeatureListLenFn = std::mem::transmute(list_len);
+        let list_get: FeatureListGetFn = std::mem::transmute(list_get);
+        let list_unref: FeatureListUnrefFn = std::mem::transmute(list_unref);
+        let feat_id: FeatureGetIdFn = std::mem::transmute(feat_id);
+        let set_enabled: SetFeatureEnabledFn = std::mem::transmute(set_enabled);
+
+        let list = get_all();
+        if list.is_null() {
+            return 0;
+        }
+        let mut enabled_count = 0usize;
+        let len = list_len(list);
+        for idx in 0..len {
+            let feature = list_get(list, idx);
+            if feature.is_null() {
+                continue;
+            }
+            let id_ptr = feat_id(feature);
+            if id_ptr.is_null() {
+                continue;
+            }
+            if let Ok(id_str) = CStr::from_ptr(id_ptr).to_str()
+                && feature_ids.contains(&id_str)
+            {
+                set_enabled(settings.to_glib_none().0, feature, 1);
+                enabled_count += 1;
+                if enabled_count == feature_ids.len() {
+                    break;
+                }
+            }
+        }
+        list_unref(list);
+        enabled_count
+    }
+}
+
+// Keep OPFS (`FileSystem` / `FileSystemWritableStream` / `AccessHandle`) disabled on WebKitGTK:
+// WebKitGTK 2.54.x's storage backend does not implement `FileSystemSyncAccessHandle` (throwing
+// `NotSupportedError: Backend does not support this operation` in Workers), so exposing
+// `navigator.storage.getDirectory()` tricks E2EE apps like Facebook Messenger into taking their
+// OPFS path instead of their working IndexedDB path and breaks video uploads/blob loading.
+#[cfg(target_os = "linux")]
+const LINUX_CONTENT_WEBKIT_FEATURES: &[&str] =
+    &["SourceBufferChangeType", "StorageAPI", "StorageAPIEstimate"];
+
+#[cfg(target_os = "linux")]
+fn apply_content_webview_settings(settings: &webkit2gtk::Settings) {
+    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt};
+
+    // Explicitly enable persistent HTML5 storage (localStorage, IndexedDB, WebSQL)
+    // so web apps and QR/OAuth logins behave identically to Chrome/Brave across restarts.
+    settings.set_enable_html5_local_storage(true);
+    settings.set_enable_html5_database(true);
+    // Keep GPU compositing permanently active (matching Chromium/Brave) so scrolling does
+    // not fall back to CPU repainting or stagger when media/3D layers enter the viewport.
+    settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+    settings.set_enable_webgl(true);
+    // Explicitly enable full HTML5 media, MediaSource, MediaCapabilities, WebRTC, WebAudio,
+    // inline playback, EME, SourceBuffer.changeType(), and StorageAPI (`navigator.storage.estimate`)
+    // so Facebook/Messenger chat video, Telegram Web, YouTube, and Vimeo work smoothly.
+    settings.set_enable_media(true);
+    settings.set_enable_mediasource(true);
+    settings.set_enable_media_capabilities(true);
+    settings.set_enable_media_stream(true);
+    settings.set_enable_webrtc(true);
+    settings.set_enable_encrypted_media(true);
+    settings.set_enable_webaudio(true);
+    settings.set_media_playback_allows_inline(true);
+    let _ = enable_webkit_features_by_id(settings, LINUX_CONTENT_WEBKIT_FEATURES);
+    // Disable WebKit's in-RAM back/forward page cache so navigated-away pages release
+    // their DOM, JS heap, and decoded images promptly (HTTP disk cache still keeps back/forward fast).
+    settings.set_enable_page_cache(false);
+    settings.set_enable_smooth_scrolling(true);
+    settings.set_enable_site_specific_quirks(true);
+    // Enable Web Inspector in both dev and personal release builds for local development workflows.
+    settings.set_enable_developer_extras(true);
+    settings.set_javascript_can_access_clipboard(true);
+    // Required so async OAuth flows (e.g. `await fetch()` -> `window.open()` for Facebook/Google login)
+    // are not silently dropped after the initial click gesture expires.
+    settings.set_javascript_can_open_windows_automatically(true);
+    settings.set_allow_modal_dialogs(true);
+
+    // Default to a standard Linux Chrome User-Agent so sites like Facebook/Messenger chat,
+    // Telegram Web, and Vimeo do not reject the synthetic `Safari on Linux` combination or
+    // disable MSE/WebM/video playback (`sync_webview_user_agent_for_url` switches to WebKit
+    // Safari UA automatically on Google Accounts / Apple ID sign-in pages).
+    settings.set_user_agent(Some(LINUX_CHROME_USER_AGENT));
+}
+
+#[cfg(target_os = "linux")]
 fn configure_content_webview_settings(wv: &webkit2gtk::WebView) {
-    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
+    use webkit2gtk::WebViewExt;
 
     if let Some(settings) = WebViewExt::settings(wv) {
-        // Explicitly enable persistent HTML5 storage (localStorage, IndexedDB, WebSQL)
-        // so web apps and QR/OAuth logins behave identically to Chrome/Brave across restarts.
-        settings.set_enable_html5_local_storage(true);
-        settings.set_enable_html5_database(true);
-        // Keep GPU compositing permanently active (matching Chromium/Brave) so scrolling does
-        // not fall back to CPU repainting or stagger when media/3D layers enter the viewport.
-        settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
-        settings.set_enable_webgl(true);
-        // Enable WebKit's back/forward page cache for instant back/forward navigation.
-        settings.set_enable_page_cache(true);
-        settings.set_enable_smooth_scrolling(true);
-        settings.set_enable_site_specific_quirks(true);
-        // Enable Web Inspector in both dev and personal release builds for local development workflows.
-        settings.set_enable_developer_extras(true);
-        settings.set_javascript_can_access_clipboard(true);
-        // Required so async OAuth flows (e.g. `await fetch()` -> `window.open()` for Facebook/Google login)
-        // are not silently dropped after the initial click gesture expires.
-        settings.set_javascript_can_open_windows_automatically(true);
-        settings.set_allow_modal_dialogs(true);
-
-        // Ensure a standard Safari WebKit User-Agent (replacing WebKitGTK's synthetic
-        // `Version/60.5` token with `Version/18.0`) so identity providers and session
-        // verifiers (Google/Facebook/Pinterest) recognize Nimble consistently on every load.
-        if let Some(ua) = settings.user_agent() {
-            let ua_str = ua.as_str();
-            if ua_str.contains("Version/60.5") {
-                settings.set_user_agent(Some(&ua_str.replace("Version/60.5", "Version/18.0")));
-            } else if !ua_str.contains("Safari/") {
-                settings.set_user_agent(Some(&format!("{ua_str} Version/18.0 Safari/605.1.15")));
-            }
+        apply_content_webview_settings(&settings);
+        if let Some(uri) = wv.uri() {
+            sync_webview_user_agent_for_url(wv, uri.as_str());
         }
     }
 }
@@ -7326,8 +7714,9 @@ fn attach_webkit_policy_and_new_window(
                     }
                 }
             }
-            // Keep per-site Shields filters synchronized before the next top-level document loads.
+            // Keep per-site Shields filters and User-Agent synchronized before the next document loads.
             sync_webview_shields_for_url(&app_for_policy, view, uri.as_str());
+            sync_webview_user_agent_for_url(view, uri.as_str());
 
             // Apply per-site Autoplay policy natively via WebKitWebsitePolicies.
             if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -7512,7 +7901,9 @@ fn attach_webkit_policy_and_new_window(
             .related_view(opener_wv)
             .user_content_manager(&child_ucm)
             .build();
+        register_related_child_view(opener_wv, &child_wv);
         configure_content_webview_settings(&child_wv);
+        sync_webview_user_agent_for_url(&child_wv, &initial_url);
 
         // Guard redirect chains inside newly spawned popups (e.g. `window.open("about:blank")`
         // followed by a JS redirect into an ad/affiliate popunder such as Shopee) before showing.
@@ -8669,6 +9060,11 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
             );
             chooser.set_select_multiple(request.selects_multiple());
             if let Some(filter) = request.mime_types_filter() {
+                // WebKitGTK's generated GtkFileFilter has a NULL name; xdg-desktop-portal
+                // displays unnamed filters as "[Invalid UTF-8]" and can fail to match files.
+                if filter.name().is_none_or(|name| name.trim().is_empty()) {
+                    filter.set_name(Some("Accepted files"));
+                }
                 chooser.add_filter(filter);
                 let all_files = gtk::FileFilter::new();
                 all_files.set_name(Some("All files"));
@@ -8676,22 +9072,46 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
                 chooser.add_filter(all_files);
             }
 
-            let response = chooser.run();
-            if response == gtk::ResponseType::Accept {
-                let paths: Vec<String> = chooser
-                    .filenames()
-                    .into_iter()
-                    .filter_map(|p| p.to_str().map(str::to_string))
-                    .collect();
-                if paths.is_empty() {
-                    request.cancel();
+            // Use async `show()` + `connect_response` (WebKitGTK's documented pattern) instead of
+            // blocking inside a nested `chooser.run()` main loop, which can race with portal
+            // responses and WebKit IPC.
+            let request_slot = Rc::new(RefCell::new(Some(request.clone())));
+            let chooser_slot: Rc<RefCell<Option<gtk::FileChooserNative>>> =
+                Rc::new(RefCell::new(Some(chooser.clone())));
+            let request_for_resp = Rc::clone(&request_slot);
+            let chooser_for_resp = Rc::clone(&chooser_slot);
+            chooser.connect_response(move |dialog, response| {
+                use gio::prelude::FileExt;
+
+                let Some(req) = request_for_resp.borrow_mut().take() else {
+                    return;
+                };
+                if response == gtk::ResponseType::Accept {
+                    let mut paths: Vec<String> = dialog
+                        .filenames()
+                        .into_iter()
+                        .filter_map(|p| p.to_str().map(str::to_string))
+                        .collect();
+                    if paths.is_empty() {
+                        paths = dialog
+                            .files()
+                            .into_iter()
+                            .filter_map(|f| f.path().and_then(|p| p.to_str().map(str::to_string)))
+                            .collect();
+                    }
+                    if paths.is_empty() {
+                        req.cancel();
+                    } else {
+                        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                        req.select_files(&refs);
+                    }
                 } else {
-                    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-                    request.select_files(&refs);
+                    req.cancel();
                 }
-            } else {
-                request.cancel();
-            }
+                dialog.destroy();
+                chooser_for_resp.borrow_mut().take();
+            });
+            chooser.show();
             true
         });
     }
@@ -9274,6 +9694,7 @@ fn attach_webkit_content_signals_on_view(
         let w = win_label;
         let last_crash = Rc::new(std::cell::Cell::new(None::<Instant>));
         wv.connect_web_process_terminated(move |view, _reason| {
+            remove_view_from_web_process_pool(view);
             let state = app_h.state::<ShellState>();
             let (is_visible, url_opt) = {
                 let browser = state.browser.lock().expect("shell state lock poisoned");
@@ -9416,7 +9837,9 @@ fn create_content_with_session(
         let profile_dir = profile.to_path_buf();
         run_on_gtk_main_sync(app, move || {
             use gtk::prelude::WidgetExt;
-            use webkit2gtk::{BackForwardListExt, WebViewExt, WebViewSessionState};
+            use webkit2gtk::{
+                BackForwardListExt, BackForwardListItemExt, WebViewExt, WebViewSessionState,
+            };
 
             let context = if let Some(pid) = private_id {
                 private::context(&handle, pid)?
@@ -9429,10 +9852,21 @@ fn create_content_with_session(
                 )
             };
             let ucm = create_tab_user_content_manager(&handle, &win, id, url.as_str());
-            let view = webkit2gtk::WebView::builder()
-                .web_context(&context)
-                .user_content_manager(&ucm)
-                .build();
+            let view = if let Some((slot_idx, anchor)) = acquire_pooled_anchor_view(private_id) {
+                let v = webkit2gtk::WebView::builder()
+                    .related_view(&anchor)
+                    .user_content_manager(&ucm)
+                    .build();
+                register_pooled_view(private_id, Some(slot_idx), &v);
+                v
+            } else {
+                let v = webkit2gtk::WebView::builder()
+                    .web_context(&context)
+                    .user_content_manager(&ucm)
+                    .build();
+                register_pooled_view(private_id, None, &v);
+                v
+            };
             // Preserve W3C default white document canvas on content WebViews (never override to
             // dark theme, which breaks sites like Pinterest that rely on default white canvas).
             // Only re-sync shell viewport if a concurrent WM configure actually changed dimensions.
@@ -9461,10 +9895,10 @@ fn create_content_with_session(
                 .snapshot_for(&win)
                 .map(|snap| snap.tab_bounds(id))
                 .unwrap_or(bounds);
-            // Configure settings, UA, policies, and signals BEFORE the first request fires.
-            configure_content_webview_settings(&view);
+            // Configure settings, policies, signals, and URL-aware UA BEFORE the first request fires.
             place_native_content_view(&win, id, &view, fresh_bounds)?;
             attach_webkit_content_signals_on_view(&handle, &win, &view, id, true);
+            sync_webview_user_agent_for_url(&view, url.as_str());
             apply_tab_mute(&handle, &win, id, Some(url.as_str()));
             backdrop::attach_webkit(&handle, &win, &view, id);
 
@@ -9478,6 +9912,9 @@ fn create_content_with_session(
                     .back_forward_list()
                     .and_then(|list| list.current_item())
                 {
+                    if let Some(item_uri) = item.uri() {
+                        sync_webview_user_agent_for_url(&view, item_uri.as_str());
+                    }
                     view.go_to_back_forward_list_item(&item);
                     return Ok(());
                 }
@@ -9857,9 +10294,17 @@ fn create_content_with_session(
                     }
                     let app_h = app_dl.clone();
                     let win_l = win_dl.clone();
+                    let reveal_controls = dl_id.is_some();
                     tauri::async_runtime::spawn(async move {
                         let st = app_h.state::<ShellState>();
-                        let _ = sync_shared_mutation_and_broadcast(&app_h, &st, &win_l, |_| {});
+                        let _ =
+                            sync_shared_mutation_and_broadcast(&app_h, &st, &win_l, |browser| {
+                                if reveal_controls
+                                    && let Some(inner) = browser.windows.get_mut(&win_l)
+                                {
+                                    reveal_browser_controls_for_download(inner, true);
+                                }
+                            });
                     });
                     true
                 }
@@ -9881,24 +10326,34 @@ fn create_content_with_session(
                                     &st,
                                     &win_l,
                                     |browser| {
-                                        browser.edit_downloads(
-                                            profile_id,
-                                            Some(&st.downloads_path),
-                                            |store| {
-                                                if success {
-                                                    store.mark_completed(dl_id);
-                                                    store.set_file_exists(
-                                                        dl_id,
-                                                        final_path.is_file(),
-                                                    );
-                                                } else {
-                                                    store.mark_failed(
-                                                        dl_id,
-                                                        "Download failed".to_string(),
-                                                    );
-                                                }
-                                            },
-                                        );
+                                        let completed = browser
+                                            .edit_downloads(
+                                                profile_id,
+                                                Some(&st.downloads_path),
+                                                |store| {
+                                                    if success {
+                                                        let transitioned =
+                                                            store.mark_completed(dl_id);
+                                                        store.set_file_exists(
+                                                            dl_id,
+                                                            final_path.is_file(),
+                                                        );
+                                                        transitioned
+                                                    } else {
+                                                        store.mark_failed(
+                                                            dl_id,
+                                                            "Download failed".to_string(),
+                                                        );
+                                                        false
+                                                    }
+                                                },
+                                            )
+                                            .unwrap_or(false);
+                                        if completed
+                                            && let Some(inner) = browser.windows.get_mut(&win_l)
+                                        {
+                                            reveal_browser_controls_for_download(inner, false);
+                                        }
                                     },
                                 );
                             }
@@ -9911,7 +10366,9 @@ fn create_content_with_session(
 
         #[cfg(target_os = "macos")]
         {
-            builder = builder.accept_first_mouse(true);
+            builder = builder
+                .accept_first_mouse(true)
+                .user_agent(platform::webview::MACOS_SAFARI_USER_AGENT);
         }
 
         let chrome_scale = {
@@ -9937,12 +10394,18 @@ fn create_content_with_session(
             platform::webview::windows::attach_content_hooks(app, win, id, &view);
             sync_windows_tab_shields_script(app, id, url.as_str(), &view);
         }
+        #[cfg(target_os = "macos")]
+        {
+            platform::webview::macos::configure_content_webview(&view);
+        }
 
         tab_actions::apply_tab_mute(app, win, id, Some(url.as_str()));
 
         clear_non_linux_window_layer_cache(win);
         if !show_now {
             let _ = view.hide();
+            #[cfg(target_os = "windows")]
+            platform::webview::windows::set_memory_usage_low(&view, true);
         } else {
             sync_non_linux_layers(app, win);
             let should_focus_content =
@@ -20227,6 +20690,16 @@ fn get_platform_info() -> platform::PlatformInfo {
 }
 
 #[tauri::command]
+fn ext_bettermarks_shortcuts(
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<BetterMarksShortcutMap, String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let browser = state.browser.lock().expect("shell state lock poisoned");
+    Ok(browser.bettermarks.shortcuts())
+}
+
+#[tauri::command]
 fn ext_bettermarks_load_state(
     webview: Webview,
     state: State<'_, ShellState>,
@@ -21257,8 +21730,13 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             {
+                use webkit2gtk::{CacheModel, WebContextExt, WebsiteDataManager};
+
                 gtk::glib::set_application_name("Nimble");
+                let mut net_mps = build_network_memory_pressure_settings();
+                WebsiteDataManager::set_memory_pressure_settings(&mut net_mps);
                 if let Some(default_ctx) = webkit2gtk::WebContext::default() {
+                    default_ctx.set_cache_model(CacheModel::DocumentViewer);
                     attach_procname_web_extension(&default_ctx);
                 }
             }
@@ -21491,6 +21969,7 @@ pub fn run() {
             autofill_active_tab,
             translate_text,
             copy_plain_text,
+            ext_bettermarks_shortcuts,
             ext_bettermarks_load_state,
             ext_bettermarks_save_state,
             ext_bettermarks_save_bg,
@@ -23400,5 +23879,194 @@ mod tests {
             false,
             "ISO_Left_Tab"
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn run_on_test_gtk_thread<R: Send + 'static>(
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
+        use std::sync::{OnceLock, mpsc};
+
+        static GTK_TX: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
+        let tx = GTK_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            std::thread::Builder::new()
+                .name("nimble-test-gtk".to_string())
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
+                .expect("spawn test gtk thread");
+            tx
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(Box::new(move || {
+            let _ = done_tx.send(f());
+        }))
+        .expect("send job to test gtk thread");
+        done_rx.recv().expect("receive result from test gtk thread")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_content_webview_settings_enable_media_and_mse_features() {
+        assert_eq!(
+            linux_user_agent_for_url("https://www.facebook.com/messages/t/123"),
+            LINUX_CHROME_USER_AGENT
+        );
+        assert_eq!(
+            linux_user_agent_for_url("https://www.messenger.com/t/123"),
+            LINUX_CHROME_USER_AGENT
+        );
+        assert_eq!(
+            linux_user_agent_for_url("https://web.telegram.org/k/"),
+            LINUX_CHROME_USER_AGENT
+        );
+        assert_eq!(
+            linux_user_agent_for_url("https://accounts.google.com/v3/signin/identifier"),
+            LINUX_SAFARI_USER_AGENT
+        );
+        assert_eq!(
+            linux_user_agent_for_url("https://accounts.google.com/gsi/iframe/select"),
+            LINUX_CHROME_USER_AGENT
+        );
+        assert_eq!(
+            linux_user_agent_for_url("https://appleid.apple.com/auth/authorize"),
+            LINUX_SAFARI_USER_AGENT
+        );
+
+        run_on_test_gtk_thread(|| {
+            if gtk::init().is_err() {
+                eprintln!("Skipping WebKitGTK content settings test without a display");
+                return;
+            }
+            use webkit2gtk::SettingsExt;
+
+            let settings = webkit2gtk::Settings::new();
+            apply_content_webview_settings(&settings);
+            assert!(settings.enables_media());
+            assert!(settings.enables_mediasource());
+            assert!(settings.enables_media_capabilities());
+            assert!(settings.enables_media_stream());
+            assert!(settings.enables_webrtc());
+            assert!(settings.enables_encrypted_media());
+            assert!(settings.enables_webaudio());
+            assert!(settings.is_media_playback_allows_inline());
+            assert_eq!(
+                settings.user_agent().as_deref(),
+                Some(LINUX_CHROME_USER_AGENT)
+            );
+            assert_eq!(
+                enable_webkit_features_by_id(&settings, LINUX_CONTENT_WEBKIT_FEATURES),
+                LINUX_CONTENT_WEBKIT_FEATURES.len()
+            );
+        });
+    }
+
+    #[test]
+    fn download_start_and_finish_reveal_browser_controls_while_allowing_mid_download_dismissal() {
+        let home = "https://nimble.local/home";
+        let mut inner = test_shell_inner();
+        let mut ws = WorkspaceStore::default();
+        let qs = QuickSiteStore::default();
+        let pp = PinnedProjectStore::default();
+        let mut dl = DownloadStore::default();
+        let hist = HistoryStore::default();
+        let prefs = UserPreferences::default();
+        let wp = test_wallpaper_store();
+        let shields = ShieldsStore::default();
+        let perms = SitePermissionsStore::default();
+
+        inner.tab_pages.insert(0, ShellPage::Web);
+        inner.navigated_tabs.insert(0);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert!(!inner.snapshot.tools_visible);
+
+        // 1. Download starts -> browser controls and Downloads popup reveal.
+        let id = dl.start_download(
+            "report.pdf".to_string(),
+            "https://example.com/report.pdf".to_string(),
+            None,
+            Some(2048),
+        );
+        reveal_browser_controls_for_download(&mut inner, true);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert!(inner.snapshot.tools_visible);
+        assert_eq!(
+            inner.snapshot.active_overlay,
+            Some(ActiveOverlay::Downloads)
+        );
+
+        // 2. User dismisses browser controls mid-download -> stays hidden across progress ticks.
+        inner.snapshot.active_overlay = None;
+        inner.tools_requested = false;
+        dl.update_progress(id, 1024, Some(2048), 0.5);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert!(!inner.snapshot.tools_visible);
+        assert!(inner.snapshot.has_active_download);
+
+        // 3. Download completes -> browser controls reveal again.
+        assert!(dl.mark_completed(id));
+        reveal_browser_controls_for_download(&mut inner, false);
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert!(inner.snapshot.tools_visible);
+        assert_eq!(
+            inner.snapshot.active_overlay,
+            Some(ActiveOverlay::Downloads)
+        );
+        assert!(!inner.snapshot.has_active_download);
+
+        // 4. Completion does not clobber another open overlay, and cancelled downloads never re-open.
+        let id2 = dl.start_download(
+            "video.mp4".to_string(),
+            "https://example.com/video.mp4".to_string(),
+            None,
+            Some(4096),
+        );
+        inner.snapshot.active_overlay = Some(ActiveOverlay::Sidebar);
+        assert!(dl.mark_completed(id2));
+        reveal_browser_controls_for_download(&mut inner, false);
+        assert_eq!(inner.snapshot.active_overlay, Some(ActiveOverlay::Sidebar));
+
+        let id3 = dl.start_download(
+            "cancel.zip".to_string(),
+            "https://example.com/cancel.zip".to_string(),
+            None,
+            Some(4096),
+        );
+        inner.snapshot.active_overlay = None;
+        inner.tools_requested = false;
+        dl.mark_cancelled(id3);
+        assert!(!dl.mark_completed(id3));
+        recompute_layout_and_visibility(
+            &mut inner, &mut ws, &qs, &pp, &dl, &hist, &prefs, &wp, &shields, &perms, home,
+        );
+        assert!(!inner.snapshot.tools_visible);
+    }
+
+    #[test]
+    fn linux_web_process_pool_and_memory_pressure_scale_with_ram() {
+        assert_eq!(linux_web_process_pool_limit(4 * 1024), 2);
+        assert_eq!(linux_web_process_pool_limit(8 * 1024), 2);
+        assert_eq!(linux_web_process_pool_limit(16 * 1024), 3);
+        assert_eq!(linux_web_process_pool_limit(32 * 1024), 4);
+
+        let (lim8, cons8, strict8, poll8) = web_process_memory_pressure_budget(8 * 1024);
+        assert_eq!(lim8, 512);
+        assert!(cons8 > 0.0 && cons8 < strict8 && strict8 < 1.0);
+        assert!(poll8 > 0.0 && poll8 <= 10.0);
+
+        let (lim16, cons16, strict16, _) = web_process_memory_pressure_budget(16 * 1024);
+        assert_eq!(lim16, 1024);
+        assert!(cons16 > 0.0 && cons16 < strict16 && strict16 < 1.0);
     }
 }

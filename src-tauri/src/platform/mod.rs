@@ -282,6 +282,46 @@ pub fn has_pipewire_alsa_bridge_in(conf_dirs: &[&Path], lib_dirs: &[&Path]) -> b
     has_conf && has_module
 }
 
+/// Default `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` for Windows WebView2 memory efficiency.
+///
+/// Caps Chromium's renderer process pool based on host RAM (mirroring Linux's bounded
+/// WebProcess pool) and disables Chromium's in-RAM BackForwardCache (`BackForwardCache`)
+/// so navigated-away pages release their DOM and V8 heaps promptly while HTTP disk caching
+/// keeps back/forward navigation responsive.
+pub fn default_windows_webview2_browser_args(total_ram_mib: u64) -> String {
+    let renderer_limit = if total_ram_mib >= 24 * 1024 {
+        6
+    } else if total_ram_mib >= 10 * 1024 {
+        4
+    } else {
+        3
+    };
+    format!("--renderer-process-limit={renderer_limit} --disable-features=BackForwardCache")
+}
+
+/// Default `GST_PLUGIN_FEATURE_RANK` overrides for Linux WebKitGTK media playback.
+///
+/// Demotes GStreamer's stateless VA-API hardware decoders (`gst-plugin-va` and `gstreamer-vaapi`)
+/// to rank `1` so rock-solid software decoders (`avdec_h264`, `avdec_h265`, `vp9dec`, `vp8dec`,
+/// `av1dec`, `libde265dec`) are always selected first while keeping VA-API available as a
+/// last-resort fallback. On Intel/AMD/NVIDIA Linux setups, `libgstva` stateless decoders abort
+/// mid-stream with `MEDIA_ERR_DECODE ("Media failed to decode: Failed to decode data")` on
+/// real-world chat/mobile videos (e.g. Facebook Messenger E2EE `blob:` videos) without letting
+/// `decodebin3` fall back to software decoding.
+///
+/// When `pipewire_alsa_ready` is true, also ranks `alsasink` above `pulsesink` (`266`) so
+/// `playbin3` mixes HTML5 `<video>.volume` in software via `pipewire-alsa` without overwriting
+/// PipeWire/WirePlumber's per-app volume or hitting `pipewiresink`'s MSE stalls.
+pub fn default_linux_gst_plugin_feature_rank(pipewire_alsa_ready: bool) -> &'static str {
+    const VA_DECODER_DEMOTIONS: &str = "vah264dec:1,vah265dec:1,vaav1dec:1,vavp9dec:1,vavp8dec:1,vavp9alphadecodebin:1,vavp8alphadecodebin:1,vampeg2dec:1,vajpegdec:1,varenderD129h264dec:1,varenderD129h265dec:1,varenderD129av1dec:1,varenderD129vp9dec:1,varenderD129vp8dec:1,vaapidecodebin:1,vaapih264dec:1,vaapih265dec:1,vaapivp9dec:1,vaapivp8dec:1,vaapiav1dec:1";
+    const WITH_PIPEWIRE_ALSA: &str = "alsasink:300,vah264dec:1,vah265dec:1,vaav1dec:1,vavp9dec:1,vavp8dec:1,vavp9alphadecodebin:1,vavp8alphadecodebin:1,vampeg2dec:1,vajpegdec:1,varenderD129h264dec:1,varenderD129h265dec:1,varenderD129av1dec:1,varenderD129vp9dec:1,varenderD129vp8dec:1,vaapidecodebin:1,vaapih264dec:1,vaapih265dec:1,vaapivp9dec:1,vaapivp8dec:1,vaapiav1dec:1";
+    if pipewire_alsa_ready {
+        WITH_PIPEWIRE_ALSA
+    } else {
+        VA_DECODER_DEMOTIONS
+    }
+}
+
 /// Returns `true` when the system has `pipewire-alsa` installed so GStreamer's `alsasink`
 /// routes safely through PipeWire rather than trying to open raw hardware ALSA directly.
 #[cfg(target_os = "linux")]
@@ -386,5 +426,40 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn linux_gst_rank_demotes_va_decoders_and_conditionally_ranks_alsasink() {
+        let with_pw = default_linux_gst_plugin_feature_rank(true);
+        assert!(with_pw.starts_with("alsasink:300,"));
+        for feature in [
+            "vah264dec:1",
+            "vah265dec:1",
+            "vaav1dec:1",
+            "vavp9dec:1",
+            "vavp8dec:1",
+            "vaapih264dec:1",
+        ] {
+            assert!(with_pw.contains(feature), "missing {feature} in {with_pw}");
+        }
+
+        let without_pw = default_linux_gst_plugin_feature_rank(false);
+        assert!(!without_pw.contains("alsasink"));
+        assert!(without_pw.contains("vah264dec:1"));
+        assert!(without_pw.contains("vah265dec:1"));
+        assert!(without_pw.contains("vaav1dec:1"));
+    }
+
+    #[test]
+    fn windows_webview2_browser_args_scale_renderer_limit_and_disable_bfcache() {
+        let low = default_windows_webview2_browser_args(8 * 1024);
+        assert!(low.contains("--renderer-process-limit=3"));
+        assert!(low.contains("--disable-features=BackForwardCache"));
+
+        let mid = default_windows_webview2_browser_args(16 * 1024);
+        assert!(mid.contains("--renderer-process-limit=4"));
+
+        let high = default_windows_webview2_browser_args(32 * 1024);
+        assert!(high.contains("--renderer-process-limit=6"));
     }
 }

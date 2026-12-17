@@ -1,6 +1,6 @@
 [package]
 name = "nimble"
-version = "1.0.6"
+version = "1.0.7"
 description = "Nimble personal desktop browser"
 authors = ["Yhvhan"]
 edition = "2024"
@@ -91,6 +91,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std",
+    "WKPreferences",
     "WKScriptMessage",
     "WKScriptMessageHandler",
     "WKUserContentController",

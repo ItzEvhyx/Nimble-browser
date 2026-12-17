@@ -94,6 +94,7 @@
     "allow-autofill-active-tab",
     "allow-translate-text",
     "allow-copy-plain-text",
+    "allow-ext-bettermarks-shortcuts",
     "allow-ext-bettermarks-load-state",
     "allow-ext-bettermarks-save-state",
     "allow-ext-bettermarks-save-bg",

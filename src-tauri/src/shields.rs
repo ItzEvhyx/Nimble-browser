@@ -10,7 +10,7 @@ const MAX_CUSTOM_RULES: usize = 2000;
 const MAX_BLOCKED_DOMAINS_PER_TAB: usize = 32;
 
 // Bump version suffixes whenever bundled rules change so cached WebKit DFAs recompile cleanly.
-pub const FILTER_ID_STANDARD: &str = "nimble-shields-standard-v3";
+pub const FILTER_ID_STANDARD: &str = "nimble-shields-standard-v4";
 pub const FILTER_ID_STRICT: &str = "nimble-shields-strict-v2";
 pub const FILTER_ID_HTTPS: &str = "nimble-shields-https-v1";
 pub const FILTER_ID_SCRIPTS: &str = "nimble-shields-scripts-v1";
@@ -647,6 +647,22 @@ fn domain_url_filter(domain: &str) -> String {
     )
 }
 
+/// First-party brand domains exempted from WebKit's native content-blocker rule for dual-use
+/// SDK/Graph endpoints (still blocked as third-party trackers across all unrelated sites).
+fn first_party_unless_domains(domain: &str) -> Option<&'static [&'static str]> {
+    match domain {
+        "connect.facebook.net" | "graph.instagram.com" => Some(&[
+            "*facebook.com",
+            "*fbsbx.com",
+            "*messenger.com",
+            "*instagram.com",
+            "*meta.com",
+            "*whatsapp.com",
+        ]),
+        _ => None,
+    }
+}
+
 fn build_domain_rules_json(
     domains: &[&str],
     url_patterns: &[&str],
@@ -665,6 +681,9 @@ fn build_domain_rules_json(
             if third_party_only {
                 trigger["load-type"] = serde_json::json!(["third-party"]);
             }
+            if let Some(unless) = first_party_unless_domains(domain) {
+                trigger["unless-domain"] = serde_json::json!(unless);
+            }
             rules.push(serde_json::json!({
                 "trigger": trigger,
                 "action": { "type": "block" }
@@ -675,6 +694,9 @@ fn build_domain_rules_json(
             });
             if third_party_only {
                 trigger["load-type"] = serde_json::json!(["third-party"]);
+            }
+            if let Some(unless) = first_party_unless_domains(domain) {
+                trigger["unless-domain"] = serde_json::json!(unless);
             }
             rules.push(serde_json::json!({
                 "trigger": trigger,
@@ -985,6 +1007,7 @@ pub fn is_same_site_or_brand_sibling(req_host: &str, page_host: &str) -> bool {
             "facebook.com",
             "facebook.net",
             "fbcdn.net",
+            "fbsbx.com",
             "messenger.com",
             "instagram.com",
             "meta.com",
@@ -1019,6 +1042,7 @@ fn is_fast_skip_media_cdn_host(host: &str) -> bool {
         "ytimg.com",
         "ggpht.com",
         "fbcdn.net",
+        "fbsbx.com",
         "gstatic.com",
         "githubassets.com",
         "githubusercontent.com",
@@ -2085,10 +2109,10 @@ pub mod linux {
         store_dir: PathBuf,
         store: ContentFilterStore,
         standard: ContentFilter,
-        strict: ContentFilter,
-        https_upgrade: ContentFilter,
-        block_scripts: ContentFilter,
-        block_3p_cookies: ContentFilter,
+        strict: Option<ContentFilter>,
+        https_upgrade: Option<ContentFilter>,
+        block_scripts: Option<ContentFilter>,
+        block_3p_cookies: Option<ContentFilter>,
         custom: Option<ContentFilter>,
         custom_domains: HashSet<String>,
         custom_source: String,
@@ -2102,14 +2126,10 @@ pub mod linux {
     impl CompiledShieldsEngine {
         pub fn build(store_dir: &Path, custom_rules: &str) -> Result<Self, String> {
             let store = ContentFilterStore::new(store_dir)?;
+            // Only load/compile the default Standard filter eagerly; optional filters
+            // (Strict, HTTPS upgrade, Block Scripts, Block 3P Cookies) compile lazily on
+            // first use to avoid UI-process heap/JSC overhead when unused.
             let standard = store.load_or_save_sync(FILTER_ID_STANDARD, &standard_filter_json())?;
-            let strict = store.load_or_save_sync(FILTER_ID_STRICT, &strict_filter_json())?;
-            let https_upgrade =
-                store.load_or_save_sync(FILTER_ID_HTTPS, &https_upgrade_filter_json())?;
-            let block_scripts =
-                store.load_or_save_sync(FILTER_ID_SCRIPTS, &block_scripts_filter_json())?;
-            let block_3p_cookies =
-                store.load_or_save_sync(FILTER_ID_3P_COOKIES, &block_3p_cookies_filter_json())?;
 
             let compiled_custom = compile_custom_rules_json(custom_rules);
             let custom = if compiled_custom.rule_count > 0 {
@@ -2132,15 +2152,55 @@ pub mod linux {
                 store_dir: store_dir.to_path_buf(),
                 store,
                 standard,
-                strict,
-                https_upgrade,
-                block_scripts,
-                block_3p_cookies,
+                strict: None,
+                https_upgrade: None,
+                block_scripts: None,
+                block_3p_cookies: None,
                 custom,
                 custom_domains: compiled_custom.blocked_domains,
                 custom_source: custom_rules.to_string(),
                 cosmetic_script,
             })
+        }
+
+        fn needs_optional_filters(&self, config: &SiteShieldsConfig) -> bool {
+            if !config.enabled {
+                return false;
+            }
+            (config.level == BlockingLevel::Strict && self.strict.is_none())
+                || (config.https_upgrade && self.https_upgrade.is_none())
+                || (config.block_scripts && self.block_scripts.is_none())
+                || (config.block_third_party_cookies && self.block_3p_cookies.is_none())
+        }
+
+        fn ensure_optional_filters(&mut self, config: &SiteShieldsConfig) {
+            if !config.enabled {
+                return;
+            }
+            if config.level == BlockingLevel::Strict && self.strict.is_none() {
+                self.strict = self
+                    .store
+                    .load_or_save_sync(FILTER_ID_STRICT, &strict_filter_json())
+                    .ok();
+            }
+            if config.https_upgrade && self.https_upgrade.is_none() {
+                self.https_upgrade = self
+                    .store
+                    .load_or_save_sync(FILTER_ID_HTTPS, &https_upgrade_filter_json())
+                    .ok();
+            }
+            if config.block_scripts && self.block_scripts.is_none() {
+                self.block_scripts = self
+                    .store
+                    .load_or_save_sync(FILTER_ID_SCRIPTS, &block_scripts_filter_json())
+                    .ok();
+            }
+            if config.block_third_party_cookies && self.block_3p_cookies.is_none() {
+                self.block_3p_cookies = self
+                    .store
+                    .load_or_save_sync(FILTER_ID_3P_COOKIES, &block_3p_cookies_filter_json())
+                    .ok();
+            }
         }
 
         pub fn update_custom_rules(&mut self, custom_rules: &str) -> Result<usize, String> {
@@ -2214,7 +2274,9 @@ pub mod linux {
                 }
                 BlockingLevel::Strict => {
                     add_filter_to_manager(manager, &self.standard);
-                    add_filter_to_manager(manager, &self.strict);
+                    if let Some(ref strict) = self.strict {
+                        add_filter_to_manager(manager, strict);
+                    }
                     if let Some(ref custom) = self.custom {
                         add_filter_to_manager(manager, custom);
                     }
@@ -2222,14 +2284,20 @@ pub mod linux {
                 }
             }
 
-            if config.https_upgrade {
-                add_filter_to_manager(manager, &self.https_upgrade);
+            if config.https_upgrade
+                && let Some(ref https_upgrade) = self.https_upgrade
+            {
+                add_filter_to_manager(manager, https_upgrade);
             }
-            if config.block_scripts {
-                add_filter_to_manager(manager, &self.block_scripts);
+            if config.block_scripts
+                && let Some(ref block_scripts) = self.block_scripts
+            {
+                add_filter_to_manager(manager, block_scripts);
             }
-            if config.block_third_party_cookies {
-                add_filter_to_manager(manager, &self.block_3p_cookies);
+            if config.block_third_party_cookies
+                && let Some(ref block_3p_cookies) = self.block_3p_cookies
+            {
+                add_filter_to_manager(manager, block_3p_cookies);
             }
             true
         }
@@ -2298,6 +2366,19 @@ pub mod linux {
     ) -> bool {
         if ensure_engine(store_dir, custom_rules).is_err() {
             return false;
+        }
+        let needs_lazy = ENGINE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|engine| engine.needs_optional_filters(config))
+        });
+        if needs_lazy && !ENGINE_BUSY.with(|busy| busy.replace(true)) {
+            let taken = ENGINE.with(|slot| slot.borrow_mut().take());
+            if let Some(mut engine) = taken {
+                engine.ensure_optional_filters(config);
+                ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
+            }
+            ENGINE_BUSY.with(|busy| busy.set(false));
         }
         ENGINE.with(|slot| {
             if let Some(engine) = slot.borrow().as_ref() {
@@ -2674,7 +2755,7 @@ youtube.com##.promo-slot
     #[test]
     fn youtube_shields_scriptlet_and_rules_preserve_innertube_and_playback() {
         let custom = HashSet::new();
-        assert_eq!(FILTER_ID_STANDARD, "nimble-shields-standard-v3");
+        assert_eq!(FILTER_ID_STANDARD, "nimble-shields-standard-v4");
         // log_event must not be blocked (causes Polymer / anti-adblock instability).
         assert!(
             matched_blocked_domain(
@@ -2701,5 +2782,47 @@ youtube.com##.promo-slot
         );
         // Must restore video.muted after an ad finishes.
         assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("video.muted = savedMuted"));
+    }
+
+    #[test]
+    fn webkit_standard_filter_exempts_first_party_meta_domains() {
+        let rules: Vec<serde_json::Value> =
+            serde_json::from_slice(&standard_filter_json()).expect("valid webkit filter json");
+        for target in ["connect\\.facebook\\.net", "graph\\.instagram\\.com"] {
+            let rule = rules
+                .iter()
+                .find(|r| {
+                    r.get("trigger")
+                        .and_then(|t| t.get("url-filter"))
+                        .and_then(|u| u.as_str())
+                        .is_some_and(|u| u.contains(target))
+                })
+                .unwrap_or_else(|| panic!("expected rule for {target}"));
+            let unless = rule["trigger"]["unless-domain"]
+                .as_array()
+                .expect("unless-domain array");
+            let domains: Vec<&str> = unless.iter().filter_map(|v| v.as_str()).collect();
+            assert!(domains.contains(&"*facebook.com"));
+            assert!(domains.contains(&"*fbsbx.com"));
+            assert!(domains.contains(&"*messenger.com"));
+            assert!(domains.contains(&"*instagram.com"));
+        }
+        assert!(is_same_site_or_brand_sibling(
+            "cdn.fbsbx.com",
+            "www.facebook.com"
+        ));
+        assert!(is_same_site_or_brand_sibling(
+            "cdn.fbsbx.com",
+            "www.messenger.com"
+        ));
+        assert!(
+            matched_blocked_domain_for_page(
+                "https://cdn.fbsbx.com/v/t59.2708-21/video.mp4",
+                Some("www.messenger.com"),
+                BlockingLevel::Strict,
+                &HashSet::new(),
+            )
+            .is_none()
+        );
     }
 }
