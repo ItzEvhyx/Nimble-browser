@@ -287,6 +287,7 @@ pub struct SiteInfoSnapshot {
     pub storage_bytes: u64,
     pub storage_types: Vec<String>,
     pub permissions: SitePermissions,
+    pub requested_permissions: Vec<SitePermissionKind>,
     pub has_custom_permissions: bool,
     pub private_mode: bool,
 }

@@ -1355,9 +1355,9 @@ export function createPowerControls(options: PowerControlsOptions) {
     tmChartRamReadout.textContent = formatBytes(snap.totalMemoryBytes);
     renderTelemetryAreaChart(tmChartRamWrap, ramMbSamples, {
       gradientId: "tm-ram-grad",
-      stroke: "#4ade80",
-      fillTop: "rgba(74, 222, 128, 0.34)",
-      fillBottom: "rgba(74, 222, 128, 0.02)",
+      stroke: "#2563eb",
+      fillTop: "rgba(37, 99, 235, 0.34)",
+      fillBottom: "rgba(37, 99, 235, 0.02)",
       minCeiling: 64,
       formatTick: (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)}G` : `${Math.round(mb)}M`),
     });

@@ -2054,9 +2054,13 @@
           <section id="site-info-permissions-section" class="site-info-permissions" aria-label="Site permissions">
             <div class="site-info-section-head">
               <span class="shields-group-label">Site permissions</span>
-              <button id="btn-reset-site-perms" class="site-info-link-btn" type="button" hidden>Reset all</button>
+              <div class="site-info-section-actions">
+                <button id="btn-toggle-all-site-perms" class="site-info-link-btn" type="button" hidden>Show all</button>
+                <button id="btn-reset-site-perms" class="site-info-link-btn" type="button" hidden>Reset all</button>
+              </div>
             </div>
-            <div class="site-info-perm-list">
+            <p id="site-info-perm-empty" class="site-info-perm-empty" hidden>No active permissions for this site.</p>
+            <div id="site-info-perm-list" class="site-info-perm-list">
               <div class="site-info-perm-row" data-perm="camera">
                 <span class="site-info-perm-name">Camera</span>
                 <div class="site-info-perm-seg" role="radiogroup" aria-label="Camera permission">

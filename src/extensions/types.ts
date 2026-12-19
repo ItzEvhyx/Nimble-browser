@@ -54,7 +54,7 @@ export interface BetterMarksSettings {
   accent: string;
   font: string;
   bg: string;
-  bgType: "none" | "gradient" | "color" | "image";
+  bgType: "auto" | "none" | "gradient" | "color" | "image";
   bgAssetId?: string | null;
   bgPublicId?: string | null;
   modalBg: string | null;
@@ -111,6 +111,6 @@ export interface NimbleExtRpcResponse {
 
 export interface NimbleExtHostEvent {
   channel: "nimble-ext-event";
-  event: "state-updated" | "focus-overlay";
+  event: "state-updated" | "focus-overlay" | "appearance-changed";
   payload?: unknown;
 }

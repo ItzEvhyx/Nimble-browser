@@ -2,10 +2,16 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <webkit2/webkit-web-extension.h>
 #include <JavaScriptCore/JSBase.h>
+#ifdef NIMBLE_HAS_GST_WEBRTC
+#define GST_USE_UNSTABLE_API
+#include <gst/gst.h>
+#include <gst/webrtc/ice.h>
+#endif
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -33,6 +39,20 @@
  *    `MEDIA_ERR_DECODE`), breaking Facebook Messenger chat videos and large
  *    direct MP4 streams. Setting `ring-buffer-max-size=0` keeps `qtdemux` in
  *    clean push mode with exact `Range` seeks and zero corruption.
+ * 4. Bridges two GStreamer 1.28 + WebKitGTK 2.54 WebRTC interop bugs inside
+ *    WebKitWebProcess (dynamically resolved via dlsym so non-WebKit helpers
+ *    incur zero GStreamer dependencies):
+ *    a) Decodes `NBL1/`-escaped remote ICE `ice-ufrag` / `ice-pwd` credentials
+ *       (and remote candidate `ufrag` tokens) on `GstWebRTCICEClass` right before
+ *       forwarding to WebKit's `librice` ICE agent. GStreamer `webrtcbin`
+ *       strictly rejects `-`, `_`, and `=` in remote ICE credentials (breaking
+ *       Google Meet SFUs whose base64/base64url ICE credentials always contain
+ *       `=` and often `-`), whereas `librice` accepts them natively.
+ *    b) Reconciles `GstWebRTCRTPTransceiver::codec-preferences` when WebKitGTK's
+ *       `replaceTrack()` updates `a-msid` in `codec-preferences` on an already
+ *       negotiated sink pad whose caps still carry the original `a-msid`, which
+ *       otherwise fails the next `createOffer()` with
+ *       "Caps negotiation on pad sink_N failed against codec preferences".
  */
 __attribute__((constructor))
 static void nimble_procname_ctor(void) {
@@ -63,17 +83,30 @@ static g_value_set_uint64_fn fn_g_value_set_uint64 = NULL;
 static g_value_get_uint64_fn fn_g_value_get_uint64 = NULL;
 static g_value_unset_fn fn_g_value_unset = NULL;
 
+static void *resolve_gobj_sym(void *gobj_handle, const char *name) {
+    void *sym = dlsym(RTLD_NEXT, name);
+    if (!sym && gobj_handle) {
+        sym = dlsym(gobj_handle, name);
+    }
+    return sym;
+}
+
 static void resolve_gobj_syms(void) {
+    // When loaded as a WebKitWebExtension via dlopen (without LD_PRELOAD),
+    // libgobject-2.0.so.0 appears earlier in the search order so RTLD_NEXT returns NULL.
+    // Opening libgobject-2.0.so.0 with RTLD_NOLOAD safely resolves the real GObject symbols
+    // without ever recursing into our own g_object_set / g_object_set_property exports.
+    void *gobj_handle = dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
     real_g_object_set_valist =
-        (g_object_set_valist_fn)dlsym(RTLD_NEXT, "g_object_set_valist");
+        (g_object_set_valist_fn)resolve_gobj_sym(gobj_handle, "g_object_set_valist");
     real_g_object_set_property =
-        (g_object_set_property_fn)dlsym(RTLD_NEXT, "g_object_set_property");
-    fn_g_value_init = (g_value_init_fn)dlsym(RTLD_NEXT, "g_value_init");
+        (g_object_set_property_fn)resolve_gobj_sym(gobj_handle, "g_object_set_property");
+    fn_g_value_init = (g_value_init_fn)resolve_gobj_sym(gobj_handle, "g_value_init");
     fn_g_value_set_uint64 =
-        (g_value_set_uint64_fn)dlsym(RTLD_NEXT, "g_value_set_uint64");
+        (g_value_set_uint64_fn)resolve_gobj_sym(gobj_handle, "g_value_set_uint64");
     fn_g_value_get_uint64 =
-        (g_value_get_uint64_fn)dlsym(RTLD_NEXT, "g_value_get_uint64");
-    fn_g_value_unset = (g_value_unset_fn)dlsym(RTLD_NEXT, "g_value_unset");
+        (g_value_get_uint64_fn)resolve_gobj_sym(gobj_handle, "g_value_get_uint64");
+    fn_g_value_unset = (g_value_unset_fn)resolve_gobj_sym(gobj_handle, "g_value_unset");
 }
 
 static void set_ring_buffer_max_size_zero(GObject *object) {
@@ -238,6 +271,439 @@ static void nimble_on_page_created(
     }
 }
 
+#ifdef NIMBLE_HAS_GST_WEBRTC
+typedef gboolean (*gst_is_initialized_fn)(void);
+typedef void (*gst_init_fn)(int *, char ***);
+typedef GType (*gst_type_fn)(void);
+typedef GstIterator *(*gst_elem_iter_pads_fn)(GstElement *);
+typedef GstIteratorResult (*gst_iter_next_fn)(GstIterator *, GValue *);
+typedef void (*gst_iter_free_fn)(GstIterator *);
+typedef GstCaps *(*gst_pad_get_caps_fn)(GstPad *);
+typedef gboolean (*gst_caps_can_intersect_fn)(const GstCaps *, const GstCaps *);
+typedef GstCaps *(*gst_caps_copy_fn)(const GstCaps *);
+typedef guint (*gst_caps_get_size_fn)(const GstCaps *);
+typedef GstStructure *(*gst_caps_get_struct_fn)(const GstCaps *, guint);
+typedef void (*gst_struct_remove_field_fn)(GstStructure *, const gchar *);
+typedef void (*gst_mini_obj_unref_fn)(GstMiniObject *);
+typedef gpointer (*g_type_class_ref_fn)(GType);
+typedef void (*g_type_class_unref_fn)(gpointer);
+typedef const gchar *(*g_type_name_fn)(GType);
+typedef gboolean (*g_type_check_inst_is_a_fn)(GTypeInstance *, GType);
+typedef guint (*g_signal_lookup_fn)(const gchar *, GType);
+typedef gulong (*g_signal_add_hook_fn)(guint, GQuark, GSignalEmissionHook, gpointer, GDestroyNotify);
+typedef void (*g_object_get_property_fn)(GObject *, const gchar *, GValue *);
+typedef gpointer (*g_object_get_data_fn)(GObject *, const gchar *);
+typedef void (*g_object_set_data_fn)(GObject *, const gchar *, gpointer);
+typedef void (*g_object_unref_fn)(gpointer);
+typedef gpointer (*g_value_get_obj_fn)(const GValue *);
+typedef gpointer (*g_value_get_boxed_fn)(const GValue *);
+typedef void (*g_value_set_boxed_fn)(GValue *, gconstpointer);
+typedef GValue *(*g_value_reset_fn)(GValue *);
+
+typedef gboolean (*ice_set_remote_creds_fn)(
+    GstWebRTCICE *, GstWebRTCICEStream *, const gchar *, const gchar *);
+typedef void (*ice_add_candidate_fn)(
+    GstWebRTCICE *, GstWebRTCICEStream *, const gchar *, GstPromise *);
+
+static gst_is_initialized_fn fn_gst_is_initialized = NULL;
+static gst_init_fn fn_gst_init = NULL;
+static gst_type_fn fn_gst_bin_get_type = NULL;
+static gst_type_fn fn_gst_element_get_type = NULL;
+static gst_type_fn fn_gst_caps_get_type = NULL;
+static gst_type_fn fn_gst_webrtc_ice_get_type = NULL;
+static gst_elem_iter_pads_fn fn_gst_element_iterate_sink_pads = NULL;
+static gst_iter_next_fn fn_gst_iterator_next = NULL;
+static gst_iter_free_fn fn_gst_iterator_free = NULL;
+static gst_pad_get_caps_fn fn_gst_pad_get_current_caps = NULL;
+static gst_caps_can_intersect_fn fn_gst_caps_can_intersect = NULL;
+static gst_caps_copy_fn fn_gst_caps_copy = NULL;
+static gst_caps_get_size_fn fn_gst_caps_get_size = NULL;
+static gst_caps_get_struct_fn fn_gst_caps_get_structure = NULL;
+static gst_struct_remove_field_fn fn_gst_structure_remove_field = NULL;
+static gst_mini_obj_unref_fn fn_gst_mini_object_unref = NULL;
+static g_type_class_ref_fn fn_g_type_class_ref = NULL;
+static g_type_class_unref_fn fn_g_type_class_unref = NULL;
+static g_type_name_fn fn_g_type_name = NULL;
+static g_type_check_inst_is_a_fn fn_g_type_check_instance_is_a = NULL;
+static g_signal_lookup_fn fn_g_signal_lookup = NULL;
+static g_signal_add_hook_fn fn_g_signal_add_emission_hook = NULL;
+static g_object_get_property_fn fn_g_object_get_property = NULL;
+static g_object_get_data_fn fn_g_object_get_data = NULL;
+static g_object_set_data_fn fn_g_object_set_data = NULL;
+static g_object_unref_fn fn_g_object_unref = NULL;
+static g_value_get_obj_fn fn_g_value_get_object = NULL;
+static g_value_get_boxed_fn fn_g_value_get_boxed = NULL;
+static g_value_set_boxed_fn fn_g_value_set_boxed = NULL;
+static g_value_reset_fn fn_g_value_reset = NULL;
+
+typedef struct {
+    GstWebRTCICEClass *klass;
+    ice_set_remote_creds_fn orig_set_remote_credentials;
+    ice_add_candidate_fn orig_add_candidate;
+} HookedIceClassEntry;
+
+#define MAX_HOOKED_ICE_CLASSES 16
+static pthread_mutex_t nimble_ice_hook_mutex = PTHREAD_MUTEX_INITIALIZER;
+static HookedIceClassEntry nimble_hooked_ice_classes[MAX_HOOKED_ICE_CLASSES];
+static size_t nimble_hooked_ice_class_count = 0;
+
+static int nimble_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static char *nimble_decode_nbl1_token(const char *in) {
+    if (!in || strncmp(in, "NBL1/", 5) != 0) {
+        return NULL;
+    }
+    const char *p = in + 5;
+    size_t len = strlen(p);
+    char *out = (char *)malloc(len + 1);
+    if (!out) {
+        return NULL;
+    }
+    size_t w = 0;
+    while (*p) {
+        if (*p == '/' && p[1] && p[2]) {
+            int hi = nimble_hex_val(p[1]);
+            int lo = nimble_hex_val(p[2]);
+            if (hi >= 0 && lo >= 0) {
+                char decoded = (char)((hi << 4) | lo);
+                if (decoded != '\0') {
+                    out[w++] = decoded;
+                    p += 3;
+                    continue;
+                }
+            }
+        }
+        out[w++] = *p++;
+    }
+    out[w] = '\0';
+    return out;
+}
+
+static char *nimble_decode_candidate_ufrag(const char *candidate) {
+    if (!candidate) {
+        return NULL;
+    }
+    const char *marker = strstr(candidate, " ufrag NBL1/");
+    if (!marker) {
+        return NULL;
+    }
+    const char *tok_start = marker + 7;
+    const char *tok_end = tok_start;
+    while (*tok_end && *tok_end != ' ' && *tok_end != '\r' && *tok_end != '\n') {
+        tok_end++;
+    }
+    size_t tok_len = (size_t)(tok_end - tok_start);
+    char *tok = (char *)malloc(tok_len + 1);
+    if (!tok) {
+        return NULL;
+    }
+    memcpy(tok, tok_start, tok_len);
+    tok[tok_len] = '\0';
+    char *decoded = nimble_decode_nbl1_token(tok);
+    free(tok);
+    if (!decoded) {
+        return NULL;
+    }
+    size_t prefix_len = (size_t)(tok_start - candidate);
+    size_t dec_len = strlen(decoded);
+    size_t suffix_len = strlen(tok_end);
+    char *res = (char *)malloc(prefix_len + dec_len + suffix_len + 1);
+    if (!res) {
+        free(decoded);
+        return NULL;
+    }
+    memcpy(res, candidate, prefix_len);
+    memcpy(res + prefix_len, decoded, dec_len);
+    memcpy(res + prefix_len + dec_len, tok_end, suffix_len + 1);
+    free(decoded);
+    return res;
+}
+
+static HookedIceClassEntry *nimble_find_ice_class_entry(GstWebRTCICEClass *klass) {
+    for (size_t i = 0; i < nimble_hooked_ice_class_count; i++) {
+        if (nimble_hooked_ice_classes[i].klass == klass) {
+            return &nimble_hooked_ice_classes[i];
+        }
+    }
+    return NULL;
+}
+
+static gboolean nimble_wrapped_set_remote_credentials(
+    GstWebRTCICE *ice,
+    GstWebRTCICEStream *stream,
+    const gchar *ufrag,
+    const gchar *pwd)
+{
+    GstWebRTCICEClass *klass =
+        ice ? (GstWebRTCICEClass *)(((GTypeInstance *)ice)->g_class) : NULL;
+    ice_set_remote_creds_fn orig = NULL;
+    pthread_mutex_lock(&nimble_ice_hook_mutex);
+    HookedIceClassEntry *entry = nimble_find_ice_class_entry(klass);
+    if (entry) {
+        orig = entry->orig_set_remote_credentials;
+    }
+    pthread_mutex_unlock(&nimble_ice_hook_mutex);
+    if (!orig) {
+        return FALSE;
+    }
+    char *dec_ufrag = nimble_decode_nbl1_token(ufrag);
+    char *dec_pwd = nimble_decode_nbl1_token(pwd);
+    gboolean ret = orig(ice, stream, dec_ufrag ? dec_ufrag : ufrag, dec_pwd ? dec_pwd : pwd);
+    free(dec_ufrag);
+    free(dec_pwd);
+    return ret;
+}
+
+static void nimble_wrapped_add_candidate(
+    GstWebRTCICE *ice,
+    GstWebRTCICEStream *stream,
+    const gchar *candidate,
+    GstPromise *promise)
+{
+    GstWebRTCICEClass *klass =
+        ice ? (GstWebRTCICEClass *)(((GTypeInstance *)ice)->g_class) : NULL;
+    ice_add_candidate_fn orig = NULL;
+    pthread_mutex_lock(&nimble_ice_hook_mutex);
+    HookedIceClassEntry *entry = nimble_find_ice_class_entry(klass);
+    if (entry) {
+        orig = entry->orig_add_candidate;
+    }
+    pthread_mutex_unlock(&nimble_ice_hook_mutex);
+    if (!orig) {
+        return;
+    }
+    char *dec_cand = nimble_decode_candidate_ufrag(candidate);
+    orig(ice, stream, dec_cand ? dec_cand : candidate, promise);
+    free(dec_cand);
+}
+
+static void nimble_reconcile_sink_pad_codec_preferences(GstElement *webrtcbin) {
+    if (!webrtcbin || !fn_gst_element_iterate_sink_pads || !fn_gst_iterator_next ||
+        !fn_gst_iterator_free || !fn_gst_pad_get_current_caps || !fn_gst_caps_can_intersect ||
+        !fn_gst_caps_copy || !fn_gst_caps_get_size || !fn_gst_caps_get_structure ||
+        !fn_gst_structure_remove_field || !fn_gst_mini_object_unref ||
+        !fn_gst_caps_get_type || !fn_g_object_get_property || !real_g_object_set_property ||
+        !fn_g_value_init || !fn_g_value_unset || !fn_g_value_reset ||
+        !fn_g_value_get_object || !fn_g_value_get_boxed || !fn_g_value_set_boxed ||
+        !fn_g_object_unref) {
+        return;
+    }
+
+    GstIterator *it = fn_gst_element_iterate_sink_pads(webrtcbin);
+    if (!it) {
+        return;
+    }
+    GType caps_type = fn_gst_caps_get_type();
+    GValue item = G_VALUE_INIT;
+    while (fn_gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
+        GstPad *pad = (GstPad *)fn_g_value_get_object(&item);
+        if (pad) {
+            GstCaps *pad_caps = fn_gst_pad_get_current_caps(pad);
+            if (pad_caps) {
+                GValue trans_val = G_VALUE_INIT;
+                fn_g_value_init(&trans_val, G_TYPE_OBJECT);
+                fn_g_object_get_property((GObject *)pad, "transceiver", &trans_val);
+                GObject *trans = (GObject *)fn_g_value_get_object(&trans_val);
+                if (trans) {
+                    GValue prefs_val = G_VALUE_INIT;
+                    fn_g_value_init(&prefs_val, caps_type);
+                    fn_g_object_get_property(trans, "codec-preferences", &prefs_val);
+                    GstCaps *prefs = (GstCaps *)fn_g_value_get_boxed(&prefs_val);
+                    if (prefs && !fn_gst_caps_can_intersect(pad_caps, prefs)) {
+                        GstCaps *cleaned = fn_gst_caps_copy(prefs);
+                        if (cleaned) {
+                            guint n = fn_gst_caps_get_size(cleaned);
+                            for (guint i = 0; i < n; i++) {
+                                GstStructure *st = fn_gst_caps_get_structure(cleaned, i);
+                                if (st) {
+                                    fn_gst_structure_remove_field(st, "a-msid");
+                                }
+                            }
+                            if (fn_gst_caps_can_intersect(pad_caps, cleaned)) {
+                                GValue new_prefs = G_VALUE_INIT;
+                                fn_g_value_init(&new_prefs, caps_type);
+                                fn_g_value_set_boxed(&new_prefs, cleaned);
+                                real_g_object_set_property(trans, "codec-preferences", &new_prefs);
+                                fn_g_value_unset(&new_prefs);
+                            }
+                            fn_gst_mini_object_unref((GstMiniObject *)cleaned);
+                        }
+                    }
+                    fn_g_value_unset(&prefs_val);
+                }
+                fn_g_value_unset(&trans_val);
+                fn_gst_mini_object_unref((GstMiniObject *)pad_caps);
+            }
+        }
+        fn_g_value_reset(&item);
+    }
+    fn_g_value_unset(&item);
+    fn_gst_iterator_free(it);
+}
+
+static void nimble_on_webrtcbin_create_sdp(
+    GstElement *webrtcbin,
+    GstStructure *options,
+    GstPromise *promise,
+    gpointer user_data)
+{
+    (void)options;
+    (void)promise;
+    (void)user_data;
+    nimble_reconcile_sink_pad_codec_preferences(webrtcbin);
+}
+
+static void nimble_hook_webrtcbin(GstElement *elem) {
+    if (!elem || !fn_g_type_name || !fn_g_object_get_property || !fn_g_value_init ||
+        !fn_g_value_unset || !fn_g_value_get_object || !fn_gst_webrtc_ice_get_type ||
+        !fn_g_type_check_instance_is_a) {
+        return;
+    }
+    GType inst_type = ((GTypeInstance *)elem)->g_class
+                          ? ((GTypeInstance *)elem)->g_class->g_type
+                          : 0;
+    const gchar *type_name = inst_type ? fn_g_type_name(inst_type) : NULL;
+    if (!type_name || strcmp(type_name, "GstWebRTCBin") != 0) {
+        return;
+    }
+
+    if (fn_g_object_get_data && fn_g_object_set_data && fn_signal_connect_data &&
+        !fn_g_object_get_data((GObject *)elem, "nimble-webrtc-hooked")) {
+        fn_g_object_set_data((GObject *)elem, "nimble-webrtc-hooked", (gpointer)(intptr_t)1);
+        fn_signal_connect_data(
+            elem,
+            "create-offer",
+            G_CALLBACK(nimble_on_webrtcbin_create_sdp),
+            NULL,
+            NULL,
+            (GConnectFlags)0);
+        fn_signal_connect_data(
+            elem,
+            "create-answer",
+            G_CALLBACK(nimble_on_webrtcbin_create_sdp),
+            NULL,
+            NULL,
+            (GConnectFlags)0);
+    }
+
+    GType ice_type = fn_gst_webrtc_ice_get_type();
+    GValue ice_val = G_VALUE_INIT;
+    fn_g_value_init(&ice_val, ice_type);
+    fn_g_object_get_property((GObject *)elem, "ice-agent", &ice_val);
+    GObject *ice = (GObject *)fn_g_value_get_object(&ice_val);
+    if (ice && fn_g_type_check_instance_is_a((GTypeInstance *)ice, ice_type)) {
+        GstWebRTCICEClass *klass = (GstWebRTCICEClass *)(((GTypeInstance *)ice)->g_class);
+        if (klass) {
+            pthread_mutex_lock(&nimble_ice_hook_mutex);
+            if (!nimble_find_ice_class_entry(klass) &&
+                nimble_hooked_ice_class_count < MAX_HOOKED_ICE_CLASSES) {
+                HookedIceClassEntry *entry =
+                    &nimble_hooked_ice_classes[nimble_hooked_ice_class_count++];
+                entry->klass = klass;
+                entry->orig_set_remote_credentials = klass->set_remote_credentials;
+                entry->orig_add_candidate = klass->add_candidate;
+                if (klass->set_remote_credentials &&
+                    klass->set_remote_credentials != nimble_wrapped_set_remote_credentials) {
+                    klass->set_remote_credentials = nimble_wrapped_set_remote_credentials;
+                }
+                if (klass->add_candidate &&
+                    klass->add_candidate != nimble_wrapped_add_candidate) {
+                    klass->add_candidate = nimble_wrapped_add_candidate;
+                }
+            }
+            pthread_mutex_unlock(&nimble_ice_hook_mutex);
+        }
+    }
+    fn_g_value_unset(&ice_val);
+}
+
+static gboolean nimble_on_bin_element_added_hook(
+    GSignalInvocationHint *ihint,
+    guint n_param_values,
+    const GValue *param_values,
+    gpointer data)
+{
+    (void)ihint;
+    (void)data;
+    if (n_param_values >= 2 && fn_g_value_get_object && fn_g_type_check_instance_is_a &&
+        fn_gst_element_get_type) {
+        GObject *child = (GObject *)fn_g_value_get_object(&param_values[1]);
+        if (child &&
+            fn_g_type_check_instance_is_a((GTypeInstance *)child, fn_gst_element_get_type())) {
+            nimble_hook_webrtcbin((GstElement *)child);
+        }
+    }
+    return TRUE;
+}
+
+static void nimble_install_webrtc_compat_hooks(void) {
+    pthread_once(&gobj_syms_once, resolve_gobj_syms);
+
+    fn_gst_is_initialized = (gst_is_initialized_fn)dlsym(RTLD_DEFAULT, "gst_is_initialized");
+    fn_gst_init = (gst_init_fn)dlsym(RTLD_DEFAULT, "gst_init");
+    fn_gst_bin_get_type = (gst_type_fn)dlsym(RTLD_DEFAULT, "gst_bin_get_type");
+    fn_gst_element_get_type = (gst_type_fn)dlsym(RTLD_DEFAULT, "gst_element_get_type");
+    fn_gst_caps_get_type = (gst_type_fn)dlsym(RTLD_DEFAULT, "gst_caps_get_type");
+    fn_gst_webrtc_ice_get_type = (gst_type_fn)dlsym(RTLD_DEFAULT, "gst_webrtc_ice_get_type");
+    fn_gst_element_iterate_sink_pads =
+        (gst_elem_iter_pads_fn)dlsym(RTLD_DEFAULT, "gst_element_iterate_sink_pads");
+    fn_gst_iterator_next = (gst_iter_next_fn)dlsym(RTLD_DEFAULT, "gst_iterator_next");
+    fn_gst_iterator_free = (gst_iter_free_fn)dlsym(RTLD_DEFAULT, "gst_iterator_free");
+    fn_gst_pad_get_current_caps =
+        (gst_pad_get_caps_fn)dlsym(RTLD_DEFAULT, "gst_pad_get_current_caps");
+    fn_gst_caps_can_intersect =
+        (gst_caps_can_intersect_fn)dlsym(RTLD_DEFAULT, "gst_caps_can_intersect");
+    fn_gst_caps_copy = (gst_caps_copy_fn)dlsym(RTLD_DEFAULT, "gst_caps_copy");
+    fn_gst_caps_get_size = (gst_caps_get_size_fn)dlsym(RTLD_DEFAULT, "gst_caps_get_size");
+    fn_gst_caps_get_structure =
+        (gst_caps_get_struct_fn)dlsym(RTLD_DEFAULT, "gst_caps_get_structure");
+    fn_gst_structure_remove_field =
+        (gst_struct_remove_field_fn)dlsym(RTLD_DEFAULT, "gst_structure_remove_field");
+    fn_gst_mini_object_unref =
+        (gst_mini_obj_unref_fn)dlsym(RTLD_DEFAULT, "gst_mini_object_unref");
+    fn_g_type_class_ref = (g_type_class_ref_fn)dlsym(RTLD_DEFAULT, "g_type_class_ref");
+    fn_g_type_class_unref = (g_type_class_unref_fn)dlsym(RTLD_DEFAULT, "g_type_class_unref");
+    fn_g_type_name = (g_type_name_fn)dlsym(RTLD_DEFAULT, "g_type_name");
+    fn_g_type_check_instance_is_a =
+        (g_type_check_inst_is_a_fn)dlsym(RTLD_DEFAULT, "g_type_check_instance_is_a");
+    fn_g_signal_lookup = (g_signal_lookup_fn)dlsym(RTLD_DEFAULT, "g_signal_lookup");
+    fn_g_signal_add_emission_hook =
+        (g_signal_add_hook_fn)dlsym(RTLD_DEFAULT, "g_signal_add_emission_hook");
+    fn_g_object_get_property =
+        (g_object_get_property_fn)dlsym(RTLD_DEFAULT, "g_object_get_property");
+    fn_g_object_get_data = (g_object_get_data_fn)dlsym(RTLD_DEFAULT, "g_object_get_data");
+    fn_g_object_set_data = (g_object_set_data_fn)dlsym(RTLD_DEFAULT, "g_object_set_data");
+    fn_g_object_unref = (g_object_unref_fn)dlsym(RTLD_DEFAULT, "g_object_unref");
+    fn_g_value_get_object = (g_value_get_obj_fn)dlsym(RTLD_DEFAULT, "g_value_get_object");
+    fn_g_value_get_boxed = (g_value_get_boxed_fn)dlsym(RTLD_DEFAULT, "g_value_get_boxed");
+    fn_g_value_set_boxed = (g_value_set_boxed_fn)dlsym(RTLD_DEFAULT, "g_value_set_boxed");
+    fn_g_value_reset = (g_value_reset_fn)dlsym(RTLD_DEFAULT, "g_value_reset");
+
+    if (!fn_gst_is_initialized || !fn_gst_init || !fn_gst_bin_get_type ||
+        !fn_g_type_class_ref || !fn_g_type_class_unref || !fn_g_signal_lookup ||
+        !fn_g_signal_add_emission_hook) {
+        return;
+    }
+
+    if (!fn_gst_is_initialized()) {
+        fn_gst_init(NULL, NULL);
+    }
+
+    GType bin_type = fn_gst_bin_get_type();
+    gpointer bin_class = fn_g_type_class_ref(bin_type);
+    guint sig_id = fn_g_signal_lookup("element-added", bin_type);
+    if (sig_id != 0) {
+        fn_g_signal_add_emission_hook(sig_id, 0, nimble_on_bin_element_added_hook, NULL, NULL);
+    }
+    fn_g_type_class_unref(bin_class);
+}
+#endif
+
 G_MODULE_EXPORT void webkit_web_extension_initialize(WebKitWebExtension *extension) {
     prctl(PR_SET_NAME, "nimble", 0, 0, 0);
 
@@ -269,4 +735,8 @@ G_MODULE_EXPORT void webkit_web_extension_initialize(WebKitWebExtension *extensi
             NULL,
             (GConnectFlags)0);
     }
+
+#ifdef NIMBLE_HAS_GST_WEBRTC
+    nimble_install_webrtc_compat_hooks();
+#endif
 }

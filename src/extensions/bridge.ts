@@ -12,6 +12,7 @@ import type {
 export interface ExtensionBridgeDeps {
   getSnapshot: () => ShellSnapshot | null;
   onSnapshot: (snapshot: ShellSnapshot) => void;
+  getAppearance?: () => "dark" | "light";
   onShortcutsUpdated?: (shortcuts: BetterMarksState["settings"]["customShortcuts"]) => void;
 }
 
@@ -111,6 +112,11 @@ export async function dispatchExtensionRpc(
       });
       deps.onSnapshot(next);
       return null;
+    }
+
+    case "ui.getAppearance": {
+      if (deps.getAppearance) return deps.getAppearance();
+      return document.documentElement.dataset.appearance === "light" ? "light" : "dark";
     }
 
     default:

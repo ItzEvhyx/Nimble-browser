@@ -90,10 +90,15 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
   const siteInfoCookieList = document.getElementById("site-info-cookie-list") as HTMLUListElement;
   const siteInfoCookieEmpty = document.getElementById("site-info-cookie-empty") as HTMLElement;
   const clearSiteDataBtn = document.getElementById("btn-clear-site-data") as HTMLButtonElement;
+  const toggleAllSitePermsBtn = document.getElementById(
+    "btn-toggle-all-site-perms",
+  ) as HTMLButtonElement;
   const resetSitePermsBtn = document.getElementById("btn-reset-site-perms") as HTMLButtonElement;
   const siteInfoPermissionsSection = document.getElementById(
     "site-info-permissions-section",
   ) as HTMLElement;
+  const siteInfoPermList = document.getElementById("site-info-perm-list") as HTMLElement;
+  const siteInfoPermEmpty = document.getElementById("site-info-perm-empty") as HTMLElement;
   const siteInfoReloadBanner = document.getElementById("site-info-reload-banner") as HTMLElement;
   const siteInfoReloadCopy = document.getElementById("site-info-reload-copy") as HTMLElement;
   const siteInfoReloadBtn = document.getElementById("btn-site-info-reload") as HTMLButtonElement;
@@ -140,6 +145,9 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
   const deleteDataStatus = document.getElementById("delete-data-status") as HTMLElement;
 
   let currentSiteInfo: SiteInfoSnapshot | null = null;
+  let lastSiteInfoHost: string | null = null;
+  let showAllSitePerms = false;
+  const sessionTouchedPerms = new Set<SitePermissionKind>();
   let siteInfoFetchSeq = 0;
   let activePromptId: number | null = null;
   let deleteSummarySeq = 0;
@@ -153,10 +161,11 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
   function renderSiteInfoTrigger(state: ShellSnapshot): void {
     const isWeb = state.activePage.kind === "web" && Boolean(state.navigation.url);
     const editing = options.isEditingAddress();
-    const show = isWeb && !editing;
-    siteInfoBtn.hidden = !show;
-    addressSearchIcon.hidden = show;
-    if (!show) return;
+    // Always keep the Site Settings trigger visible on web pages even while
+    // focusing/editing the address bar so users can open it in one click.
+    siteInfoBtn.hidden = !isWeb;
+    addressSearchIcon.hidden = isWeb && !editing;
+    if (!isWeb) return;
 
     const sec = state.navigation.security;
     siteInfoBtn.dataset.security = sec;
@@ -374,9 +383,45 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
 
     clearSiteDataBtn.disabled = !hasHost || (info.cookies.length === 0 && info.storageBytes === 0 && info.storageTypes.length === 0);
 
-    // Site permissions
+    // Site permissions — show only enabled/customized or requested permissions by default,
+    // with an optional toggle to reveal all permissions when the user wants to pre-configure one.
+    if (info.host !== lastSiteInfoHost) {
+      lastSiteInfoHost = info.host;
+      showAllSitePerms = false;
+      sessionTouchedPerms.clear();
+    }
     siteInfoPermissionsSection.classList.toggle("is-disabled", !hasHost);
     resetSitePermsBtn.hidden = !hasHost || !info.hasCustomPermissions;
+
+    const requestedSet = new Set<SitePermissionKind>(info.requestedPermissions ?? []);
+    const permRows = Array.from(
+      viewSiteInfo.querySelectorAll<HTMLElement>(".site-info-perm-row[data-perm]"),
+    );
+    let relevantCount = 0;
+    let visibleCount = 0;
+    for (const row of permRows) {
+      const kind = row.dataset.perm as SitePermissionKind;
+      const current = info.permissions[kind];
+      const isRelevant =
+        hasHost &&
+        (current !== "ask" || requestedSet.has(kind) || sessionTouchedPerms.has(kind));
+      if (isRelevant) relevantCount += 1;
+      const shouldShow = hasHost && (showAllSitePerms || isRelevant);
+      row.hidden = !shouldShow;
+      if (shouldShow) visibleCount += 1;
+    }
+
+    siteInfoPermList.hidden = visibleCount === 0;
+    siteInfoPermEmpty.hidden = visibleCount > 0;
+    siteInfoPermEmpty.textContent = hasHost
+      ? "No active permissions for this site."
+      : "Open a website to manage site permissions.";
+
+    const hasHiddenPerms = hasHost && relevantCount < permRows.length;
+    toggleAllSitePermsBtn.hidden = !hasHiddenPerms;
+    toggleAllSitePermsBtn.textContent = showAllSitePerms ? "Active only" : "Show all";
+    toggleAllSitePermsBtn.setAttribute("aria-expanded", String(showAllSitePerms));
+
     for (const btn of viewSiteInfo.querySelectorAll<HTMLButtonElement>("[data-perm-kind]")) {
       const kind = btn.dataset.permKind as SitePermissionKind;
       const btnState = btn.dataset.permState as PermissionState;
@@ -391,10 +436,21 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
     } else {
       siteInfoReloadBanner.hidden = true;
     }
+
+    // Re-sync the Linux overlay input region whenever Site Info content expands
+    // or collapses (e.g., Show all, Reset all, or reload banner appearing).
+    options.alignBackdrop();
+    options.syncInput(true);
+    window.requestAnimationFrame(() => {
+      options.alignBackdrop();
+      options.syncInput(true);
+    });
   }
 
   async function refreshSiteInfo(): Promise<void> {
     const seq = ++siteInfoFetchSeq;
+    showAllSitePerms = false;
+    sessionTouchedPerms.clear();
     try {
       const info = await invoke<SiteInfoSnapshot>("get_site_info");
       if (seq !== siteInfoFetchSeq) return;
@@ -578,12 +634,19 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
   // Wire up Site Info events
   closeSiteInfoBtn.addEventListener("click", () => options.onDismissPopup());
 
+  toggleAllSitePermsBtn.addEventListener("click", () => {
+    if (!currentSiteInfo) return;
+    showAllSitePerms = !showAllSitePerms;
+    renderSiteInfoSnapshot(currentSiteInfo);
+  });
+
   for (const btn of viewSiteInfo.querySelectorAll<HTMLButtonElement>("[data-perm-kind]")) {
     btn.addEventListener("click", async () => {
       const host = currentSiteInfo?.host;
       if (!host) return;
       const permission = btn.dataset.permKind as SitePermissionKind;
       const permissionState = btn.dataset.permState as PermissionState;
+      sessionTouchedPerms.add(permission);
       try {
         const updated = await invoke<SiteInfoSnapshot>("update_site_permission", {
           host,
@@ -592,7 +655,11 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
         });
         renderSiteInfoSnapshot(
           updated,
-          permission === "autoplay" ? "Reload page to apply autoplay policy" : undefined,
+          permission === "autoplay"
+            ? "Reload page to apply autoplay policy"
+            : permission === "popups"
+              ? undefined
+              : "Reload page to apply permission changes",
         );
       } catch (err) {
         console.warn("update_site_permission failed:", err);
@@ -604,6 +671,8 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
     const host = currentSiteInfo?.host;
     if (!host) return;
     try {
+      showAllSitePerms = false;
+      sessionTouchedPerms.clear();
       const updated = await invoke<SiteInfoSnapshot>("reset_site_permissions", { host });
       renderSiteInfoSnapshot(updated, "Permissions reset · reload if needed");
     } catch (err) {
@@ -641,6 +710,12 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
   permAllowBtn.addEventListener("click", () => void resolvePermissionPrompt("allow"));
   permBlockBtn.addEventListener("click", () => void resolvePermissionPrompt("block"));
   permDismissBtn.addEventListener("click", () => void resolvePermissionPrompt("dismiss"));
+  permissionPromptEl.addEventListener("animationend", () => {
+    if (!permissionPromptEl.hidden) {
+      options.alignBackdrop();
+      options.syncInput(true);
+    }
+  });
 
   // Wire up Settings Delete Data trigger
   settingsDeleteDataBtn.addEventListener("click", () => openDeleteDataDialog());

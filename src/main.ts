@@ -750,8 +750,15 @@ function syncChromeInput(force = false): void {
       appLifecycle.defaultBrowserCardEl,
     ]) {
       if (popover.hidden) continue;
-      const { left: x, top: y, width, height } = popover.getBoundingClientRect();
-      if (width > 0 && height > 0) rects.push({ x, y, width, height });
+      // Prefer untransformed layout bounds so pop-in scale/translate animations
+      // (e.g. #permission-prompt) register their full resting hit-test area immediately.
+      const rect = layoutRectOf(popover);
+      if (rect) {
+        rects.push(rect);
+      } else {
+        const { left: x, top: y, width, height } = popover.getBoundingClientRect();
+        if (width > 0 && height > 0) rects.push({ x, y, width, height });
+      }
     }
   }
   const vertical = latestSnapshot.preferences.verticalTabs;
@@ -4232,6 +4239,7 @@ function render(state: ShellSnapshot): void {
   const nextShelf = centeredShelfCollapsed ? "collapsed" : "visible";
   const nextDockedStr = String(isDockedChrome);
   setDatasetIfChanged(document.documentElement, "appearance", nextAppearance);
+  extensionHost.syncAppearance(nextAppearance);
   setDatasetIfChanged(document.documentElement, "browserLayout", effectiveBrowserLayout);
   setDatasetIfChanged(document.documentElement, "dockedChrome", nextDockedStr);
   setDatasetIfChanged(document.documentElement, "centeredShelf", nextShelf);
@@ -4464,7 +4472,7 @@ function render(state: ShellSnapshot): void {
 
     if (snap.activePopup) {
       const widthMap: Record<string, number> = {
-        "site-info": 356,
+        "site-info": 404,
         shields: 336,
         downloads: 338,
         extensions: 292,

@@ -1,6 +1,6 @@
 [package]
 name = "nimble"
-version = "1.0.8"
+version = "1.0.9"
 description = "Nimble personal desktop browser"
 authors = ["Yhvhan"]
 edition = "2024"
@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 base64 = "0.23"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
 qrcode = { version = "0.15", default-features = false }
 sha2 = "0.11"
 aes-gcm = "0.10"
@@ -72,8 +72,11 @@ block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSArray",
     "NSObject",
     "NSString",
+    "NSURL",
+    "NSURLRequest",
 ] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -91,9 +94,14 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std",
+    "block2",
+    "objc2-app-kit",
+    "WKFrameInfo",
     "WKPreferences",
     "WKScriptMessage",
     "WKScriptMessageHandler",
+    "WKSecurityOrigin",
+    "WKUIDelegate",
     "WKUserContentController",
     "WKWebView",
     "WKWebViewConfiguration",

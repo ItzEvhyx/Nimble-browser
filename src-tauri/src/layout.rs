@@ -255,8 +255,8 @@ pub fn compute_popup_rect(
     let (panel_width, panel_height, anchor_x) = match overlay {
         ActiveOverlay::SiteInfo => {
             let omnibox_left = toolbar.x + TOOLBAR_HOVER_PAD + if compact { 148.0 } else { 196.0 };
-            let width = 356.0;
-            (width, 480.0, omnibox_left + width / 2.0)
+            let width = 404.0;
+            (width, 640.0, omnibox_left + width / 2.0)
         }
         // The one-pixel divider sits between Downloads and Extensions, with a gap on each side.
         ActiveOverlay::Shields => {

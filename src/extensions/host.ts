@@ -25,6 +25,8 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   let closeTimer: number | undefined;
   let noticeTimer: number | undefined;
   let cachedShortcuts: BetterMarksShortcutMap = { ...BETTERMARKS_DEFAULT_SHORTCUTS };
+  let currentAppearance: "dark" | "light" =
+    document.documentElement.dataset.appearance === "light" ? "light" : "dark";
 
   const categorizeOverlay = new CategorizeOverlayController();
 
@@ -54,6 +56,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   bindExtensionBridge(() => activeIframe?.contentWindow ?? null, {
     getSnapshot: options.getSnapshot,
     onSnapshot: options.onSnapshot,
+    getAppearance: () => currentAppearance,
     onShortcutsUpdated: (next) => {
       if (next) {
         cachedShortcuts = { ...BETTERMARKS_DEFAULT_SHORTCUTS, ...next };
@@ -61,6 +64,21 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       }
     },
   });
+
+  function syncAppearance(appearance: "dark" | "light"): void {
+    const next = appearance === "light" ? "light" : "dark";
+    if (next === currentAppearance) return;
+    currentAppearance = next;
+    categorizeOverlay.setAppearance(next);
+    if (activeIframe?.contentWindow) {
+      const msg: NimbleExtHostEvent = {
+        channel: "nimble-ext-event",
+        event: "appearance-changed",
+        payload: { appearance: next },
+      };
+      activeIframe.contentWindow.postMessage(msg, window.location.origin);
+    }
+  }
 
   function notifyIframeStateUpdated(): void {
     if (!activeIframe?.contentWindow) return;
@@ -100,9 +118,16 @@ export function createExtensionHost(options: ExtensionHostOptions) {
 
     const iframe = document.createElement("iframe");
     iframe.className = "extension-overlay-iframe";
-    iframe.src = manifest.overlay.entryPath;
+    const entrySep = manifest.overlay.entryPath.includes("?") ? "&" : "?";
+    iframe.src = `${manifest.overlay.entryPath}${entrySep}appearance=${currentAppearance}`;
     iframe.title = manifest.name;
     iframe.addEventListener("load", () => {
+      const msg: NimbleExtHostEvent = {
+        channel: "nimble-ext-event",
+        event: "appearance-changed",
+        payload: { appearance: currentAppearance },
+      };
+      iframe.contentWindow?.postMessage(msg, window.location.origin);
       iframe.focus();
       try {
         iframe.contentWindow?.focus();
@@ -195,6 +220,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       url,
       title,
       fullscreen: Boolean(snap?.fullscreen),
+      appearance: currentAppearance,
       onSaved: () => {
         notifyIframeStateUpdated();
       },
@@ -276,6 +302,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   return {
     isOpen,
     noticeEl,
+    syncAppearance,
     refreshExtensionsMenu,
     openExtension,
     closeExtension,

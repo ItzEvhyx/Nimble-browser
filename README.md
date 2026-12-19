@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest stable release: v1.0.8</strong>
+  <strong>Latest stable release: v1.0.9</strong>
 </p>
 
 <p align="center">
@@ -189,7 +189,7 @@ You can also update via the direct installers above or by re-running the termina
 To install or pin a specific version tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.8
+curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.9
 ```
 
 ## Uninstalling

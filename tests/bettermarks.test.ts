@@ -3,6 +3,13 @@ import test from "node:test";
 
 import {
   BETTERMARKS_DEFAULT_SHORTCUTS,
+  LEGACY_DEFAULT_BG,
+  NIMBLE_AUTO_BG,
+  NIMBLE_DARK_BG,
+  NIMBLE_DARK_MODAL_BG,
+  NIMBLE_DEFAULT_ACCENT,
+  NIMBLE_LIGHT_BG,
+  NIMBLE_LIGHT_MODAL_BG,
   buildExportPayload,
   createDefaultState,
   deriveModalBg,
@@ -12,6 +19,7 @@ import {
   mergeImportedCategories,
   normalizeHex,
   parseBetterMarksExport,
+  resolveNimbleTheme,
 } from "../src/extensions/bettermarks/logic.ts";
 
 test("default shortcuts match Nimble keybind mapping", () => {
@@ -108,4 +116,38 @@ test("export and import round-trip preserves BetterMarks v1.0 schema and dedupli
 
 test("parseBetterMarksExport rejects malformed files", () => {
   assert.throws(() => parseBetterMarksExport("{}"), /Invalid BetterMarks export file/);
+});
+
+test("default BetterMarks theme adapts to Nimble dark and light appearance", () => {
+  const state = createDefaultState();
+  assert.equal(state.settings.bgType, "auto");
+  assert.equal(state.settings.bg, NIMBLE_AUTO_BG);
+  assert.equal(state.settings.accent, NIMBLE_DEFAULT_ACCENT);
+
+  const dark = resolveNimbleTheme(state.settings, "dark");
+  assert.equal(dark.bg, NIMBLE_DARK_BG);
+  assert.equal(dark.modalBg, NIMBLE_DARK_MODAL_BG);
+  assert.equal(dark.accent, "#2563eb");
+  assert.equal(dark.accentFg, "#ffffff");
+  assert.equal(dark.isLightSurface, false);
+  assert.equal(dark.isLightModal, false);
+
+  const light = resolveNimbleTheme(state.settings, "light");
+  assert.equal(light.bg, NIMBLE_LIGHT_BG);
+  assert.equal(light.modalBg, NIMBLE_LIGHT_MODAL_BG);
+  assert.equal(light.accent, "#2563eb");
+  assert.equal(light.accentFg, "#ffffff");
+  assert.equal(light.isLightSurface, true);
+  assert.equal(light.isLightModal, true);
+
+  // Untouched legacy defaults migrate seamlessly to Nimble dark/light theme
+  const legacy = {
+    bgType: "gradient" as const,
+    bg: LEGACY_DEFAULT_BG,
+    accent: "#ffffff",
+    modalBg: null,
+  };
+  assert.equal(resolveNimbleTheme(legacy, "light").bg, NIMBLE_LIGHT_BG);
+  assert.equal(resolveNimbleTheme(legacy, "light").accent, "#2563eb");
+  assert.equal(resolveNimbleTheme(legacy, "dark").bg, NIMBLE_DARK_BG);
 });

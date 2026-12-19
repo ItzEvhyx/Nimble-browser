@@ -6,6 +6,16 @@ import type {
 
 export const FAVOURITES_ID = "__favourites__";
 
+export const NIMBLE_AUTO_BG = "nimble-auto";
+export const LEGACY_DEFAULT_BG = "linear-gradient(135deg, #1a1a2e, #16213e)";
+export const NIMBLE_DEFAULT_ACCENT = "#2563eb";
+export const NIMBLE_DARK_BG = "linear-gradient(155deg, #26262b 0%, #1f1f23 52%, #17171b 100%)";
+export const NIMBLE_LIGHT_BG = "linear-gradient(155deg, #f6f6fa 0%, #eaeaf0 52%, #dcdce2 100%)";
+export const NIMBLE_DARK_MODAL_BG = "rgba(31, 31, 35, 0.97)";
+export const NIMBLE_LIGHT_MODAL_BG = "rgba(244, 244, 248, 0.98)";
+
+export type BetterMarksAppearance = "dark" | "light";
+
 export const BETTERMARKS_DEFAULT_SHORTCUTS = {
   trigger_bookmark: "Ctrl+Shift+S",
   _execute_action: "Ctrl+Shift+B",
@@ -14,10 +24,10 @@ export const BETTERMARKS_DEFAULT_SHORTCUTS = {
 
 export function createDefaultSettings(): BetterMarksSettings {
   return {
-    accent: "#ffffff",
+    accent: NIMBLE_DEFAULT_ACCENT,
     font: "'Nunito', sans-serif",
-    bg: "linear-gradient(135deg, #1a1a2e, #16213e)",
-    bgType: "gradient",
+    bg: NIMBLE_AUTO_BG,
+    bgType: "auto",
     bgAssetId: null,
     bgPublicId: null,
     modalBg: null,
@@ -31,6 +41,67 @@ export function createDefaultSettings(): BetterMarksSettings {
     dimOpacity: 0,
     customShortcuts: { ...BETTERMARKS_DEFAULT_SHORTCUTS },
   };
+}
+
+export function isAdaptiveDefaultBg(
+  settings: Pick<BetterMarksSettings, "bgType" | "bg">,
+): boolean {
+  if (settings.bgType === "auto") return true;
+  const trimmed = (settings.bg || "").trim();
+  if (trimmed === NIMBLE_AUTO_BG) return true;
+  return settings.bgType === "gradient" && trimmed === LEGACY_DEFAULT_BG;
+}
+
+export function resolveEffectiveAccent(
+  settings: Pick<BetterMarksSettings, "accent" | "bgType" | "bg" | "modalBg">,
+): string {
+  const raw = (settings.accent || "").trim();
+  if (!raw) return NIMBLE_DEFAULT_ACCENT;
+  // Migrate untouched legacy default (#ffffff on legacy dark navy gradient) to Nimble's blue accent.
+  if (
+    raw.toLowerCase() === "#ffffff" &&
+    settings.bgType === "gradient" &&
+    (settings.bg || "").trim() === LEGACY_DEFAULT_BG &&
+    !settings.modalBg
+  ) {
+    return NIMBLE_DEFAULT_ACCENT;
+  }
+  return raw;
+}
+
+export function resolveNimbleTheme(
+  settings: Pick<BetterMarksSettings, "accent" | "bgType" | "bg" | "modalBg">,
+  appearance: BetterMarksAppearance,
+): {
+  bg: string;
+  modalBg: string;
+  accent: string;
+  accentFg: string;
+  isAdaptive: boolean;
+  isLightSurface: boolean;
+  isLightModal: boolean;
+} {
+  const isLight = appearance === "light";
+  const isAdaptive = isAdaptiveDefaultBg(settings);
+  const accent = resolveEffectiveAccent(settings);
+  const accentFg = isLightColor(accent) ? "#111827" : "#ffffff";
+
+  let bg: string;
+  let isLightSurface: boolean;
+  if (isAdaptive) {
+    bg = isLight ? NIMBLE_LIGHT_BG : NIMBLE_DARK_BG;
+    isLightSurface = isLight;
+  } else if (settings.bgType === "none") {
+    bg = isLight ? "#eaeaf0" : "#1f1f23";
+    isLightSurface = isLight;
+  } else {
+    bg = settings.bg;
+    isLightSurface = settings.bgType !== "image" && isLightColor(settings.bg);
+  }
+
+  const modalBg = settings.modalBg || deriveModalBg(settings, appearance);
+  const isLightModal = isLightColor(modalBg);
+  return { bg, modalBg, accent, accentFg, isAdaptive, isLightSurface, isLightModal };
 }
 
 export function createDefaultState(): BetterMarksState {
@@ -63,9 +134,19 @@ export function normalizeHex(val: string): string {
   return trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
 }
 
-export function deriveModalBg(settings: Pick<BetterMarksSettings, "bgType" | "bg">): string {
+export function deriveModalBg(
+  settings: Pick<BetterMarksSettings, "bgType" | "bg">,
+  appearance?: BetterMarksAppearance,
+): string {
   const { bgType, bg } = settings;
-  if (bgType === "none" || bgType === "image") return "rgba(12, 14, 26, 0.97)";
+  if (isAdaptiveDefaultBg(settings)) {
+    return appearance === "light" ? NIMBLE_LIGHT_MODAL_BG : NIMBLE_DARK_MODAL_BG;
+  }
+  if (bgType === "none") {
+    if (appearance === "light") return NIMBLE_LIGHT_MODAL_BG;
+    return "rgba(12, 14, 26, 0.97)";
+  }
+  if (bgType === "image") return "rgba(12, 14, 26, 0.97)";
   if (bgType === "color") {
     const hex = bg.replace("#", "");
     if (/^([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(hex)) {

@@ -18,6 +18,12 @@ fn build_linux_procname_webext() {
         return;
     }
     let cflags_str = String::from_utf8_lossy(&cflags_out.stdout);
+    let gst_webrtc_cflags = std::process::Command::new("pkg-config")
+        .args(["--cflags", "gstreamer-webrtc-1.0"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
     let out_so = out_dir.join("libnimble_procname.so");
     let mut cmd = std::process::Command::new("cc");
     cmd.args([
@@ -31,6 +37,12 @@ fn build_linux_procname_webext() {
     .arg(&out_so);
     for flag in cflags_str.split_whitespace() {
         cmd.arg(flag);
+    }
+    if let Some(gst_flags) = gst_webrtc_cflags {
+        cmd.arg("-DNIMBLE_HAS_GST_WEBRTC=1");
+        for flag in gst_flags.split_whitespace() {
+            cmd.arg(flag);
+        }
     }
     cmd.arg("-ldl");
     if let Ok(status) = cmd.status()

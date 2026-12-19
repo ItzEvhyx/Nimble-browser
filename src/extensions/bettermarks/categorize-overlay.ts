@@ -1,11 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { BetterMarksState } from "../types";
 import logoUrl from "./assets/logo/bettermark_logo.png";
+import { type BetterMarksAppearance, resolveNimbleTheme } from "./logic";
 
 const CATEGORIZE_CSS = `
 :host {
   all: initial;
-  font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+  font-family: 'DM Sans', 'Nunito', system-ui, -apple-system, sans-serif;
   display: block;
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -28,19 +29,25 @@ const CATEGORIZE_CSS = `
 .bm-overlay-card {
   width: 360px;
   position: relative;
-  background: rgba(18, 20, 34, 0.97);
-  border: 1.5px solid rgba(255,255,255,0.13);
+  background: rgba(31, 31, 35, 0.97);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 18px;
   padding: 22px 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  box-shadow: 0 28px 70px rgba(0,0,0,0.55), 0 6px 20px rgba(0,0,0,0.3);
+  box-shadow: 0 24px 60px rgba(0,0,0,0.48), 0 6px 18px rgba(0,0,0,0.28);
   backdrop-filter: blur(16px) saturate(1.2);
   -webkit-backdrop-filter: blur(16px) saturate(1.2);
   animation: overlayFadeIn 0.3s ease-out forwards;
-  color: #ffffff;
-  font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+  color: #f6f6f6;
+  font-family: 'DM Sans', 'Nunito', system-ui, -apple-system, sans-serif;
+}
+.bm-overlay-card.is-light {
+  background: rgba(244, 244, 248, 0.98);
+  border-color: rgba(24, 24, 30, 0.16);
+  color: #18181c;
+  box-shadow: 0 18px 46px rgba(0,0,0,0.18), 0 4px 14px rgba(0,0,0,0.1);
 }
 .bm-overlay-card.closing { animation: overlayFadeOut 0.25s ease-in forwards; }
 .bm-overlay-card.saving {
@@ -49,43 +56,55 @@ const CATEGORIZE_CSS = `
   pointer-events: none;
   transition: opacity 0.25s, transform 0.25s;
 }
-.bm-overlay-logo {
-  width: 36px;
+.bm-overlay-logo-mask {
+  width: 34px;
   height: 36px;
   margin: 0 auto;
   display: block;
-  filter: brightness(0) invert(1);
+  background-color: var(--bm-accent, #2563eb);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
 }
 .bm-overlay-title {
   font-size: 18px;
-  font-weight: 900;
-  color: var(--bm-accent, #ffffff);
+  font-weight: 800;
+  color: var(--bm-title-color, #f6f6f6);
   text-align: center;
   letter-spacing: -0.3px;
 }
 .bm-overlay-subtitle {
   font-size: 12px;
-  color: rgba(255,255,255,0.55);
+  color: rgba(255,255,255,0.62);
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   margin-top: -6px;
 }
+.bm-overlay-card.is-light .bm-overlay-subtitle {
+  color: #52525e;
+}
 .bm-overlay-label {
   font-size: 10px;
   font-weight: 800;
-  color: rgba(255,255,255,0.5);
+  color: rgba(255,255,255,0.56);
   text-transform: uppercase;
   letter-spacing: 0.8px;
 }
+.bm-overlay-card.is-light .bm-overlay-label {
+  color: #5c5c68;
+}
 .bm-overlay-select { position: relative; width: 100%; }
 .bm-overlay-select-trigger {
-  background: rgba(255,255,255,0.08);
-  border: 1.5px solid rgba(255,255,255,0.18);
+  background: rgba(255,255,255,0.09);
+  border: 1.5px solid rgba(255,255,255,0.16);
   border-radius: 12px;
   padding: 10px 14px;
-  color: #ffffff;
+  color: #f6f6f6;
   font-size: 13px;
   font-family: inherit;
   cursor: pointer;
@@ -95,10 +114,19 @@ const CATEGORIZE_CSS = `
   transition: border-color 0.2s, background 0.2s;
   user-select: none;
 }
-.bm-overlay-select-trigger:hover { background: rgba(255,255,255,0.12); }
+.bm-overlay-card.is-light .bm-overlay-select-trigger {
+  background: rgba(24,24,30,0.05);
+  border-color: rgba(24,24,30,0.16);
+  color: #18181c;
+}
+.bm-overlay-select-trigger:hover { background: rgba(255,255,255,0.14); }
+.bm-overlay-card.is-light .bm-overlay-select-trigger:hover { background: rgba(24,24,30,0.09); }
 .bm-overlay-select.open .bm-overlay-select-trigger {
-  border-color: var(--bm-accent, #ffffff);
-  background: rgba(255,255,255,0.12);
+  border-color: var(--bm-accent, #2563eb);
+  background: rgba(255,255,255,0.14);
+}
+.bm-overlay-card.is-light .bm-overlay-select.open .bm-overlay-select-trigger {
+  background: rgba(24,24,30,0.08);
 }
 .bm-overlay-select-trigger svg {
   flex-shrink: 0;
@@ -111,8 +139,8 @@ const CATEGORIZE_CSS = `
   top: calc(100% + 6px);
   left: 0;
   right: 0;
-  background-color: #121422;
-  border: 1.5px solid rgba(255,255,255,0.13);
+  background-color: #1f1f23;
+  border: 1.5px solid rgba(255,255,255,0.16);
   border-radius: 12px;
   box-shadow: 0 10px 30px rgba(0,0,0,0.5);
   overflow: hidden;
@@ -121,6 +149,11 @@ const CATEGORIZE_CSS = `
   transform: translateY(-8px);
   transition: opacity 0.2s, transform 0.2s, visibility 0.2s;
   z-index: 10;
+}
+.bm-overlay-card.is-light .bm-overlay-options-container {
+  background-color: #f4f4f8;
+  border-color: rgba(24,24,30,0.16);
+  box-shadow: 0 10px 26px rgba(0,0,0,0.16);
 }
 .bm-overlay-select.open .bm-overlay-options-container {
   opacity: 1;
@@ -137,7 +170,7 @@ const CATEGORIZE_CSS = `
 .bm-overlay-option {
   padding: 9px 12px;
   font-size: 13px;
-  color: #ffffff;
+  color: #f6f6f6;
   cursor: pointer;
   border-radius: 8px;
   transition: background 0.15s;
@@ -146,25 +179,32 @@ const CATEGORIZE_CSS = `
   text-overflow: ellipsis;
   font-family: inherit;
 }
+.bm-overlay-card.is-light .bm-overlay-option {
+  color: #18181c;
+}
 .bm-overlay-option:hover { background: rgba(255,255,255,0.1); }
+.bm-overlay-card.is-light .bm-overlay-option:hover { background: rgba(24,24,30,0.08); }
 .bm-overlay-option.selected {
-  background: var(--bm-accent, #ffffff);
-  color: #121422;
+  background: var(--bm-accent, #2563eb);
+  color: var(--bm-accent-fg, #ffffff);
   font-weight: 700;
 }
 .bm-overlay-option.highlighted {
   background: rgba(255,255,255,0.15);
-  outline: 1.5px solid var(--bm-accent, #ffffff);
+  outline: 1.5px solid var(--bm-accent, #2563eb);
   outline-offset: -1.5px;
+}
+.bm-overlay-card.is-light .bm-overlay-option.highlighted {
+  background: rgba(24,24,30,0.1);
 }
 .bm-overlay-actions { display: flex; gap: 10px; margin-top: 2px; }
 .bm-overlay-btn {
   flex: 1;
   height: 40px;
-  border-radius: 12px;
+  border-radius: 999px;
   border: none;
   font-family: inherit;
-  font-weight: 800;
+  font-weight: 700;
   font-size: 13px;
   cursor: pointer;
   transition: transform 0.1s, opacity 0.2s, background 0.2s;
@@ -172,16 +212,22 @@ const CATEGORIZE_CSS = `
 .bm-overlay-btn:active { transform: scale(0.96); }
 .bm-overlay-btn-skip {
   background: rgba(255,255,255,0.1);
-  color: #ffffff;
-  border: 1.5px solid rgba(255,255,255,0.1);
+  color: #f6f6f6;
+  border: 1px solid rgba(255,255,255,0.16);
 }
 .bm-overlay-btn-skip:hover { background: rgba(255,255,255,0.18); }
-.bm-overlay-btn-add {
-  background: var(--bm-accent, #ffffff);
-  color: #121422;
+.bm-overlay-card.is-light .bm-overlay-btn-skip {
+  background: rgba(24,24,30,0.06);
+  color: #18181c;
+  border-color: rgba(24,24,30,0.16);
 }
-.bm-overlay-btn-add:hover { opacity: 0.9; }
-.bm-overlay-btn-add:disabled { opacity: 0.3; cursor: not-allowed; }
+.bm-overlay-card.is-light .bm-overlay-btn-skip:hover { background: rgba(24,24,30,0.12); }
+.bm-overlay-btn-add {
+  background: var(--bm-accent, #2563eb);
+  color: var(--bm-accent-fg, #ffffff);
+}
+.bm-overlay-btn-add:hover { opacity: 0.92; }
+.bm-overlay-btn-add:disabled { opacity: 0.35; cursor: not-allowed; }
 .bm-overlay-toast {
   position: absolute;
   bottom: 16px;
@@ -192,8 +238,8 @@ const CATEGORIZE_CSS = `
   gap: 8px;
   padding: 10px 18px;
   border-radius: 999px;
-  background: var(--bm-accent, #ffffff);
-  color: #121422;
+  background: var(--bm-accent, #2563eb);
+  color: var(--bm-accent-fg, #ffffff);
   font-family: inherit;
   font-weight: 800;
   font-size: 12px;
@@ -217,6 +263,7 @@ export interface CategorizeOverlayOptions {
   url: string;
   title: string;
   fullscreen: boolean;
+  appearance?: BetterMarksAppearance;
   onSaved: () => void;
   onClosed: () => void;
 }
@@ -226,10 +273,34 @@ export class CategorizeOverlayController {
   private shadowRoot: ShadowRoot | null = null;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
   private onClosedCb: (() => void) | null = null;
+  private lastSettings: BetterMarksState["settings"] | null = null;
   private closing = false;
 
   isOpen(): boolean {
     return this.hostEl !== null;
+  }
+
+  setAppearance(appearance: BetterMarksAppearance): void {
+    if (!this.shadowRoot || !this.lastSettings) return;
+    const card = this.shadowRoot.querySelector<HTMLElement>(".bm-overlay-card");
+    if (!card) return;
+    this.applyCardTheme(card, this.lastSettings, appearance);
+  }
+
+  private applyCardTheme(
+    card: HTMLElement,
+    settings: BetterMarksState["settings"],
+    appearance: BetterMarksAppearance,
+  ): void {
+    const resolved = resolveNimbleTheme(settings, appearance);
+    card.style.setProperty("--bm-accent", resolved.accent);
+    card.style.setProperty("--bm-accent-fg", resolved.accentFg);
+    card.style.setProperty(
+      "--bm-title-color",
+      resolved.isAdaptive ? (resolved.isLightModal ? "#18181c" : "#f6f6f6") : resolved.accent,
+    );
+    card.classList.toggle("is-light", resolved.isLightModal);
+    card.style.background = resolved.modalBg;
   }
 
   async open(options: CategorizeOverlayOptions): Promise<void> {
@@ -237,17 +308,13 @@ export class CategorizeOverlayController {
     this.closing = false;
     this.onClosedCb = options.onClosed;
 
-    if (!document.querySelector('link[href*="fonts.googleapis.com/css2?family=Nunito"]')) {
-      const fontLink = document.createElement("link");
-      fontLink.rel = "stylesheet";
-      fontLink.href =
-        "https://fonts.googleapis.com/css2?family=Nunito:wght@700;800;900&display=swap";
-      document.head.appendChild(fontLink);
-    }
-
     const state = await invoke<BetterMarksState>("ext_bettermarks_load_state");
     const categories = state.categories || [];
     const settings = state.settings;
+    this.lastSettings = settings;
+    const appearance: BetterMarksAppearance =
+      options.appearance ??
+      (document.documentElement.dataset.appearance === "light" ? "light" : "dark");
 
     const host = document.createElement("div");
     host.id = "bettermarks-categorize-host";
@@ -263,24 +330,13 @@ export class CategorizeOverlayController {
     style.textContent = CATEGORIZE_CSS;
     shadow.appendChild(style);
 
-    const accent = settings.accent || "#ffffff";
-    const modalBg = settings.modalBg || null;
-    const userBg = settings.bg || "linear-gradient(135deg, #1a1a2e, #16213e)";
-
     const card = document.createElement("div");
     card.className = "bm-overlay-card";
-    card.style.setProperty("--bm-accent", accent);
-    if (modalBg) {
-      card.style.background = modalBg;
-    } else {
-      card.style.background = userBg;
-      card.style.backgroundSize = "cover";
-      card.style.backgroundPosition = "center";
-    }
+    this.applyCardTheme(card, settings, appearance);
 
     card.innerHTML = `
-      <img class="bm-overlay-logo" src="${logoUrl}" alt="BetterMarks" />
-      <div class="bm-overlay-title" style="color:${accent};">Add to BetterMarks</div>
+      <span class="bm-overlay-logo-mask" role="img" aria-label="BetterMarks" style="-webkit-mask-image:url('${logoUrl}');mask-image:url('${logoUrl}');"></span>
+      <div class="bm-overlay-title">Add to BetterMarks</div>
       <div class="bm-overlay-subtitle">${escapeHtml(options.title || options.url)}</div>
       <div style="display:flex;flex-direction:column;gap:8px;position:relative;z-index:100;">
         <span class="bm-overlay-label">Choose Category</span>
@@ -296,7 +352,7 @@ export class CategorizeOverlayController {
       </div>
       <div class="bm-overlay-actions">
         <button class="bm-overlay-btn bm-overlay-btn-skip" id="bm-skip">Skip</button>
-        <button class="bm-overlay-btn bm-overlay-btn-add" id="bm-add" style="background:${accent};" disabled>Add to Category</button>
+        <button class="bm-overlay-btn bm-overlay-btn-add" id="bm-add" disabled>Add to Category</button>
       </div>
       <div class="bm-overlay-toast" id="bm-toast">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
@@ -486,6 +542,7 @@ export class CategorizeOverlayController {
     this.hostEl?.remove();
     this.hostEl = null;
     this.shadowRoot = null;
+    this.lastSettings = null;
     this.closing = false;
   }
 }

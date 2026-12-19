@@ -86,7 +86,7 @@ impl Default for BetterMarksShortcutMap {
 }
 
 fn default_accent() -> String {
-    "#ffffff".to_string()
+    "#2563eb".to_string()
 }
 
 fn default_font() -> String {
@@ -94,11 +94,11 @@ fn default_font() -> String {
 }
 
 fn default_bg() -> String {
-    "linear-gradient(135deg, #1a1a2e, #16213e)".to_string()
+    "nimble-auto".to_string()
 }
 
 fn default_bg_type() -> String {
-    "gradient".to_string()
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

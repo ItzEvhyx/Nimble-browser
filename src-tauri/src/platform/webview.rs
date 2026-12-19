@@ -562,9 +562,42 @@ pub fn compute_content_corner_mask(snapshot: &ShellSnapshot, tab_id: u64) -> Con
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MACOS_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
 
+/// Maps a WebView2 `COREWEBVIEW2_PERMISSION_KIND` raw discriminant to Nimble's
+/// cross-platform `SitePermissionKind`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn map_windows_permission_kind(
+    kind_raw: i32,
+) -> Option<crate::site_permissions::SitePermissionKind> {
+    use crate::site_permissions::SitePermissionKind;
+    match kind_raw {
+        1 => Some(SitePermissionKind::Microphone),
+        2 => Some(SitePermissionKind::Camera),
+        3 => Some(SitePermissionKind::Location),
+        4 => Some(SitePermissionKind::Notifications),
+        9 => Some(SitePermissionKind::Autoplay),
+        _ => None,
+    }
+}
+
+/// Maps a macOS `WKMediaCaptureType` raw discriminant (`0=Camera`, `1=Microphone`,
+/// `2=CameraAndMicrophone`) to Nimble's cross-platform `SitePermissionKind` list.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn map_macos_media_capture_type(
+    capture_type_raw: isize,
+) -> Vec<crate::site_permissions::SitePermissionKind> {
+    use crate::site_permissions::SitePermissionKind;
+    match capture_type_raw {
+        0 => vec![SitePermissionKind::Camera],
+        1 => vec![SitePermissionKind::Microphone],
+        _ => vec![SitePermissionKind::Camera, SitePermissionKind::Microphone],
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub mod windows {
-    use super::windows_vk_to_key_name;
+    use super::{map_windows_permission_kind, windows_vk_to_key_name};
+    use crate::site_permissions::SitePermissionKind;
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
@@ -572,16 +605,26 @@ pub mod windows {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PERMISSION_KIND,
+        COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+        COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, GetAvailableCoreWebView2BrowserVersionString,
-        ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2_19, ICoreWebView2Settings2,
+        ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19,
+        ICoreWebView2Deferral, ICoreWebView2PermissionRequestedEventArgs,
+        ICoreWebView2PermissionRequestedEventArgs2, ICoreWebView2PermissionRequestedEventArgs3,
+        ICoreWebView2Profile4, ICoreWebView2Settings2,
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
         CallDevToolsProtocolMethodCompletedHandler, FocusChangedEventHandler,
-        HistoryChangedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
-        WebResourceRequestedEventHandler, ZoomFactorChangedEventHandler,
+        HistoryChangedEventHandler, PermissionRequestedEventHandler,
+        SetPermissionStateCompletedHandler, SourceChangedEventHandler,
+        WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+        ZoomFactorChangedEventHandler,
     };
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
@@ -617,6 +660,120 @@ pub mod windows {
         if let Ok(mut map) = shields_script_cache().lock() {
             map.remove(label);
         }
+    }
+
+    struct PendingWindowsPermission {
+        tab_id: u64,
+        args: ICoreWebView2PermissionRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+    }
+
+    thread_local! {
+        static PENDING_WINDOWS_PERMISSIONS: RefCell<HashMap<u64, PendingWindowsPermission>> =
+            RefCell::new(HashMap::new());
+    }
+
+    fn site_permission_to_webview2_kind(
+        kind: SitePermissionKind,
+    ) -> Option<COREWEBVIEW2_PERMISSION_KIND> {
+        match kind {
+            SitePermissionKind::Camera => Some(COREWEBVIEW2_PERMISSION_KIND_CAMERA),
+            SitePermissionKind::Microphone => Some(COREWEBVIEW2_PERMISSION_KIND_MICROPHONE),
+            SitePermissionKind::Location => Some(COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION),
+            SitePermissionKind::Notifications => Some(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS),
+            SitePermissionKind::Autoplay => Some(COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY),
+            SitePermissionKind::Popups => None,
+        }
+    }
+
+    /// Resolves a deferred Windows WebView2 permission request after the user responds
+    /// in Nimble's `#permission-prompt` UI.
+    pub fn resolve_permission_prompt(app: &AppHandle, id: u64, allow: bool) {
+        let _ = app.run_on_main_thread(move || {
+            let entry = PENDING_WINDOWS_PERMISSIONS.with(|cell| cell.borrow_mut().remove(&id));
+            if let Some(pending) = entry {
+                unsafe {
+                    let state = if allow {
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                    } else {
+                        COREWEBVIEW2_PERMISSION_STATE_DENY
+                    };
+                    let _ = pending.args.SetState(state);
+                    let _ = pending.deferral.Complete();
+                }
+            }
+        });
+    }
+
+    /// Denies and completes any pending deferred WebView2 permission prompts owned by `tab_id`
+    /// when that tab navigates away, unloads, or closes.
+    pub fn clear_pending_permissions_for_tab(app: &AppHandle, tab_id: u64) {
+        let _ = app.run_on_main_thread(move || {
+            let removed: Vec<PendingWindowsPermission> = PENDING_WINDOWS_PERMISSIONS.with(|cell| {
+                let mut map = cell.borrow_mut();
+                let ids: Vec<u64> = map
+                    .iter()
+                    .filter_map(|(&id, entry)| (entry.tab_id == tab_id).then_some(id))
+                    .collect();
+                ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+            });
+            for pending in removed {
+                unsafe {
+                    let _ = pending.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    let _ = pending.deferral.Complete();
+                }
+            }
+        });
+    }
+
+    /// Resets any legacy WebView2 profile-stored permission overrides for `host` back to
+    /// `COREWEBVIEW2_PERMISSION_STATE_DEFAULT` so Nimble's `SitePermissionsStore` remains the
+    /// single source of truth after toggling or resetting permissions in Site Info.
+    pub fn clear_profile_permission_overrides(
+        webview: &Webview,
+        host: &str,
+        kind: Option<SitePermissionKind>,
+    ) {
+        let origins = vec![format!("https://{host}"), format!("http://{host}")];
+        let kinds: Vec<COREWEBVIEW2_PERMISSION_KIND> = match kind {
+            Some(k) => site_permission_to_webview2_kind(k).into_iter().collect(),
+            None => vec![
+                COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+                COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+            ],
+        };
+        if kinds.is_empty() {
+            return;
+        }
+        let _ = webview.with_webview(move |platform| unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core13) = core.cast::<ICoreWebView2_13>() else {
+                return;
+            };
+            let Ok(profile) = core13.Profile() else {
+                return;
+            };
+            let Ok(profile4) = profile.cast::<ICoreWebView2Profile4>() else {
+                return;
+            };
+            for origin in &origins {
+                let wide_origin = HSTRING::from(origin.as_str());
+                for &w2_kind in &kinds {
+                    let done = SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
+                    let _ = profile4.SetPermissionState(
+                        w2_kind,
+                        PCWSTR(wide_origin.as_ptr()),
+                        COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+                        &done,
+                    );
+                }
+            }
+        });
     }
 
     /// Returns a clean Chromium User-Agent matching the installed WebView2 runtime's exact
@@ -1092,6 +1249,8 @@ pub mod windows {
         let win_src = win.to_string();
         let app_hist = app.clone();
         let win_hist = win.to_string();
+        let app_perm = app.clone();
+        let win_perm = win.to_string();
         let _ = webview.with_webview(move |platform| unsafe {
             let controller = platform.controller();
 
@@ -1330,6 +1489,131 @@ pub mod windows {
                         Ok(())
                     }));
                 let _ = core.add_HistoryChanged(&hist_handler, &mut hist_token);
+
+                // 5. Site Permissions parity (`Camera`, `Microphone`, `Location`, `Notifications`,
+                //    `Autoplay`, `Clipboard`) routed through Nimble's `SitePermissionsStore` and
+                //    pill-styled `#permission-prompt` instead of Edge's built-in dialog.
+                let mut perm_token: i64 = 0;
+                let perm_handler =
+                    PermissionRequestedEventHandler::create(Box::new(move |sender, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                        if args.PermissionKind(&mut kind).is_err() {
+                            return Ok(());
+                        }
+                        if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                            if let Ok(args2) =
+                                args.cast::<ICoreWebView2PermissionRequestedEventArgs2>()
+                            {
+                                let _ = args2.SetHandled(true);
+                            }
+                            return Ok(());
+                        }
+                        let Some(site_kind) = map_windows_permission_kind(kind.0) else {
+                            return Ok(());
+                        };
+
+                        let mut uri_ptr = PWSTR::null();
+                        let req_uri = if args.Uri(&mut uri_ptr).is_ok() {
+                            take_com_pwstr(uri_ptr)
+                        } else {
+                            None
+                        };
+                        let fallback_uri = || {
+                            sender.as_ref().and_then(|core_sender| {
+                                let mut src_ptr = PWSTR::null();
+                                if core_sender.Source(&mut src_ptr).is_ok() {
+                                    take_com_pwstr(src_ptr)
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        let raw_url = req_uri
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .or_else(fallback_uri)
+                            .unwrap_or_default();
+
+                        // Keep Nimble's `SitePermissionsStore` as the single source of truth
+                        // so resetting or changing permissions in Site Info always takes effect.
+                        if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>()
+                        {
+                            let _ = args3.SetSavesInProfile(false);
+                        }
+
+                        if site_kind == SitePermissionKind::Autoplay {
+                            let blocked =
+                                crate::should_block_site_autoplay(&app_perm, &win_perm, &raw_url);
+                            let _ = args.SetState(if blocked {
+                                COREWEBVIEW2_PERMISSION_STATE_DENY
+                            } else {
+                                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                            });
+                            if let Ok(args2) =
+                                args.cast::<ICoreWebView2PermissionRequestedEventArgs2>()
+                            {
+                                let _ = args2.SetHandled(true);
+                            }
+                            return Ok(());
+                        }
+
+                        match crate::decide_site_permission_request(
+                            &app_perm,
+                            &win_perm,
+                            tab_id,
+                            &raw_url,
+                            vec![site_kind],
+                        ) {
+                            crate::SitePermissionOutcome::Allow => {
+                                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                                if let Ok(args2) =
+                                    args.cast::<ICoreWebView2PermissionRequestedEventArgs2>()
+                                {
+                                    let _ = args2.SetHandled(true);
+                                }
+                            }
+                            crate::SitePermissionOutcome::Deny => {
+                                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                                if let Ok(args2) =
+                                    args.cast::<ICoreWebView2PermissionRequestedEventArgs2>()
+                                {
+                                    let _ = args2.SetHandled(true);
+                                }
+                            }
+                            crate::SitePermissionOutcome::Prompt(prompt) => {
+                                if let Ok(deferral) = args.GetDeferral() {
+                                    if let Ok(args2) =
+                                        args.cast::<ICoreWebView2PermissionRequestedEventArgs2>()
+                                    {
+                                        let _ = args2.SetHandled(true);
+                                    }
+                                    let prompt_id = prompt.id;
+                                    PENDING_WINDOWS_PERMISSIONS.with(|cell| {
+                                        cell.borrow_mut().insert(
+                                            prompt_id,
+                                            PendingWindowsPermission {
+                                                tab_id,
+                                                args: args.clone(),
+                                                deferral,
+                                            },
+                                        );
+                                    });
+                                    let app_h = app_perm.clone();
+                                    let win_l = win_perm.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        crate::enqueue_pending_permission_prompt(
+                                            &app_h, &win_l, prompt,
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                        Ok(())
+                    }));
+                let _ = core.add_PermissionRequested(&perm_handler, &mut perm_token);
             }
         });
     }
@@ -1337,18 +1621,214 @@ pub mod windows {
 
 #[cfg(target_os = "macos")]
 pub mod macos {
-    use super::{build_media_mute_js, macos_key_to_key_name};
-    use block2::RcBlock;
-    use objc2::runtime::NSObjectProtocol;
-    use objc2::{MainThreadMarker, sel};
+    use super::{build_media_mute_js, macos_key_to_key_name, map_macos_media_capture_type};
+    use block2::{Block, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindowOrderingMode};
     use objc2_quartz_core::CACornerMask;
-    use objc2_web_kit::{WKInactiveSchedulingPolicy, WKWebView};
+    use objc2_web_kit::{
+        WKFrameInfo, WKInactiveSchedulingPolicy, WKMediaCaptureType, WKPermissionDecision,
+        WKSecurityOrigin, WKUIDelegate, WKWebView,
+    };
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use tauri::{AppHandle, Manager, Webview};
+
+    struct PendingMacosPermission {
+        tab_id: u64,
+        decision_handler: Option<RcBlock<dyn Fn(WKPermissionDecision)>>,
+    }
+
+    impl PendingMacosPermission {
+        fn finish(&mut self, decision: WKPermissionDecision) {
+            if let Some(handler) = self.decision_handler.take() {
+                handler.call((decision,));
+            }
+        }
+    }
+
+    impl Drop for PendingMacosPermission {
+        fn drop(&mut self) {
+            // Apple WebKit requires every WKUIDelegate decisionHandler to be invoked
+            // before deallocation; default to Deny if dropped unexpectedly.
+            self.finish(WKPermissionDecision::Deny);
+        }
+    }
+
+    struct NimbleMacUIDelegateIvars {
+        app: AppHandle,
+        win: String,
+        tab_id: u64,
+        original: Option<Retained<ProtocolObject<dyn WKUIDelegate>>>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = NimbleMacUIDelegateIvars]
+        struct NimbleMacUIDelegate;
+
+        unsafe impl NSObjectProtocol for NimbleMacUIDelegate {}
+
+        impl NimbleMacUIDelegate {
+            #[unsafe(method(respondsToSelector:))]
+            fn __nimble_responds_to_selector(&self, selector: Sel) -> bool {
+                let super_responds: bool =
+                    unsafe { msg_send![super(self), respondsToSelector: selector] };
+                if super_responds {
+                    return true;
+                }
+                if let Some(orig) = &self.ivars().original {
+                    return unsafe { msg_send![&**orig, respondsToSelector: selector] };
+                }
+                false
+            }
+
+            #[unsafe(method(forwardingTargetForSelector:))]
+            fn __nimble_forwarding_target(&self, selector: Sel) -> *mut AnyObject {
+                if let Some(orig) = &self.ivars().original {
+                    let handles: bool =
+                        unsafe { msg_send![&**orig, respondsToSelector: selector] };
+                    if handles {
+                        let any_ref: &AnyObject = (**orig).as_ref();
+                        return std::ptr::from_ref(any_ref).cast_mut();
+                    }
+                }
+                std::ptr::null_mut()
+            }
+        }
+
+        unsafe impl WKUIDelegate for NimbleMacUIDelegate {
+            #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+            fn __nimble_request_media_capture_permission(
+                &self,
+                web_view: &WKWebView,
+                origin: &WKSecurityOrigin,
+                _frame: &WKFrameInfo,
+                capture_type: WKMediaCaptureType,
+                decision_handler: &Block<dyn Fn(WKPermissionDecision)>,
+            ) {
+                let ivars = self.ivars();
+                let origin_host = unsafe { origin.host().to_string() };
+                let raw_url = if !origin_host.is_empty() {
+                    format!("https://{origin_host}/")
+                } else {
+                    unsafe {
+                        web_view
+                            .URL()
+                            .and_then(|u| u.absoluteString())
+                            .map(|s| s.to_string())
+                            .unwrap_or_default()
+                    }
+                };
+                let requested = map_macos_media_capture_type(capture_type.0);
+                match crate::decide_site_permission_request(
+                    &ivars.app,
+                    &ivars.win,
+                    ivars.tab_id,
+                    &raw_url,
+                    requested,
+                ) {
+                    crate::SitePermissionOutcome::Allow => {
+                        decision_handler.call((WKPermissionDecision::Grant,));
+                    }
+                    crate::SitePermissionOutcome::Deny => {
+                        decision_handler.call((WKPermissionDecision::Deny,));
+                    }
+                    crate::SitePermissionOutcome::Prompt(prompt) => {
+                        let prompt_id = prompt.id;
+                        let copied = decision_handler.copy();
+                        PENDING_MACOS_PERMISSIONS.with(|cell| {
+                            cell.borrow_mut().insert(
+                                prompt_id,
+                                PendingMacosPermission {
+                                    tab_id: ivars.tab_id,
+                                    decision_handler: Some(copied),
+                                },
+                            );
+                        });
+                        let app_h = ivars.app.clone();
+                        let win_l = ivars.win.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::enqueue_pending_permission_prompt(&app_h, &win_l, prompt);
+                        });
+                    }
+                }
+            }
+        }
+    );
+
+    impl NimbleMacUIDelegate {
+        fn new(
+            mtm: MainThreadMarker,
+            app: AppHandle,
+            win: String,
+            tab_id: u64,
+            original: Option<Retained<ProtocolObject<dyn WKUIDelegate>>>,
+        ) -> Retained<Self> {
+            let delegate = mtm.alloc::<Self>().set_ivars(NimbleMacUIDelegateIvars {
+                app,
+                win,
+                tab_id,
+                original,
+            });
+            unsafe { msg_send![super(delegate), init] }
+        }
+    }
+
+    thread_local! {
+        static PENDING_MACOS_PERMISSIONS: RefCell<HashMap<u64, PendingMacosPermission>> =
+            RefCell::new(HashMap::new());
+        static MACOS_UI_DELEGATES: RefCell<HashMap<String, Retained<NimbleMacUIDelegate>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    /// Resolves a deferred macOS `WKWebView` media capture permission request after the user
+    /// clicks Allow, Block, or Dismiss in Nimble's `#permission-prompt` UI.
+    pub fn resolve_permission_prompt(app: &AppHandle, id: u64, allow: bool) {
+        let _ = app.run_on_main_thread(move || {
+            let entry = PENDING_MACOS_PERMISSIONS.with(|cell| cell.borrow_mut().remove(&id));
+            if let Some(mut pending) = entry {
+                pending.finish(if allow {
+                    WKPermissionDecision::Grant
+                } else {
+                    WKPermissionDecision::Deny
+                });
+            }
+        });
+    }
+
+    /// Denies and releases any pending macOS media capture permission prompts for `tab_id`.
+    pub fn clear_pending_permissions_for_tab(app: &AppHandle, tab_id: u64) {
+        let _ = app.run_on_main_thread(move || {
+            let removed: Vec<PendingMacosPermission> = PENDING_MACOS_PERMISSIONS.with(|cell| {
+                let mut map = cell.borrow_mut();
+                let ids: Vec<u64> = map
+                    .iter()
+                    .filter_map(|(&id, entry)| (entry.tab_id == tab_id).then_some(id))
+                    .collect();
+                ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+            });
+            for mut pending in removed {
+                pending.finish(WKPermissionDecision::Deny);
+            }
+        });
+    }
+
+    /// Releases the strongly retained forwarding `WKUIDelegate` when a content tab closes.
+    pub fn clear_content_delegate(app: &AppHandle, label: &str) {
+        let owned = label.to_string();
+        let _ = app.run_on_main_thread(move || {
+            MACOS_UI_DELEGATES.with(|cell| {
+                cell.borrow_mut().remove(&owned);
+            });
+        });
+    }
 
     static SHORTCUT_MONITOR_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -1551,11 +2031,15 @@ pub mod macos {
             .unwrap_or(false)
     }
 
-    /// Configures macOS `WKWebView` preferences for full HTML5 video fullscreen support
-    /// (Facebook/Messenger, YouTube, Vimeo) and automatic background-tab CPU/memory throttling
-    /// when hidden (Apple WebKit never throttles tabs that are actively playing media or loading).
-    pub fn configure_content_webview(webview: &Webview) {
-        let _ = webview.with_webview(|platform| unsafe {
+    /// Configures macOS `WKWebView` preferences for full HTML5 video fullscreen support,
+    /// background-tab throttling, and forwarding `WKUIDelegate` media-capture permission hooks
+    /// so Camera/Microphone requests flow through Nimble's `SitePermissionsStore` and
+    /// `#permission-prompt` UI while preserving `wry`'s popups and file-upload dialogs.
+    pub fn configure_content_webview(app: &AppHandle, win: &str, tab_id: u64, webview: &Webview) {
+        let app_h = app.clone();
+        let win_l = win.to_string();
+        let label = webview.label().to_string();
+        let _ = webview.with_webview(move |platform| unsafe {
             let ptr = platform.inner().cast::<WKWebView>();
             if let Some(wk) = ptr.as_ref() {
                 let config = wk.configuration();
@@ -1565,6 +2049,21 @@ pub mod macos {
                 }
                 if prefs.respondsToSelector(sel!(setInactiveSchedulingPolicy:)) {
                     prefs.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::Throttle);
+                }
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let original = wk.UIDelegate();
+                    let delegate = NimbleMacUIDelegate::new(
+                        mtm,
+                        app_h.clone(),
+                        win_l.clone(),
+                        tab_id,
+                        original,
+                    );
+                    let proto = ProtocolObject::from_ref(&*delegate);
+                    wk.setUIDelegate(Some(proto));
+                    MACOS_UI_DELEGATES.with(|cell| {
+                        cell.borrow_mut().insert(label.clone(), delegate);
+                    });
                 }
             }
         });
@@ -1955,5 +2454,68 @@ mod tests {
         assert!(MACOS_SAFARI_USER_AGENT.contains("Macintosh"));
         assert!(MACOS_SAFARI_USER_AGENT.contains("Version/"));
         assert!(MACOS_SAFARI_USER_AGENT.contains("Safari/605.1.15"));
+    }
+
+    #[test]
+    fn windows_and_macos_permission_mappers_cover_meeting_and_site_permissions() {
+        use crate::site_permissions::SitePermissionKind;
+
+        assert_eq!(
+            map_windows_permission_kind(1),
+            Some(SitePermissionKind::Microphone)
+        );
+        assert_eq!(
+            map_windows_permission_kind(2),
+            Some(SitePermissionKind::Camera)
+        );
+        assert_eq!(
+            map_windows_permission_kind(3),
+            Some(SitePermissionKind::Location)
+        );
+        assert_eq!(
+            map_windows_permission_kind(4),
+            Some(SitePermissionKind::Notifications)
+        );
+        assert_eq!(
+            map_windows_permission_kind(9),
+            Some(SitePermissionKind::Autoplay)
+        );
+        assert_eq!(map_windows_permission_kind(6), None);
+        assert_eq!(map_windows_permission_kind(0), None);
+
+        assert_eq!(
+            map_macos_media_capture_type(0),
+            vec![SitePermissionKind::Camera]
+        );
+        assert_eq!(
+            map_macos_media_capture_type(1),
+            vec![SitePermissionKind::Microphone]
+        );
+        assert_eq!(
+            map_macos_media_capture_type(2),
+            vec![SitePermissionKind::Camera, SitePermissionKind::Microphone]
+        );
+    }
+
+    #[test]
+    fn permission_prompt_raises_chrome_above_content_on_windows_and_macos() {
+        let mut snap = base_web_snapshot();
+        snap.permission_prompt = Some(crate::site_permissions::PendingPermissionPrompt {
+            id: 42,
+            tab_id: 1,
+            host: "meet.google.com".into(),
+            permissions: vec![
+                crate::site_permissions::SitePermissionKind::Camera,
+                crate::site_permissions::SitePermissionKind::Microphone,
+            ],
+        });
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, true),
+            NonLinuxChromeMode::AboveFullViewport
+        );
+        assert_eq!(
+            compute_non_linux_chrome_mode(&snap, false, false),
+            NonLinuxChromeMode::AboveFullViewport
+        );
     }
 }

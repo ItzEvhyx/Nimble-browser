@@ -2,6 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSCameraUsageDescription</key>
+  <string>Nimble requests camera access only when a website you visit asks to use your camera, such as during video calls.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Nimble requests microphone access only when a website you visit asks to use your microphone, such as during voice or video calls.</string>
+  <key>NSLocationUsageDescription</key>
+  <string>Nimble requests location access only when a website you visit asks for your location.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Nimble requests location access only when a website you visit asks for your location.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Nimble uses local network access to support real-time audio/video calls (WebRTC) and local development servers.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

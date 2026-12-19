@@ -787,6 +787,7 @@ struct ShellInner {
     pending_qr_png: Option<Vec<u8>>,
     inspector_state: Option<InspectorWindowState>,
     pending_permission_prompts: Vec<PendingPermissionPrompt>,
+    requested_site_permissions: HashMap<String, Vec<SitePermissionKind>>,
     pending_save_password_prompt: Option<PendingSavePasswordPrompt>,
     pending_close_prompt: Option<CloseWindowPrompt>,
     close_confirmed: bool,
@@ -1484,20 +1485,28 @@ fn clear_non_linux_window_layer_cache(win: &str) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn clear_non_linux_content_caches(label: &str) {
+fn clear_non_linux_content_caches(app: &AppHandle, label: &str) {
+    let tab_id_opt = label
+        .strip_prefix("content-")
+        .and_then(|id_str| id_str.parse::<u64>().ok());
     #[cfg(target_os = "windows")]
     {
         platform::webview::windows::clear_content_corner_cache(label);
         platform::webview::windows::clear_shields_script_cache(label);
-        if let Some(id_str) = label.strip_prefix("content-")
-            && let Ok(tab_id) = id_str.parse::<u64>()
-        {
+        if let Some(tab_id) = tab_id_opt {
             remove_windows_shields_fast_tab(tab_id);
             remove_windows_tab_trim_entry(tab_id);
+            platform::webview::windows::clear_pending_permissions_for_tab(app, tab_id);
         }
     }
     #[cfg(target_os = "macos")]
-    platform::webview::macos::clear_content_corner_cache(label);
+    {
+        platform::webview::macos::clear_content_corner_cache(label);
+        platform::webview::macos::clear_content_delegate(app, label);
+        if let Some(tab_id) = tab_id_opt {
+            platform::webview::macos::clear_pending_permissions_for_tab(app, tab_id);
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -5575,6 +5584,62 @@ fn is_safe_svg_icon(bytes: &[u8]) -> bool {
         && !lower.contains("onclick=")
 }
 
+/// Decodes raster icon bytes, selecting the highest-resolution frame when given a multi-size `.ico`.
+fn decode_best_icon_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    if bytes.len() >= 22 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0 {
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        if count > 0 && count <= 64 && bytes.len() >= 6 + count * 16 {
+            let mut entries: Vec<(u32, u16, usize, usize, &[u8])> = Vec::with_capacity(count);
+            for i in 0..count {
+                let dir = &bytes[6 + i * 16..6 + (i + 1) * 16];
+                let w = if dir[0] == 0 {
+                    256u32
+                } else {
+                    u32::from(dir[0])
+                };
+                let h = if dir[1] == 0 {
+                    256u32
+                } else {
+                    u32::from(dir[1])
+                };
+                let bpp = u16::from_le_bytes([dir[6], dir[7]]);
+                let size = u32::from_le_bytes([dir[8], dir[9], dir[10], dir[11]]) as usize;
+                let offset = u32::from_le_bytes([dir[12], dir[13], dir[14], dir[15]]) as usize;
+                if size > 0
+                    && offset
+                        .checked_add(size)
+                        .is_some_and(|end| end <= bytes.len())
+                {
+                    entries.push((w.max(h), bpp, size, offset, dir));
+                }
+            }
+            entries.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            });
+            for (_, _, size, offset, dir) in entries {
+                let slice = &bytes[offset..offset + size];
+                if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    if let Ok(img) = image::load_from_memory(slice) {
+                        return Some(img);
+                    }
+                } else {
+                    let mut single_ico = Vec::with_capacity(22 + size);
+                    single_ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+                    single_ico.extend_from_slice(&dir[0..12]);
+                    single_ico.extend_from_slice(&22u32.to_le_bytes());
+                    single_ico.extend_from_slice(slice);
+                    if let Ok(img) = image::load_from_memory(&single_ico) {
+                        return Some(img);
+                    }
+                }
+            }
+        }
+    }
+    image::load_from_memory(bytes).ok()
+}
+
 fn encode_fetched_icon_bytes(bytes: &[u8]) -> Option<(String, u32)> {
     use base64::Engine;
     use image::codecs::png::PngEncoder;
@@ -5591,7 +5656,7 @@ fn encode_fetched_icon_bytes(bytes: &[u8]) -> Option<(String, u32)> {
         }
     }
 
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let decoded = decode_best_icon_image(bytes)?;
     let (orig_w, orig_h) = decoded.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return None;
@@ -5676,7 +5741,24 @@ fn fetch_high_res_site_icon_data_url(
         if !candidates.contains(&touch) {
             candidates.push(touch);
         }
+        let touch_pre = format!("{root}/apple-touch-icon-precomposed.png");
+        if !candidates.contains(&touch_pre) {
+            candidates.push(touch_pre);
+        }
         if !crate::navigation::is_loopback_url(&parsed) {
+            if let Ok(mut gstatic_v2) = Url::parse("https://t3.gstatic.com/faviconV2") {
+                gstatic_v2
+                    .query_pairs_mut()
+                    .append_pair("client", "SOCIAL")
+                    .append_pair("type", "FAVICON")
+                    .append_pair("fallback_opts", "TYPE,SIZE,URL")
+                    .append_pair("url", &root)
+                    .append_pair("size", "128");
+                let v2_url = gstatic_v2.to_string();
+                if !candidates.contains(&v2_url) {
+                    candidates.push(v2_url);
+                }
+            }
             let s2 = format!("https://www.google.com/s2/favicons?domain={host}&sz=128");
             if !candidates.contains(&s2) {
                 candidates.push(s2);
@@ -5684,16 +5766,17 @@ fn fetch_high_res_site_icon_data_url(
         }
     }
 
+    const IDEAL_HIGH_RES_ICON_PX: u32 = 128;
     let mut best: Option<(String, u32)> = None;
     let mut resolved: Option<String> = None;
-    for candidate in candidates.into_iter().take(6) {
+    for candidate in candidates.into_iter().take(8) {
         let Some(bytes) = fetch_icon_url_bytes(&candidate) else {
             continue;
         };
         let Some((data_url, px)) = encode_fetched_icon_bytes(&bytes) else {
             continue;
         };
-        if px >= crate::quick_sites::HIGH_RES_ICON_MIN_PX {
+        if px >= IDEAL_HIGH_RES_ICON_PX {
             resolved = Some(data_url);
             break;
         }
@@ -5725,8 +5808,9 @@ fn fetch_high_res_site_icon_data_url(
     resolved
 }
 
-fn quick_site_upgrade_attempted_origins() -> &'static Mutex<HashSet<String>> {
-    static ATTEMPTED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+fn quick_site_upgrade_attempted_origins() -> &'static Mutex<HashSet<(String, bool)>> {
+    static ATTEMPTED: std::sync::OnceLock<Mutex<HashSet<(String, bool)>>> =
+        std::sync::OnceLock::new();
     ATTEMPTED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
@@ -5737,7 +5821,8 @@ fn schedule_quick_site_icon_upgrades(app: AppHandle, targets: Vec<(String, Strin
             .lock()
             .expect("quick site upgrade lock poisoned");
         for target in targets {
-            if attempted.insert(target.0.clone()) {
+            let has_dom = !target.2.is_empty();
+            if attempted.insert((target.0.clone(), has_dom)) {
                 to_fetch.push(target);
             }
         }
@@ -6405,13 +6490,74 @@ const LINUX_CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebK
 #[cfg(target_os = "linux")]
 const LINUX_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
+#[cfg(target_os = "linux")]
+const MACOS_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// Returns `true` for WebRTC video-conferencing / meeting platforms that select incompatible
+/// Blink-only WebRTC pipelines (`createEncodedStreams`, `MediaStreamTrackProcessor`, Chrome SDP)
+/// under a Chrome User-Agent or reject `Safari on Linux`, and instead require a macOS Safari
+/// WebKit identity to run their native WebKit WebRTC stack (`RTCRtpScriptTransform`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_meeting_platform_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "meet.google.com"
+        || host_matches_domain(&h, "teams.microsoft.com")
+        || host_matches_domain(&h, "teams.live.com")
+        || host_matches_domain(&h, "teams.cloud.microsoft")
+        || host_matches_domain(&h, "zoom.us")
+        || h == "meet.jit.si"
+        || host_matches_domain(&h, "8x8.vc")
+        || host_matches_domain(&h, "webex.com")
+        || host_matches_domain(&h, "whereby.com")
+        || host_matches_domain(&h, "gather.town")
+}
+
+/// Returns `true` for background/embedded auth, widget, or CDN iframes whose navigation policy
+/// callback must never overwrite the parent tab's top-level User-Agent or Shields configuration.
+#[cfg(target_os = "linux")]
+fn is_embedded_helper_iframe_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    let p = parsed.path().to_ascii_lowercase();
+    if (h == "accounts.google.com" || h == "accounts.youtube.com")
+        && (p.starts_with("/gsi/")
+            || p.contains("/rotatecookiespage")
+            || p.contains("/checkcookie")
+            || p.contains("/listaccounts")
+            || p.contains("/iframe"))
+    {
+        return true;
+    }
+    matches!(
+        h.as_str(),
+        "ogs.google.com" | "contacts.google.com" | "clients6.google.com"
+    ) || host_matches_domain(&h, "clients6.google.com")
+        || host_matches_domain(&h, "gstatic.com")
+        || host_matches_domain(&h, "cdn.office.net")
+        || host_matches_domain(&h, "static.microsoft")
+}
+
 /// Returns the Linux WebKitGTK User-Agent for `raw_url`.
 ///
 /// Modern web apps (Facebook/Messenger E2EE chat videos & calling, Telegram Web K/A WebM/AV1,
 /// Vimeo MSE, etc.) disable MSE/WebM/video playback or reject the unsupported `Safari on Linux`
 /// combination when they see `Version/18.0 Safari/605.1.15`, whereas they enable full MSE/media
-/// support under a standard Linux Chrome User-Agent. Use the WebKit identity for sign-in
-/// and YouTube's web player so it can select its WebKit-compatible streaming path.
+/// support under a standard Linux Chrome User-Agent. Use the WebKit identity for sign-in,
+/// YouTube's web player, and WebRTC meeting platforms (Google Meet, Microsoft Teams, Zoom Web,
+/// Jitsi, Webex, Whereby, Gather) so they select their WebKit-compatible media/WebRTC paths.
 #[cfg(target_os = "linux")]
 fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
@@ -6425,6 +6571,10 @@ fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
     };
     let host_lower = host.to_ascii_lowercase();
     let path_lower = parsed.path().to_ascii_lowercase();
+
+    if is_meeting_platform_host(&host_lower) {
+        return MACOS_SAFARI_USER_AGENT;
+    }
 
     let is_google_auth =
         host_lower == "accounts.google.com" || host_lower == "accounts.youtube.com";
@@ -7058,17 +7208,9 @@ fn sync_webview_user_agent_for_url(wv: &webkit2gtk::WebView, raw_url: &str) {
     if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
         return;
     }
-    // Never let an embedded Google One Tap / cookie-rotation iframe flip the parent tab's UA.
-    if let Ok(parsed) = Url::parse(raw_url.trim())
-        && let Some(host) = parsed.host_str()
-    {
-        let h = host.to_ascii_lowercase();
-        let p = parsed.path().to_ascii_lowercase();
-        if (h == "accounts.google.com" || h == "accounts.youtube.com")
-            && (p.starts_with("/gsi/") || p.contains("/rotatecookiespage") || p.contains("/iframe"))
-        {
-            return;
-        }
+    // Never let embedded Google/Microsoft helper iframes flip the parent tab's UA.
+    if is_embedded_helper_iframe_url(raw_url) {
+        return;
     }
     let target_ua = linux_user_agent_for_url(raw_url);
     if let Some(settings) = WebViewExt::settings(wv)
@@ -7167,12 +7309,20 @@ fn enable_webkit_features_by_id(settings: &webkit2gtk::Settings, feature_ids: &[
 // `NotSupportedError: Backend does not support this operation` in Workers), so exposing
 // `navigator.storage.getDirectory()` tricks E2EE apps like Facebook Messenger into taking their
 // OPFS path instead of their working IndexedDB path and breaks video uploads/blob loading.
+// Enable WebRTC conferencing features (`RTCEncodedStreamsQuirk`, `MediaStreamTrackProcessing`,
+// `ExposeSpeakers`, `ExposeSpeakersWithoutMicrophone`, `WebRTCSFrameTransform`,
+// `WebRTCRemoteVideoFrame`) so Google Meet, MS Teams, Zoom Web, Jitsi, and Webex calls work.
 #[cfg(target_os = "linux")]
 const LINUX_CONTENT_WEBKIT_FEATURES: &[&str] = &[
     "SourceBufferChangeType",
     "StorageAPI",
     "StorageAPIEstimate",
     "HiddenPageDOMTimerThrottlingAutoIncreases",
+    "RTCEncodedStreamsQuirk",
+    "ExposeSpeakers",
+    "ExposeSpeakersWithoutMicrophone",
+    "WebRTCSFrameTransform",
+    "WebRTCRemoteVideoFrame",
 ];
 
 #[cfg(target_os = "linux")]
@@ -7551,6 +7701,348 @@ fn attach_zoom_handler_to_manager(
 }
 
 #[cfg(target_os = "linux")]
+const NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE: &str = r#"(function() {
+  if (window.__nimbleWebRtcCompatInstalled) return;
+  window.__nimbleWebRtcCompatInstalled = true;
+
+  var ssrcCounter = 100100100;
+  function nextSsrc() {
+    ssrcCounter += 17;
+    return String(ssrcCounter);
+  }
+
+  function encodeNbl1(val) {
+    if (!val || (!/[^A-Za-z0-9+/]/.test(val) && val.indexOf("NBL1/") !== 0)) {
+      return val;
+    }
+    var out = "NBL1/";
+    for (var i = 0; i < val.length; i++) {
+      var ch = val.charAt(i);
+      if (/[A-Za-z0-9+]/.test(ch)) {
+        out += ch;
+      } else {
+        var hex = val.charCodeAt(i).toString(16).toUpperCase();
+        out += "/" + (hex.length < 2 ? "0" + hex : hex);
+      }
+    }
+    return out;
+  }
+
+  function decodeNbl1(val) {
+    if (!val || val.indexOf("NBL1/") !== 0) return val;
+    var body = val.slice(5);
+    var out = "";
+    for (var i = 0; i < body.length; i++) {
+      if (
+        body.charAt(i) === "/" &&
+        i + 2 < body.length &&
+        /^[0-9A-Fa-f]{2}$/.test(body.slice(i + 1, i + 3))
+      ) {
+        out += String.fromCharCode(parseInt(body.slice(i + 1, i + 3), 16));
+        i += 2;
+      } else {
+        out += body.charAt(i);
+      }
+    }
+    return out;
+  }
+
+  function patchOfferSdp(sdp) {
+    if (!sdp || typeof sdp !== "string") return sdp;
+    var sections = sdp.split(/(?=^m=)/m);
+    if (sections.length < 2) return sdp;
+    var changed = false;
+    var out = [sections[0]];
+    for (var i = 1; i < sections.length; i++) {
+      var sec = sections[i];
+      var isVideo = sec.indexOf("m=video ") === 0;
+      var isAudio = sec.indexOf("m=audio ") === 0;
+      var isSending = /^a=(sendonly|sendrecv)\r?$/m.test(sec);
+      if ((isVideo || isAudio) && isSending && !/^a=ssrc:/m.test(sec)) {
+        changed = true;
+        var streamId = "nimble-stream-" + i;
+        var trackId = "nimble-track-" + i;
+        var msidMatch = sec.match(/^a=msid:([^\r\n]+)\r?$/m);
+        if (msidMatch) {
+          var parts = msidMatch[1].trim().split(/\s+/);
+          if (parts.length >= 2) {
+            streamId = parts[0];
+            trackId = parts[1];
+          } else if (parts.length === 1 && parts[0]) {
+            streamId = parts[0];
+            trackId = parts[0] + "-t";
+            sec = sec.replace(
+              /^a=msid:[^\r\n]+/m,
+              "a=msid:" + streamId + " " + trackId
+            );
+          }
+        }
+        var cname = "nimble-cname";
+        var s1 = nextSsrc();
+        var extra = [];
+        if (isVideo && /^a=rtpmap:\d+ rtx\//mi.test(sec)) {
+          var s2 = nextSsrc();
+          extra.push("a=ssrc-group:FID " + s1 + " " + s2);
+          extra.push("a=ssrc:" + s1 + " cname:" + cname);
+          extra.push("a=ssrc:" + s1 + " msid:" + streamId + " " + trackId);
+          extra.push("a=ssrc:" + s2 + " cname:" + cname);
+          extra.push("a=ssrc:" + s2 + " msid:" + streamId + " " + trackId);
+        } else {
+          extra.push("a=ssrc:" + s1 + " cname:" + cname);
+          extra.push("a=ssrc:" + s1 + " msid:" + streamId + " " + trackId);
+        }
+        var nl = sec.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+        if (sec.charAt(sec.length - 1) !== "\n") sec += nl;
+        sec += extra.join(nl) + nl;
+      }
+      out.push(sec);
+    }
+    return changed ? out.join("") : sdp;
+  }
+
+  function encodeRemoteSdp(sdp) {
+    if (!sdp || typeof sdp !== "string") return sdp;
+    var nl = sdp.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+    var patched = sdp
+      .replace(/^(a=ice-ufrag:)([^\r\n]+)/gm, function(_, p, v) {
+        return p + encodeNbl1(v);
+      })
+      .replace(/^(a=ice-pwd:)([^\r\n]+)/gm, function(_, p, v) {
+        return p + encodeNbl1(v);
+      })
+      .replace(/^(a=candidate:[^\r\n]*\bufrag )([^\s\r\n]+)/gm, function(_, p, v) {
+        return p + encodeNbl1(v);
+      });
+
+    var sections = patched.split(/(?=^m=)/m);
+    if (sections.length > 2) {
+      var firstUfrag = null;
+      var firstPwd = null;
+      var firstFp = null;
+      var firstSetup = null;
+      for (var i = 1; i < sections.length; i++) {
+        var m;
+        if (!firstUfrag && (m = sections[i].match(/^a=ice-ufrag:([^\r\n]+)/m))) firstUfrag = m[1];
+        if (!firstPwd && (m = sections[i].match(/^a=ice-pwd:([^\r\n]+)/m))) firstPwd = m[1];
+        if (!firstFp && (m = sections[i].match(/^a=fingerprint:([^\r\n]+)/m))) firstFp = m[1];
+        if (!firstSetup && (m = sections[i].match(/^a=setup:([^\r\n]+)/m))) firstSetup = m[1];
+      }
+      var out = [sections[0]];
+      for (var j = 1; j < sections.length; j++) {
+        var sec = sections[j];
+        var add = [];
+        if (firstUfrag && !/^a=ice-ufrag:/m.test(sec)) add.push("a=ice-ufrag:" + firstUfrag);
+        if (firstPwd && !/^a=ice-pwd:/m.test(sec)) add.push("a=ice-pwd:" + firstPwd);
+        if (firstFp && !/^a=fingerprint:/m.test(sec)) add.push("a=fingerprint:" + firstFp);
+        if (firstSetup && !/^a=setup:/m.test(sec)) add.push("a=setup:" + firstSetup);
+        if (add.length > 0) {
+          if (sec.charAt(sec.length - 1) !== "\n") sec += nl;
+          sec += add.join(nl) + nl;
+        }
+        out.push(sec);
+      }
+      patched = out.join("");
+    }
+    return patched;
+  }
+
+  function decodeRemoteSdp(sdp) {
+    if (!sdp || typeof sdp !== "string" || sdp.indexOf("NBL1/") === -1) return sdp;
+    return sdp
+      .replace(/^(a=ice-ufrag:)(NBL1\/[^\r\n]+)/gm, function(_, p, v) {
+        return p + decodeNbl1(v);
+      })
+      .replace(/^(a=ice-pwd:)(NBL1\/[^\r\n]+)/gm, function(_, p, v) {
+        return p + decodeNbl1(v);
+      })
+      .replace(/^(a=candidate:[^\r\n]*\bufrag )(NBL1\/[^\s\r\n]+)/gm, function(_, p, v) {
+        return p + decodeNbl1(v);
+      });
+  }
+
+  var PC = window.RTCPeerConnection;
+  if (PC && PC.prototype) {
+    var origCreateOffer = PC.prototype.createOffer;
+    if (typeof origCreateOffer === "function") {
+      PC.prototype.createOffer = function() {
+        var self = this;
+        var args = arguments;
+        return Promise.resolve(origCreateOffer.apply(self, args)).then(function(res) {
+          if (res && typeof res.sdp === "string") {
+            var patched = patchOfferSdp(res.sdp);
+            if (patched !== res.sdp) {
+              return { type: res.type, sdp: patched };
+            }
+          }
+          return res;
+        });
+      };
+    }
+
+    var origSetRemoteDescription = PC.prototype.setRemoteDescription;
+    if (typeof origSetRemoteDescription === "function") {
+      PC.prototype.setRemoteDescription = function(desc) {
+        var arg = desc;
+        if (desc && typeof desc.sdp === "string") {
+          var encoded = encodeRemoteSdp(desc.sdp);
+          if (encoded !== desc.sdp) {
+            arg = { type: desc.type, sdp: encoded };
+          }
+        }
+        var rest = Array.prototype.slice.call(arguments, 1);
+        rest.unshift(arg);
+        return origSetRemoteDescription.apply(this, rest);
+      };
+    }
+
+    var remoteProps = [
+      "remoteDescription",
+      "currentRemoteDescription",
+      "pendingRemoteDescription"
+    ];
+    for (var rp = 0; rp < remoteProps.length; rp++) {
+      (function(prop) {
+        var descriptor = Object.getOwnPropertyDescriptor(PC.prototype, prop);
+        if (!descriptor || typeof descriptor.get !== "function") return;
+        Object.defineProperty(PC.prototype, prop, {
+          configurable: true,
+          enumerable: descriptor.enumerable,
+          get: function() {
+            var val = descriptor.get.call(this);
+            if (val && typeof val.sdp === "string" && val.sdp.indexOf("NBL1/") !== -1) {
+              var decoded = decodeRemoteSdp(val.sdp);
+              try {
+                return new RTCSessionDescription({ type: val.type, sdp: decoded });
+              } catch (_) {
+                return { type: val.type, sdp: decoded };
+              }
+            }
+            return val;
+          }
+        });
+      })(remoteProps[rp]);
+    }
+
+    var origAddIceCandidate = PC.prototype.addIceCandidate;
+    if (typeof origAddIceCandidate === "function") {
+      PC.prototype.addIceCandidate = function(cand) {
+        if (cand && typeof cand.candidate === "string" && /\bssltcp\b/i.test(cand.candidate)) {
+          return Promise.resolve();
+        }
+        var arg = cand;
+        if (cand && typeof cand === "object" && typeof cand.candidate === "string") {
+          var patchedCand = cand.candidate.replace(
+            /(\bufrag )([^\s\r\n]+)/g,
+            function(_, p, v) {
+              return p + encodeNbl1(v);
+            }
+          );
+          var patchedUfrag =
+            typeof cand.usernameFragment === "string"
+              ? encodeNbl1(cand.usernameFragment)
+              : cand.usernameFragment;
+          if (patchedCand !== cand.candidate || patchedUfrag !== cand.usernameFragment) {
+            arg = {
+              candidate: patchedCand,
+              sdpMid: cand.sdpMid,
+              sdpMLineIndex: cand.sdpMLineIndex,
+              usernameFragment: patchedUfrag
+            };
+          }
+        }
+        var rest = Array.prototype.slice.call(arguments, 1);
+        rest.unshift(arg);
+        return origAddIceCandidate.apply(this, rest);
+      };
+    }
+  }
+
+  function extractExactDeviceId(trackConstraints) {
+    if (!trackConstraints || typeof trackConstraints !== "object") return null;
+    var d = trackConstraints.deviceId;
+    if (typeof d === "string" && d) return d;
+    if (d && typeof d === "object") {
+      if (typeof d.exact === "string" && d.exact) return d.exact;
+      if (Array.isArray(d.exact) && d.exact.length === 1 && typeof d.exact[0] === "string") {
+        return d.exact[0];
+      }
+    }
+    return null;
+  }
+
+  function dropDeviceId(trackConstraints) {
+    if (!trackConstraints || typeof trackConstraints !== "object") return trackConstraints;
+    var clone = {};
+    var keys = Object.keys(trackConstraints);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] !== "deviceId") clone[keys[i]] = trackConstraints[keys[i]];
+    }
+    return Object.keys(clone).length > 0 ? clone : true;
+  }
+
+  if (
+    window.MediaDevices &&
+    MediaDevices.prototype &&
+    typeof MediaDevices.prototype.getUserMedia === "function"
+  ) {
+    var origGetUserMedia = MediaDevices.prototype.getUserMedia;
+    MediaDevices.prototype.getUserMedia = function(constraints) {
+      var self = this;
+      return origGetUserMedia.apply(self, arguments).catch(function(err) {
+        var name = err && err.name;
+        if (
+          (name !== "OverconstrainedError" && name !== "NotFoundError") ||
+          !constraints ||
+          typeof constraints !== "object" ||
+          typeof self.enumerateDevices !== "function"
+        ) {
+          throw err;
+        }
+        var videoId = extractExactDeviceId(constraints.video);
+        var audioId = extractExactDeviceId(constraints.audio);
+        if (!videoId && !audioId) {
+          throw err;
+        }
+        return self.enumerateDevices().then(function(devices) {
+          var hasVideo = !videoId;
+          var hasAudio = !audioId;
+          for (var i = 0; i < devices.length; i++) {
+            if (videoId && devices[i].kind === "videoinput" && devices[i].deviceId === videoId) {
+              hasVideo = true;
+            }
+            if (audioId && devices[i].kind === "audioinput" && devices[i].deviceId === audioId) {
+              hasAudio = true;
+            }
+          }
+          if (hasVideo && hasAudio) {
+            throw err;
+          }
+          var retry = {};
+          var keys = Object.keys(constraints);
+          for (var k = 0; k < keys.length; k++) {
+            retry[keys[k]] = constraints[keys[k]];
+          }
+          if (!hasVideo && constraints.video) retry.video = dropDeviceId(constraints.video);
+          if (!hasAudio && constraints.audio) retry.audio = dropDeviceId(constraints.audio);
+          return origGetUserMedia.call(self, retry);
+        });
+      });
+    };
+  }
+})();"#;
+
+#[cfg(target_os = "linux")]
+fn nimble_webrtc_compat_user_script() -> webkit2gtk::UserScript {
+    webkit2gtk::UserScript::new(
+        NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE,
+        webkit2gtk::UserContentInjectedFrames::AllFrames,
+        webkit2gtk::UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn nimble_file_drop_bridge_user_script() -> webkit2gtk::UserScript {
     webkit2gtk::UserScript::new(
         r#"(function() {
@@ -7659,6 +8151,7 @@ fn create_tab_user_content_manager(
     attach_spellcheck_handler_to_manager(app, win, id, &manager, &prefs);
     attach_zoom_handler_to_manager(app, win, &manager);
     manager.add_script(&nimble_file_drop_bridge_user_script());
+    manager.add_script(&nimble_webrtc_compat_user_script());
 
     if !is_private_win && manager.register_script_message_handler("nimbleAuth") {
         let auth_script = nimble_auth_user_script();
@@ -7822,6 +8315,7 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
         manager.add_script(&nimble_zoom_user_script());
         manager.add_script(&wheel::script());
         manager.add_script(&nimble_file_drop_bridge_user_script());
+        manager.add_script(&nimble_webrtc_compat_user_script());
     }
 }
 
@@ -7857,7 +8351,6 @@ struct PendingPermissionHandle {
     request: webkit2gtk::PermissionRequest,
 }
 
-#[cfg(target_os = "linux")]
 static NEXT_PERMISSION_PROMPT_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -7867,7 +8360,13 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SitePermissionOutcome {
+    Allow,
+    Deny,
+    Prompt(PendingPermissionPrompt),
+}
+
 fn site_permissions_for_window_url(
     state: &ShellState,
     win: &str,
@@ -7883,6 +8382,137 @@ fn site_permissions_for_window_url(
     (host, perms)
 }
 
+fn record_requested_site_permissions(
+    state: &ShellState,
+    win: &str,
+    host: &str,
+    requested: &[SitePermissionKind],
+) {
+    let mut browser = state.browser.lock().expect("shell state lock poisoned");
+    if let Some(inner) = browser.windows.get_mut(win) {
+        let entry = inner
+            .requested_site_permissions
+            .entry(host.to_string())
+            .or_default();
+        for kind in requested {
+            if !entry.contains(kind) {
+                entry.push(*kind);
+            }
+        }
+    }
+}
+
+/// Evaluates a website permission request against Nimble's `SitePermissionsStore` across
+/// Linux, Windows, and macOS, recording the requested permission kinds for Site Info and
+/// returning whether the native WebView should immediately allow, deny, or defer and prompt.
+pub(crate) fn decide_site_permission_request(
+    app: &AppHandle,
+    win: &str,
+    tab_id: u64,
+    raw_url: &str,
+    requested: Vec<SitePermissionKind>,
+) -> SitePermissionOutcome {
+    let state = app.state::<ShellState>();
+    let (host_opt, perms) = site_permissions_for_window_url(&state, win, raw_url);
+    let Some(host) = host_opt else {
+        return SitePermissionOutcome::Deny;
+    };
+    record_requested_site_permissions(&state, win, &host, &requested);
+    if requested
+        .iter()
+        .any(|kind| perms.get(*kind) == PermissionState::Block)
+    {
+        return SitePermissionOutcome::Deny;
+    }
+    if requested
+        .iter()
+        .all(|kind| perms.get(*kind) == PermissionState::Allow)
+    {
+        return SitePermissionOutcome::Allow;
+    }
+    let prompt_id = NEXT_PERMISSION_PROMPT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SitePermissionOutcome::Prompt(PendingPermissionPrompt {
+        id: prompt_id,
+        tab_id,
+        host,
+        permissions: requested,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn enqueue_pending_permission_prompt(
+    app: &AppHandle,
+    win: &str,
+    prompt: PendingPermissionPrompt,
+) {
+    let state = app.state::<ShellState>();
+    let tab_exists = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser
+            .windows
+            .get(win)
+            .is_some_and(|inner| inner.snapshot.tabs.iter().any(|t| t.id == prompt.tab_id))
+    };
+    if !tab_exists {
+        return;
+    }
+    let _ = sync_shell_after_mutation(app, &state, win, |inner| {
+        if inner.snapshot.tabs.iter().any(|t| t.id == prompt.tab_id)
+            && !inner
+                .pending_permission_prompts
+                .iter()
+                .any(|p| p.id == prompt.id)
+        {
+            inner.pending_permission_prompts.push(prompt);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn should_block_site_autoplay(app: &AppHandle, win: &str, raw_url: &str) -> bool {
+    let state = app.state::<ShellState>();
+    let (host_opt, perms) = site_permissions_for_window_url(&state, win, raw_url);
+    if perms.autoplay == PermissionState::Block {
+        if let Some(host) = host_opt {
+            record_requested_site_permissions(&state, win, &host, &[SitePermissionKind::Autoplay]);
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn clear_windows_profile_permission_overrides(
+    app: &AppHandle,
+    win: &str,
+    host: &str,
+    kind: Option<SitePermissionKind>,
+) {
+    let tab_ids: Vec<u64> = {
+        let state = app.state::<ShellState>();
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser
+            .windows
+            .get(win)
+            .map(|inner| {
+                let mut ids = vec![inner.snapshot.active_tab];
+                for tab in &inner.snapshot.tabs {
+                    if !ids.contains(&tab.id) {
+                        ids.push(tab.id);
+                    }
+                }
+                ids
+            })
+            .unwrap_or_default()
+    };
+    for tab_id in tab_ids {
+        if let Some(view) = app.get_webview(&content_label(tab_id)) {
+            platform::webview::windows::clear_profile_permission_overrides(&view, host, kind);
+            break;
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn tab_id_for_webview(win: &str, target: &webkit2gtk::WebView) -> Option<u64> {
     CONTENT_LAYERS.with(|cell| {
@@ -7895,26 +8525,36 @@ fn tab_id_for_webview(win: &str, target: &webkit2gtk::WebView) -> Option<u64> {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn clear_pending_permission_prompts_for_tab(app: &AppHandle, win: &str, tab_id: u64) {
-    use webkit2gtk::PermissionRequestExt;
+    #[cfg(target_os = "linux")]
+    {
+        let win_owned = win.to_string();
+        let _ = run_on_gtk_main_sync(app, move || {
+            use webkit2gtk::PermissionRequestExt;
 
-    let removed_requests: Vec<webkit2gtk::PermissionRequest> =
-        PENDING_PERMISSION_REQUESTS.with(|cell| {
-            let mut map = cell.borrow_mut();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter_map(|(&id, entry)| {
-                    (entry.win == win && entry.tab_id == tab_id).then_some(id)
-                })
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| map.remove(&id).map(|e| e.request))
-                .collect()
+            let removed_requests: Vec<webkit2gtk::PermissionRequest> = PENDING_PERMISSION_REQUESTS
+                .with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    let ids: Vec<u64> = map
+                        .iter()
+                        .filter_map(|(&id, entry)| {
+                            (entry.win == win_owned && entry.tab_id == tab_id).then_some(id)
+                        })
+                        .collect();
+                    ids.into_iter()
+                        .filter_map(|id| map.remove(&id).map(|e| e.request))
+                        .collect()
+                });
+            for req in removed_requests {
+                req.deny();
+            }
+            Ok(())
         });
-    for req in removed_requests {
-        req.deny();
     }
+    #[cfg(target_os = "windows")]
+    platform::webview::windows::clear_pending_permissions_for_tab(app, tab_id);
+    #[cfg(target_os = "macos")]
+    platform::webview::macos::clear_pending_permissions_for_tab(app, tab_id);
 
     let state = app.state::<ShellState>();
     let had_any = {
@@ -7936,6 +8576,32 @@ fn clear_pending_permission_prompts_for_tab(app: &AppHandle, win: &str, tab_id: 
 }
 
 #[cfg(target_os = "linux")]
+fn user_media_request_is_for_display_device(req: &webkit2gtk::UserMediaPermissionRequest) -> bool {
+    use glib::translate::ToGlibPtr;
+    use std::ffi::{c_char, c_int, c_void};
+
+    type IsForDisplayDeviceFn =
+        unsafe extern "C" fn(*mut webkit2gtk::ffi::WebKitUserMediaPermissionRequest) -> c_int;
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    unsafe {
+        let sym = dlsym(
+            std::ptr::null_mut(),
+            c"webkit_user_media_permission_is_for_display_device".as_ptr(),
+        );
+        if sym.is_null() {
+            return false;
+        }
+        let f: IsForDisplayDeviceFn = std::mem::transmute(sym);
+        let ptr: *mut webkit2gtk::ffi::WebKitUserMediaPermissionRequest = req.to_glib_none().0;
+        f(ptr) != 0
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn attach_webkit_policy_and_new_window(
     app: &AppHandle,
     win: &str,
@@ -7945,13 +8611,13 @@ fn attach_webkit_policy_and_new_window(
     use glib::object::ObjectExt;
     use gtk::prelude::{Cast, WidgetExt};
     use std::cell::Cell;
-    use std::sync::atomic::Ordering;
     use webkit2gtk::{
         AutoplayPolicy, DeviceInfoPermissionRequest, GeolocationPermissionRequest,
-        NavigationPolicyDecision, NavigationPolicyDecisionExt, NotificationPermissionRequest,
-        PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision,
-        ResponsePolicyDecisionExt, URIRequestExt, URIResponseExt, UserMediaPermissionRequest,
-        UserMediaPermissionRequestExt, WebViewExt, WebsitePolicies, WindowPropertiesExt,
+        MediaKeySystemPermissionRequest, NavigationPolicyDecision, NavigationPolicyDecisionExt,
+        NotificationPermissionRequest, PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType,
+        ResponsePolicyDecision, ResponsePolicyDecisionExt, URIRequestExt, URIResponseExt,
+        UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebViewExt,
+        WebsiteDataAccessPermissionRequest, WebsitePolicies, WindowPropertiesExt,
     };
 
     // Enforce per-site permissions for camera, microphone, geolocation, and notifications,
@@ -7963,10 +8629,22 @@ fn attach_webkit_policy_and_new_window(
         wv.connect_permission_request(move |view, request| {
             let current_url = view.uri().map(|u| u.to_string()).unwrap_or_default();
             let state = app_for_perm.state::<ShellState>();
-            let (host_opt, perms) =
-                site_permissions_for_window_url(&state, &win_for_perm, &current_url);
+            let (_, perms) = site_permissions_for_window_url(&state, &win_for_perm, &current_url);
 
             if request.type_().name() == "WebKitClipboardPermissionRequest" {
+                request.allow();
+                return true;
+            }
+
+            // EME/DRM is explicitly enabled in WebKitSettings; allow key-system negotiation.
+            if request.is::<MediaKeySystemPermissionRequest>() {
+                request.allow();
+                return true;
+            }
+
+            // Allow Storage Access API requests (used by Microsoft Teams, Google Workspace, and
+            // embedded OAuth/meeting frames) since ITP is disabled for normal sessions.
+            if request.is::<WebsiteDataAccessPermissionRequest>() {
                 request.allow();
                 return true;
             }
@@ -7984,12 +8662,19 @@ fn attach_webkit_policy_and_new_window(
 
             let requested: Vec<SitePermissionKind> =
                 if let Some(media_req) = request.dynamic_cast_ref::<UserMediaPermissionRequest>() {
+                    let is_display = user_media_request_is_for_display_device(media_req);
                     let mut kinds = Vec::new();
-                    if media_req.is_for_video_device() {
+                    if media_req.is_for_video_device() && !is_display {
                         kinds.push(SitePermissionKind::Camera);
                     }
                     if media_req.is_for_audio_device() {
                         kinds.push(SitePermissionKind::Microphone);
+                    }
+                    // Screen sharing (`getDisplayMedia`) delegates directly to the OS
+                    // xdg-desktop-portal picker rather than reusing Camera permission.
+                    if is_display && kinds.is_empty() {
+                        request.allow();
+                        return true;
                     }
                     if kinds.is_empty() {
                         kinds.push(SitePermissionKind::Camera);
@@ -8004,49 +8689,40 @@ fn attach_webkit_policy_and_new_window(
                     return false;
                 };
 
-            let Some(host) = host_opt else {
-                request.deny();
-                return true;
-            };
-
-            if requested
-                .iter()
-                .any(|kind| perms.get(*kind) == PermissionState::Block)
-            {
-                request.deny();
-                return true;
-            }
-            if requested
-                .iter()
-                .all(|kind| perms.get(*kind) == PermissionState::Allow)
-            {
-                request.allow();
-                return true;
-            }
-
             let tab_id = tab_id_for_webview(&win_for_perm, view)
                 .or_else(|| state.snapshot_for(&win_for_perm).map(|s| s.active_tab))
                 .unwrap_or(0);
-            let prompt_id = NEXT_PERMISSION_PROMPT_ID.fetch_add(1, Ordering::Relaxed);
-            PENDING_PERMISSION_REQUESTS.with(|cell| {
-                cell.borrow_mut().insert(
-                    prompt_id,
-                    PendingPermissionHandle {
-                        win: win_for_perm.clone(),
-                        tab_id,
-                        request: request.clone(),
-                    },
-                );
-            });
-            let prompt = PendingPermissionPrompt {
-                id: prompt_id,
+            match decide_site_permission_request(
+                &app_for_perm,
+                &win_for_perm,
                 tab_id,
-                host,
-                permissions: requested,
-            };
-            let _ = sync_shell_after_mutation(&app_for_perm, &state, &win_for_perm, |inner| {
-                inner.pending_permission_prompts.push(prompt);
-            });
+                &current_url,
+                requested,
+            ) {
+                SitePermissionOutcome::Allow => {
+                    request.allow();
+                }
+                SitePermissionOutcome::Deny => {
+                    request.deny();
+                }
+                SitePermissionOutcome::Prompt(prompt) => {
+                    let prompt_id = prompt.id;
+                    PENDING_PERMISSION_REQUESTS.with(|cell| {
+                        cell.borrow_mut().insert(
+                            prompt_id,
+                            PendingPermissionHandle {
+                                win: win_for_perm.clone(),
+                                tab_id,
+                                request: request.clone(),
+                            },
+                        );
+                    });
+                    let _ =
+                        sync_shell_after_mutation(&app_for_perm, &state, &win_for_perm, |inner| {
+                            inner.pending_permission_prompts.push(prompt);
+                        });
+                }
+            }
             true
         });
     }
@@ -8214,7 +8890,7 @@ fn attach_webkit_policy_and_new_window(
     wv.connect_decide_policy(move |view, decision, decision_type| {
         if decision_type == PolicyDecisionType::NavigationAction
             && let Some(nav_decision) = decision.dynamic_cast_ref::<NavigationPolicyDecision>()
-            && let Some(action) = nav_decision.navigation_action()
+            && let Some(mut action) = nav_decision.navigation_action()
             && let Some(uri) = action.request().and_then(|r| r.uri())
         {
             // Hand off external desktop/app protocol URIs (`codex://`, `antigravity://`,
@@ -8318,18 +8994,42 @@ fn attach_webkit_policy_and_new_window(
                     }
                 }
             }
-            // Keep per-site Shields filters and User-Agent synchronized before the next document loads.
-            sync_webview_shields_for_url(&app_for_policy, view, uri.as_str());
-            sync_webview_user_agent_for_url(view, uri.as_str());
+            // Keep per-site Shields filters and User-Agent synchronized before top-level documents
+            // load, without letting background/helper iframes clobber a meeting tab's Safari UA.
+            let is_embedded_iframe = is_embedded_helper_iframe_url(uri.as_str())
+                || (action.navigation_type() == webkit2gtk::NavigationType::Other
+                    && !action.is_user_gesture()
+                    && !action.is_redirect()
+                    && !view.is_loading()
+                    && current_url
+                        .as_deref()
+                        .and_then(host_from_url)
+                        .is_some_and(|cur_h| {
+                            is_meeting_platform_host(&cur_h)
+                                && host_from_url(uri.as_str()).is_some_and(|next_h| {
+                                    next_h != cur_h
+                                        && !shields::is_oauth_or_identity_url(uri.as_str())
+                                })
+                        }));
+            if !is_embedded_iframe {
+                sync_webview_shields_for_url(&app_for_policy, view, uri.as_str());
+                sync_webview_user_agent_for_url(view, uri.as_str());
+            }
 
             // Apply per-site Autoplay policy natively via WebKitWebsitePolicies.
+            // Allow audio playback on meeting platforms and sites with granted camera/mic so
+            // remote participant audio tracks are never muted or rejected by autoplay gating.
             if uri.starts_with("http://") || uri.starts_with("https://") {
                 let state = app_for_policy.state::<ShellState>();
-                let (_, perms) =
+                let (host_opt, perms) =
                     site_permissions_for_window_url(&state, &win_for_policy, uri.as_str());
+                let is_conferencing = host_opt.as_deref().is_some_and(is_meeting_platform_host)
+                    || perms.camera == PermissionState::Allow
+                    || perms.microphone == PermissionState::Allow;
                 let autoplay = match perms.autoplay {
                     PermissionState::Allow => AutoplayPolicy::Allow,
                     PermissionState::Block => AutoplayPolicy::Deny,
+                    PermissionState::Ask if is_conferencing => AutoplayPolicy::Allow,
                     PermissionState::Ask => AutoplayPolicy::AllowWithoutSound,
                 };
                 let policies = WebsitePolicies::builder().autoplay(autoplay).build();
@@ -8501,6 +9201,11 @@ fn attach_webkit_policy_and_new_window(
             );
         }
         attach_zoom_handler_to_manager(&app_for_create, &win_for_create, &child_ucm);
+        {
+            use webkit2gtk::UserContentManagerExt;
+            child_ucm.add_script(&nimble_file_drop_bridge_user_script());
+            child_ucm.add_script(&nimble_webrtc_compat_user_script());
+        }
         let child_wv = webkit2gtk::WebView::builder()
             .related_view(opener_wv)
             .user_content_manager(&child_ucm)
@@ -9989,6 +10694,12 @@ fn attach_webkit_content_signals_on_view(
             let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
             let title = view.title().map(|t| t.to_string()).unwrap_or_default();
 
+            if matches!(event, LoadEvent::Started | LoadEvent::Redirected)
+                && (uri.starts_with("http://") || uri.starts_with("https://"))
+            {
+                sync_webview_user_agent_for_url(view, &uri);
+            }
+
             if event == LoadEvent::Started {
                 clear_pending_permission_prompts_for_tab(&app_h, &w, id);
                 let mut t = track.borrow_mut();
@@ -10102,7 +10813,7 @@ fn attach_webkit_content_signals_on_view(
                     let already_tried = quick_site_upgrade_attempted_origins()
                         .lock()
                         .expect("quick site upgrade lock poisoned")
-                        .contains(&origin);
+                        .contains(&(origin.clone(), true));
                     if !already_tried {
                         let js = r#"(function(){
   try {
@@ -10110,7 +10821,7 @@ fn attach_webkit_content_signals_on_view(
     var scored = [];
     for (var i = 0; i < links.length; i++) {
       var rel = (links[i].getAttribute('rel') || '').toLowerCase();
-      if (!rel.includes('icon')) continue;
+      if (!rel.includes('icon') || rel.includes('mask-icon')) continue;
       var href = links[i].href;
       if (!href || (!href.startsWith('http://') && !href.startsWith('https://'))) continue;
       var type = (links[i].getAttribute('type') || '').toLowerCase();
@@ -10124,7 +10835,7 @@ fn attach_webkit_content_signals_on_view(
       scored.push({ href: href, score: score });
     }
     scored.sort(function(a, b){ return b.score - a.score; });
-    return JSON.stringify(scored.slice(0, 4).map(function(x){ return x.href; }));
+    return JSON.stringify(scored.slice(0, 5).map(function(x){ return x.href; }));
   } catch (e) { return '[]'; }
 })();"#;
                         let app_icon = app_h.clone();
@@ -10640,6 +11351,7 @@ fn create_content_with_session(
                     PageLoadEvent::Started => {
                         let url_copy = url_str.clone();
                         tauri::async_runtime::spawn(async move {
+                            clear_pending_permission_prompts_for_tab(&app_h, &win_l, id);
                             {
                                 let state = app_h.state::<ShellState>();
                                 let mut browser =
@@ -10770,39 +11482,44 @@ fn create_content_with_session(
                 if !is_blank && !is_allowed_content_navigation(&target_url) {
                     return NewWindowResponse::Deny;
                 }
-                let (opener_url, shields_enabled, parent_w, parent_h) = {
+                let (opener_url, opener_host, shields_enabled, popups_perm, parent_w, parent_h) = {
                     let state = app_new_win.state::<ShellState>();
-                    let browser = state.browser.lock().expect("shell state lock poisoned");
-                    let (opener, pw, ph) = browser
-                        .windows
-                        .get(&win_new_win)
-                        .map(|inner| {
-                            let u = if inner.snapshot.active_tab == id {
-                                inner.snapshot.navigation.url.clone()
-                            } else {
-                                inner
-                                    .background_navigation
-                                    .get(&id)
-                                    .map(|n| n.url.clone())
-                                    .unwrap_or_default()
-                            };
-                            (
-                                u,
-                                inner.snapshot.viewport.width.round() as i32,
-                                inner.snapshot.viewport.height.round() as i32,
-                            )
-                        })
-                        .unwrap_or((String::new(), 0, 0));
-                    let host = host_from_url(&opener);
-                    let cfg = browser.shields.effective_for_host(host.as_deref());
-                    (
-                        opener,
-                        cfg.enabled && cfg.level != shields::BlockingLevel::Off,
-                        pw,
-                        ph,
-                    )
+                    let (opener, pw, ph, shields_on) = {
+                        let browser = state.browser.lock().expect("shell state lock poisoned");
+                        let (opener, pw, ph) = browser
+                            .windows
+                            .get(&win_new_win)
+                            .map(|inner| {
+                                let u = if inner.snapshot.active_tab == id {
+                                    inner.snapshot.navigation.url.clone()
+                                } else {
+                                    inner
+                                        .background_navigation
+                                        .get(&id)
+                                        .map(|n| n.url.clone())
+                                        .unwrap_or_default()
+                                };
+                                (
+                                    u,
+                                    inner.snapshot.viewport.width.round() as i32,
+                                    inner.snapshot.viewport.height.round() as i32,
+                                )
+                            })
+                            .unwrap_or((String::new(), 0, 0));
+                        let host = host_from_url(&opener);
+                        let cfg = browser.shields.effective_for_host(host.as_deref());
+                        (
+                            opener,
+                            pw,
+                            ph,
+                            cfg.enabled && cfg.level != shields::BlockingLevel::Off,
+                        )
+                    };
+                    let (host_opt, perms) =
+                        site_permissions_for_window_url(&state, &win_new_win, &opener);
+                    (opener, host_opt, shields_on, perms.popups, pw, ph)
                 };
-                if shields_enabled && !is_blank {
+                if popups_perm != PermissionState::Allow && shields_enabled && !is_blank {
                     let opener_opt = (!opener_url.is_empty()).then_some(opener_url.as_str());
                     if shields::is_ad_redirect_url(raw_url, opener_opt) {
                         #[cfg(target_os = "windows")]
@@ -10829,10 +11546,24 @@ fn create_content_with_session(
                     locationbar_visible: false,
                     is_link_click: false,
                 };
-                // Preserve `window.opener` and WebView2 profile/cookies for OAuth, sign-in,
-                // payment, and compact JS popups (e.g. Claude -> Google Auth, ChatGPT, Notion,
-                // Figma) so auth completes and auto-closes cleanly instead of opening a blank tab.
-                if is_blank || security::should_open_as_popup_window(raw_url, hints) {
+                let is_popup_window =
+                    is_blank || security::should_open_as_popup_window(raw_url, hints);
+                if is_popup_window && popups_perm == PermissionState::Block {
+                    if let Some(host) = opener_host {
+                        let state = app_new_win.state::<ShellState>();
+                        record_requested_site_permissions(
+                            &state,
+                            &win_new_win,
+                            &host,
+                            &[SitePermissionKind::Popups],
+                        );
+                    }
+                    return NewWindowResponse::Deny;
+                }
+                // Preserve `window.opener` and WebView2/WKWebView profile/cookies for OAuth,
+                // sign-in, payment, and compact JS popups (e.g. Google Meet/Teams/Claude OAuth)
+                // so auth completes and auto-closes cleanly instead of opening a blank tab.
+                if is_popup_window {
                     return NewWindowResponse::Allow;
                 }
 
@@ -11018,7 +11749,7 @@ fn create_content_with_session(
         }
         #[cfg(target_os = "macos")]
         {
-            platform::webview::macos::configure_content_webview(&view);
+            platform::webview::macos::configure_content_webview(app, win, id, &view);
         }
 
         tab_actions::apply_tab_mute(app, win, id, Some(url.as_str()));
@@ -11626,7 +12357,7 @@ fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
                     continue;
                 }
                 let _ = view.close();
-                clear_non_linux_content_caches(&label);
+                clear_non_linux_content_caches(app, &label);
             }
             slept.push((id, url));
         }
@@ -11735,7 +12466,7 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
             let _ = view.close();
         }
         #[cfg(not(target_os = "linux"))]
-        clear_non_linux_content_caches(&label);
+        clear_non_linux_content_caches(app, &label);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -12573,6 +13304,7 @@ fn open_browser_window(
             pending_qr_png: None,
             inspector_state: None,
             pending_permission_prompts: Vec::new(),
+            requested_site_permissions: HashMap::new(),
             pending_save_password_prompt: None,
             pending_close_prompt: None,
             close_confirmed: false,
@@ -13254,12 +13986,14 @@ fn close_tab_internal(
         activate_tab(app, state, win, replacement_id)?;
     }
 
+    clear_pending_permission_prompts_for_tab(app, win, id);
+
     let close_label = content_label(id);
     if let Some(view) = app.get_webview(&close_label) {
         view.close()
             .map_err(|error| format!("failed to close tab: {error}"))?;
         #[cfg(not(target_os = "linux"))]
-        clear_non_linux_content_caches(&close_label);
+        clear_non_linux_content_caches(app, &close_label);
         #[cfg(target_os = "linux")]
         {
             backdrop::detach(app, win, id);
@@ -13895,7 +14629,7 @@ fn replace_all_tabs_with_session(
             }
             let _ = view.close();
             #[cfg(not(target_os = "linux"))]
-            clear_non_linux_content_caches(&old_label);
+            clear_non_linux_content_caches(app, &old_label);
         } else {
             #[cfg(target_os = "linux")]
             {
@@ -17371,8 +18105,8 @@ fn render_local_text_file_html(filename: &str, text: &str, truncated: bool) -> S
     margin-bottom: 14px;
     padding: 8px 12px;
     border-radius: 8px;
-    background: rgba(125, 244, 172, 0.12);
-    border: 1px solid rgba(125, 244, 172, 0.28);
+    background: rgba(37, 99, 235, 0.12);
+    border: 1px solid rgba(37, 99, 235, 0.28);
     font-family: system-ui, sans-serif;
     font-size: 12.5px;
   }}
@@ -18463,7 +19197,7 @@ fn end_tab_process(
         if let Some(view) = app.get_webview(&label) {
             let _ = view.close();
         }
-        clear_non_linux_content_caches(&label);
+        clear_non_linux_content_caches(&app, &label);
         clear_non_linux_window_layer_cache(&window_label);
     }
 
@@ -19189,7 +19923,17 @@ fn build_site_info_for_window(
     state: &ShellState,
     win: &str,
 ) -> Result<SiteInfoSnapshot, String> {
-    let (profile, active_tab, url, security, error_summary, is_web, permissions, has_custom) = {
+    let (
+        profile,
+        active_tab,
+        url,
+        security,
+        error_summary,
+        is_web,
+        permissions,
+        requested_permissions,
+        has_custom,
+    ) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let inner = browser
             .windows
@@ -19208,6 +19952,25 @@ fn build_site_info_for_window(
             .map(|s| s.for_host(host.as_deref()))
             .unwrap_or_default();
         let has_custom = store.is_some_and(|s| s.has_custom(host.as_deref()));
+        let mut requested_permissions: Vec<SitePermissionKind> = Vec::new();
+        if let Some(ref host_str) = host {
+            if let Some(recorded) = inner.requested_site_permissions.get(host_str) {
+                for kind in recorded {
+                    if !requested_permissions.contains(kind) {
+                        requested_permissions.push(*kind);
+                    }
+                }
+            }
+            for prompt in &inner.pending_permission_prompts {
+                if prompt.host == *host_str {
+                    for kind in &prompt.permissions {
+                        if !requested_permissions.contains(kind) {
+                            requested_permissions.push(*kind);
+                        }
+                    }
+                }
+            }
+        }
         (
             profile,
             inner.snapshot.active_tab,
@@ -19216,6 +19979,7 @@ fn build_site_info_for_window(
             inner.snapshot.navigation.error_summary.clone(),
             is_web,
             permissions,
+            requested_permissions,
             has_custom,
         )
     };
@@ -19283,6 +20047,7 @@ fn build_site_info_for_window(
         storage_bytes,
         storage_types,
         permissions,
+        requested_permissions,
         has_custom_permissions: has_custom,
         private_mode: profile.is_some(),
     })
@@ -19322,6 +20087,8 @@ fn update_site_permission(
             store.set_permission(&normalized, permission, permission_state, now_ms);
         });
     });
+    #[cfg(target_os = "windows")]
+    clear_windows_profile_permission_overrides(&app, &win, &normalized, Some(permission));
     build_site_info_for_window(&app, &state, &win)
 }
 
@@ -19346,6 +20113,8 @@ fn reset_site_permissions(
             store.reset_site(&normalized);
         });
     });
+    #[cfg(target_os = "windows")]
+    clear_windows_profile_permission_overrides(&app, &win, &normalized, None);
     build_site_info_for_window(&app, &state, &win)
 }
 
@@ -19370,7 +20139,7 @@ fn respond_permission_prompt(
         })
     };
 
-    if let Some(prompt) = prompt_opt {
+    if let Some(ref prompt) = prompt_opt {
         let now_ms = now_epoch_ms();
         match decision {
             PermissionPromptDecision::Allow => {
@@ -19402,11 +20171,25 @@ fn respond_permission_prompt(
     #[cfg(target_os = "linux")]
     {
         let _ = run_on_gtk_main_sync(&app, move || {
+            use gtk::prelude::WidgetExt;
             use webkit2gtk::PermissionRequestExt;
             let entry = PENDING_PERMISSION_REQUESTS.with(|cell| cell.borrow_mut().remove(&id));
             if let Some(handle) = entry {
                 match decision {
-                    PermissionPromptDecision::Allow => handle.request.allow(),
+                    PermissionPromptDecision::Allow => {
+                        handle.request.allow();
+                        // Return focus to the content webview so subsequent getUserMedia()
+                        // toggles in meeting apps are not blocked by GetUserMediaRequiresFocus.
+                        CONTENT_LAYERS.with(|cell| {
+                            if let Some(view) = cell
+                                .borrow()
+                                .get(&handle.win)
+                                .and_then(|layer| layer.content_views.get(&handle.tab_id))
+                            {
+                                view.grab_focus();
+                            }
+                        });
+                    }
                     PermissionPromptDecision::Block | PermissionPromptDecision::Dismiss => {
                         handle.request.deny()
                     }
@@ -19416,12 +20199,35 @@ fn respond_permission_prompt(
         });
     }
 
-    sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
+    #[cfg(target_os = "windows")]
+    platform::webview::windows::resolve_permission_prompt(
+        &app,
+        id,
+        matches!(decision, PermissionPromptDecision::Allow),
+    );
+
+    #[cfg(target_os = "macos")]
+    platform::webview::macos::resolve_permission_prompt(
+        &app,
+        id,
+        matches!(decision, PermissionPromptDecision::Allow),
+    );
+
+    let snapshot = sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
         if let Some(inner) = browser.windows.get_mut(&win) {
             inner.pending_permission_prompts.retain(|p| p.id != id);
         }
     })
-    .ok_or_else(|| "window is unavailable".to_string())
+    .ok_or_else(|| "window is unavailable".to_string())?;
+
+    #[cfg(not(target_os = "linux"))]
+    if matches!(decision, PermissionPromptDecision::Allow)
+        && let Some(prompt) = prompt_opt
+    {
+        focus_content_tab(&app, &win, prompt.tab_id);
+    }
+
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -22315,6 +23121,7 @@ pub fn run() {
                     pending_qr_png: None,
                     inspector_state: None,
                     pending_permission_prompts: Vec::new(),
+                    requested_site_permissions: HashMap::new(),
                     pending_save_password_prompt: None,
             pending_close_prompt: None,
             close_confirmed: false,
@@ -22769,6 +23576,7 @@ mod tests {
             pending_qr_png: None,
             inspector_state: None,
             pending_permission_prompts: Vec::new(),
+            requested_site_permissions: HashMap::new(),
             pending_save_password_prompt: None,
             pending_close_prompt: None,
             close_confirmed: false,
@@ -24606,6 +25414,38 @@ mod tests {
             linux_user_agent_for_url("https://appleid.apple.com/auth/authorize"),
             LINUX_SAFARI_USER_AGENT
         );
+        for meeting_url in [
+            "https://meet.google.com/abc-defg-hij",
+            "https://teams.microsoft.com/v2/",
+            "https://teams.live.com/v2/",
+            "https://teams.cloud.microsoft/",
+            "https://app.zoom.us/wc",
+            "https://meet.jit.si/demo",
+            "https://web.webex.com/sign-in",
+            "https://whereby.com/room",
+            "https://app.gather.town/app",
+        ] {
+            assert_eq!(
+                linux_user_agent_for_url(meeting_url),
+                MACOS_SAFARI_USER_AGENT,
+                "expected macOS Safari WebKit UA for {meeting_url}"
+            );
+        }
+        assert!(is_embedded_helper_iframe_url(
+            "https://ogs.google.com/widget/app"
+        ));
+        assert!(is_embedded_helper_iframe_url(
+            "https://accounts.google.com/RotateCookiesPage?origin=https://meet.google.com"
+        ));
+        assert!(is_embedded_helper_iframe_url(
+            "https://teams.public.onecdn.static.microsoft/assets/frame.html"
+        ));
+        assert!(!is_embedded_helper_iframe_url(
+            "https://meet.google.com/new"
+        ));
+        assert!(!is_embedded_helper_iframe_url(
+            "https://teams.microsoft.com/v2/"
+        ));
 
         run_on_test_gtk_thread(|| {
             if gtk::init().is_err() {
@@ -24635,6 +25475,46 @@ mod tests {
                 LINUX_CONTENT_WEBKIT_FEATURES.len()
             );
         });
+    }
+
+    #[test]
+    fn decode_best_icon_image_picks_largest_frame_from_multi_size_ico() {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, GenericImageView, ImageEncoder};
+
+        let make_png = |dim: u32, rgba: [u8; 4]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let pixels = rgba.repeat((dim * dim) as usize);
+            PngEncoder::new(&mut buf)
+                .write_image(&pixels, dim, dim, ExtendedColorType::Rgba8)
+                .expect("encode png");
+            buf
+        };
+        let small = make_png(16, [255, 0, 0, 255]);
+        let large = make_png(128, [0, 128, 255, 255]);
+
+        let header_len = 6 + 2 * 16;
+        let small_off = header_len as u32;
+        let large_off = (header_len + small.len()) as u32;
+
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+        // Entry 0: 16x16
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(small.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&small_off.to_le_bytes());
+        // Entry 1: 128x128
+        ico.extend_from_slice(&[128, 128, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(large.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&large_off.to_le_bytes());
+        ico.extend_from_slice(&small);
+        ico.extend_from_slice(&large);
+
+        let decoded = decode_best_icon_image(&ico).expect("decode multi-size ico");
+        assert_eq!(decoded.dimensions(), (128, 128));
+        let (data_url, px) = encode_fetched_icon_bytes(&ico).expect("encode ico");
+        assert_eq!(px, 128);
+        assert_eq!(crate::quick_sites::favicon_pixel_size(&data_url), 128);
     }
 
     #[test]
@@ -24784,5 +25664,19 @@ mod tests {
 
         assert_eq!(network_memory_pressure_limit_mib(8 * 1024), 128);
         assert_eq!(network_memory_pressure_limit_mib(16 * 1024), 192);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_webrtc_compat_script_covers_meet_sdp_ice_and_device_recovery() {
+        let src = NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE;
+        assert!(src.contains("a=ssrc-group:FID "));
+        assert!(src.contains("NBL1/"));
+        assert!(src.contains("a=ice-ufrag:"));
+        assert!(src.contains("a=ice-pwd:"));
+        assert!(src.contains("ssltcp"));
+        assert!(src.contains("currentRemoteDescription"));
+        assert!(src.contains("enumerateDevices"));
+        assert!(!LINUX_CONTENT_WEBKIT_FEATURES.contains(&"MediaStreamTrackProcessing"));
     }
 }

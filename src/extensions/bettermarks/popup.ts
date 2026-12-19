@@ -14,11 +14,12 @@ import type {
 import { bgCrop, resetFileInput, saveLocalBackgroundWithCrop } from "./bg-crop";
 import { ensureFontLoaded, loadFontFromUrl, loadFontPanelFonts } from "./fonts";
 import {
+  type BetterMarksAppearance,
   FAVOURITES_ID,
+  NIMBLE_AUTO_BG,
   buildExportPayload,
   createDefaultSettings,
   createDefaultState,
-  deriveModalBg,
   extractImageUrlFromCssBg,
   hexToRgb,
   isLightColor,
@@ -26,6 +27,7 @@ import {
   mergeImportedCategories,
   normalizeHex,
   parseBetterMarksExport,
+  resolveNimbleTheme,
 } from "./logic";
 import { BETTERMARKS_DEFAULT_SHORTCUTS } from "./manifest";
 
@@ -48,6 +50,8 @@ const ASSET_MAP: Record<string, string> = {
 };
 
 let state: BetterMarksState = createDefaultState();
+let browserAppearance: BetterMarksAppearance =
+  new URLSearchParams(window.location.search).get("appearance") === "light" ? "light" : "dark";
 
 let pendingCategoryBg: string | null = null;
 let pendingCategoryBgAssetId: string | null = null;
@@ -114,7 +118,11 @@ async function persistState(): Promise<void> {
 
 async function reloadStateFromHost(): Promise<void> {
   try {
-    const loaded = await nimbleExt.bettermarks.loadState();
+    const [loaded, hostAppearance] = await Promise.all([
+      nimbleExt.bettermarks.loadState(),
+      nimbleExt.ui.getAppearance().catch(() => browserAppearance),
+    ]);
+    browserAppearance = hostAppearance === "light" ? "light" : "dark";
     state = {
       version: loaded.version || 1,
       selectedCategoryId: loaded.selectedCategoryId ?? null,
@@ -169,6 +177,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const hostEvent = e.data as NimbleExtHostEvent | undefined;
     if (hostEvent?.channel === "nimble-ext-event" && hostEvent.event === "state-updated") {
       void reloadStateFromHost();
+    } else if (
+      hostEvent?.channel === "nimble-ext-event" &&
+      hostEvent.event === "appearance-changed"
+    ) {
+      const next = (hostEvent.payload as { appearance?: string } | undefined)?.appearance;
+      if (next === "light" || next === "dark") {
+        browserAppearance = next;
+        applySettings();
+      }
     }
   });
 
@@ -201,7 +218,7 @@ function toggleSidebar(): void {
 }
 
 function resolveModalBg(): string {
-  return state.settings.modalBg || deriveModalBg(state.settings);
+  return resolveNimbleTheme(state.settings, browserAppearance).modalBg;
 }
 
 function applyModalBg(): void {
@@ -218,21 +235,27 @@ function applyModalTextAdaptation(): void {
 
 function applySettings(): void {
   const root = document.documentElement;
-  root.style.setProperty("--accent", state.settings.accent);
+  const resolved = resolveNimbleTheme(state.settings, browserAppearance);
+  root.style.setProperty("--accent", resolved.accent);
+  root.style.setProperty("--accent-fg", resolved.accentFg);
   root.style.setProperty("--font", state.settings.font);
+  root.dataset.nimbleTheme = browserAppearance;
+  root.dataset.nimbleSurface = resolved.isLightSurface ? "light" : "dark";
   void ensureFontLoaded(state.settings.font);
 
-  if (state.settings.bgType === "none") {
-    document.body.style.background = "#0d1117";
+  if (state.settings.bgType === "none" && !resolved.isAdaptive) {
+    document.body.style.background = resolved.bg;
     document.body.style.backgroundImage = "none";
+    root.style.background = resolved.bg;
   } else {
-    document.body.style.background = state.settings.bg;
+    document.body.style.background = resolved.bg;
+    root.style.background = resolved.bg;
   }
 
   document.body.classList.toggle("bg-dimmed", state.settings.bgType === "image");
 
   const preview = document.getElementById("accent-hex-preview");
-  if (preview) preview.style.background = state.settings.accent;
+  if (preview) preview.style.background = resolved.accent;
   applyModalBg();
   applyModalTextAdaptation();
 }
@@ -430,10 +453,8 @@ function renderCategories(): void {
     card.className = "category-card" + (state.selectedCategoryId === cat.id ? " selected" : "");
     card.dataset.id = cat.id;
     if (cat.bg) {
+      card.classList.add("has-custom-bg");
       applyCardBackground(card, cat.bg);
-    } else {
-      card.style.background =
-        "linear-gradient(135deg, rgba(255,255,255,0.1), rgba(255,255,255,0.05))";
     }
     const label = document.createElement("span");
     label.className = "category-label";
@@ -2639,9 +2660,12 @@ function bindEvents(): void {
         void nimbleExt.bettermarks.deleteBgImage(state.settings.bgAssetId).catch(() => {});
         state.settings.bgAssetId = null;
       }
-      if (bg === "none") {
+      if (bg === "auto") {
+        state.settings.bgType = "auto";
+        state.settings.bg = NIMBLE_AUTO_BG;
+      } else if (bg === "none") {
         state.settings.bgType = "none";
-        state.settings.bg = "#0d1117";
+        state.settings.bg = "#1f1f23";
       } else {
         state.settings.bgType = "gradient";
         state.settings.bg = bg;

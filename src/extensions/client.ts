@@ -92,6 +92,9 @@ export const nimbleExt = {
     },
   },
   ui: {
+    getAppearance(): Promise<"dark" | "light"> {
+      return callHost<"dark" | "light">("ui.getAppearance");
+    },
     closeOverlay(): void {
       window.parent.postMessage({ type: "bm-close-overlay" }, window.location.origin);
     },

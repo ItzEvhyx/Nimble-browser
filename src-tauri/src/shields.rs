@@ -1018,6 +1018,7 @@ pub fn is_same_site_or_brand_sibling(req_host: &str, page_host: &str) -> bool {
             "gstatic.com",
             "googleusercontent.com",
             "googleapis.com",
+            "ggpht.com",
             "youtube.com",
             "youtu.be",
             "ytimg.com",
@@ -1027,8 +1028,17 @@ pub fn is_same_site_or_brand_sibling(req_host: &str, page_host: &str) -> bool {
             "live.com",
             "microsoftonline.com",
             "office.com",
+            "office.net",
+            "static.microsoft",
+            "cloud.microsoft",
+            "skype.com",
+            "skypeassets.com",
+            "msauth.net",
+            "msftauth.net",
             "msn.com",
         ],
+        &["zoom.us", "zoom.com", "zoomcdn.com", "zoomgov.com"],
+        &["webex.com", "wbx2.com", "cisco.com"],
         &["apple.com", "icloud.com"],
     ];
     BRAND_FAMILIES
@@ -1231,6 +1241,16 @@ fn is_trusted_navigation_opener(opener_url: Option<&str>) -> bool {
             | "tiktok.com"
             | "pinterest.com"
             | "discord.com"
+            | "microsoft.com"
+            | "live.com"
+            | "office.com"
+            | "cloud.microsoft"
+            | "zoom.us"
+            | "webex.com"
+            | "jit.si"
+            | "8x8.vc"
+            | "whereby.com"
+            | "gather.town"
     )
 }
 
@@ -2746,6 +2766,28 @@ youtube.com##.promo-slot
                 false,
                 true,
                 &off_cfg,
+                &custom,
+            )
+            .is_none()
+        );
+
+        // Meeting platforms brand siblings & trusted openers remain unblocked.
+        assert!(is_same_site_or_brand_sibling(
+            "teams.public.onecdn.static.microsoft",
+            "teams.microsoft.com"
+        ));
+        assert!(is_same_site_or_brand_sibling(
+            "statics.teams.cdn.office.net",
+            "teams.live.com"
+        ));
+        assert!(is_same_site_or_brand_sibling("st1.zoom.us", "app.zoom.us"));
+        assert!(
+            should_block_popup_request(
+                "https://teams.microsoft.com/v2/?meeting=1",
+                Some("https://teams.microsoft.com/v2/"),
+                true,
+                true,
+                &std_cfg,
                 &custom,
             )
             .is_none()

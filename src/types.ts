@@ -291,6 +291,7 @@ export interface SiteInfoSnapshot {
   storageBytes: number;
   storageTypes: string[];
   permissions: SitePermissions;
+  requestedPermissions?: SitePermissionKind[];
   hasCustomPermissions: boolean;
   privateMode: boolean;
 }
