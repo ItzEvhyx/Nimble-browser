@@ -1681,12 +1681,12 @@ pub mod macos {
                 let super_responds: bool =
                     unsafe { msg_send![super(self), respondsToSelector: selector] };
                 if super_responds {
-                    return true;
+                    true
+                } else if let Some(orig) = &self.ivars().original {
+                    unsafe { msg_send![&**orig, respondsToSelector: selector] }
+                } else {
+                    false
                 }
-                if let Some(orig) = &self.ivars().original {
-                    return unsafe { msg_send![&**orig, respondsToSelector: selector] };
-                }
-                false
             }
 
             #[unsafe(method(forwardingTargetForSelector:))]
@@ -1696,10 +1696,13 @@ pub mod macos {
                         unsafe { msg_send![&**orig, respondsToSelector: selector] };
                     if handles {
                         let any_ref: &AnyObject = (**orig).as_ref();
-                        return std::ptr::from_ref(any_ref).cast_mut();
+                        std::ptr::from_ref(any_ref).cast_mut()
+                    } else {
+                        std::ptr::null_mut()
                     }
+                } else {
+                    std::ptr::null_mut()
                 }
-                std::ptr::null_mut()
             }
         }
 
