@@ -492,7 +492,7 @@ pub mod linux {
                     let fallback_paths = paths_for_fallback.clone();
                     wv.evaluate_javascript(
                         &js,
-                        None,
+                        Some(crate::NIMBLE_INTERNAL_WORLD),
                         None,
                         None::<&gio::Cancellable>,
                         move |res| {
@@ -532,14 +532,15 @@ pub mod linux {
             !was_active
         });
 
-        let vw = snap.viewport.width.round().max(1.0) as i32;
+        let scale = snap.preferences.ui_scale();
+        let vw = (snap.viewport.width * scale).round().max(1.0) as i32;
         let visible_web = snap.visible_web_tabs();
         let min_web_y = visible_web
             .iter()
             .map(|(_, r)| r.y)
             .fold(f64::INFINITY, f64::min);
         let strip_h = if min_web_y.is_finite() && min_web_y >= 1.0 {
-            min_web_y.floor() as i32
+            (min_web_y * scale).floor() as i32
         } else {
             1
         };
@@ -594,8 +595,9 @@ pub mod linux {
         let Some(snap) = app.state::<ShellState>().snapshot_for(win) else {
             return;
         };
-        let vw = snap.viewport.width.round().max(1.0) as i32;
-        let vh = snap.viewport.height.round().max(1.0) as i32;
+        let scale = snap.preferences.ui_scale();
+        let vw = (snap.viewport.width * scale).round().max(1.0) as i32;
+        let vh = (snap.viewport.height * scale).round().max(1.0) as i32;
         TOPBAR_WIDGETS.with(|cell| {
             if let Some(widget) = cell.borrow().get(win) {
                 widget.set_size_request(vw, vh);
@@ -1118,11 +1120,14 @@ pub mod linux {
         };
         let count = inner.snapshot.tabs.len();
         let vertical = inner.snapshot.preferences.vertical_tabs;
-        if vertical && (!on_chrome || f64::from(x) > inner.snapshot.content_rect.x) {
+        let scale = inner.chrome_scale;
+        let css_x = f64::from(x) / scale;
+        let css_y = f64::from(y) / scale;
+        if vertical && (!on_chrome || css_x > inner.snapshot.content_rect.x) {
             return count;
         }
         if on_chrome && !inner.tab_drop_slots.is_empty() {
-            let coordinate = f64::from(if vertical { y } else { x });
+            let coordinate = if vertical { css_y } else { css_x };
             return inner
                 .tab_drop_slots
                 .iter()
@@ -1141,7 +1146,7 @@ pub mod linux {
         if vertical {
             count
         } else {
-            compute_drop_tab_index(f64::from(x), count)
+            compute_drop_tab_index(css_x, count)
         }
     }
 
@@ -1149,10 +1154,11 @@ pub mod linux {
         app.state::<ShellState>()
             .snapshot_for(win)
             .is_some_and(|snapshot| {
+                let scale = snapshot.preferences.ui_scale();
                 if snapshot.preferences.vertical_tabs {
-                    f64::from(x) < snapshot.content_rect.x
+                    f64::from(x) / scale < snapshot.content_rect.x
                 } else {
-                    y <= 52
+                    f64::from(y) / scale <= 52.0
                 }
             })
     }
@@ -1273,7 +1279,12 @@ pub mod linux {
                         if let Some(active) = cell.borrow_mut().as_mut()
                             && active.source_window == w
                         {
-                            active.last_client_x = f64::from(x);
+                            active.last_client_x = app_h
+                                .state::<ShellState>()
+                                .snapshot_for(&w)
+                                .map_or(f64::from(x), |snap| {
+                                    f64::from(x) / snap.preferences.ui_scale()
+                                });
                             true
                         } else {
                             false
@@ -1285,7 +1296,9 @@ pub mod linux {
                         if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
                             && (snap.tabs.len() > 1 || has_peer)
                         {
-                            let side = if f64::from(x) < snap.viewport.width * 0.5 {
+                            let side = if f64::from(x) / snap.preferences.ui_scale()
+                                < snap.viewport.width * 0.5
+                            {
                                 DetachSide::Left
                             } else {
                                 DetachSide::Right
@@ -1305,7 +1318,11 @@ pub mod linux {
                 }
                 let snap_opt = app_h.state::<ShellState>().snapshot_for(&w);
                 let over_topbar_dropzone = snap_opt.as_ref().is_none_or(|snap| {
-                    super::should_topbar_accept_file_drop(snap, f64::from(x), f64::from(y))
+                    super::should_topbar_accept_file_drop(
+                        snap,
+                        f64::from(x) / snap.preferences.ui_scale(),
+                        f64::from(y) / snap.preferences.ui_scale(),
+                    )
                 });
                 if context_has_uri_list(ctx) {
                     PENDING_TOPBAR_FILE_DROPS.with(|cell| {
@@ -1371,7 +1388,11 @@ pub mod linux {
                         .state::<ShellState>()
                         .snapshot_for(&w)
                         .is_none_or(|snap| {
-                            super::should_topbar_accept_file_drop(&snap, f64::from(x), f64::from(y))
+                            super::should_topbar_accept_file_drop(
+                                &snap,
+                                f64::from(x) / snap.preferences.ui_scale(),
+                                f64::from(y) / snap.preferences.ui_scale(),
+                            )
                         });
                 if context_has_uri_list(ctx) {
                     if !over_topbar_dropzone {
@@ -1418,8 +1439,8 @@ pub mod linux {
                             .is_none_or(|snap| {
                                 super::should_topbar_accept_file_drop(
                                     &snap,
-                                    f64::from(x),
-                                    f64::from(y),
+                                    f64::from(x) / snap.preferences.ui_scale(),
+                                    f64::from(y) / snap.preferences.ui_scale(),
                                 )
                             });
                         if was_real_drop && over_topbar_dropzone {
@@ -1537,7 +1558,12 @@ pub mod linux {
                     if let Some(active) = cell.borrow_mut().as_mut()
                         && active.source_window == w
                     {
-                        active.last_client_x = f64::from(x);
+                        active.last_client_x = app_h
+                            .state::<ShellState>()
+                            .snapshot_for(&w)
+                            .map_or(f64::from(x), |snap| {
+                                f64::from(x) / snap.preferences.ui_scale()
+                            });
                         true
                     } else {
                         false
@@ -1549,7 +1575,9 @@ pub mod linux {
                     if let Some(snap) = app_h.state::<ShellState>().snapshot_for(&w)
                         && (snap.tabs.len() > 1 || has_peer)
                     {
-                        let side = if f64::from(x) < snap.viewport.width * 0.5 {
+                        let side = if f64::from(x) / snap.preferences.ui_scale()
+                            < snap.viewport.width * 0.5
+                        {
                             DetachSide::Left
                         } else {
                             DetachSide::Right

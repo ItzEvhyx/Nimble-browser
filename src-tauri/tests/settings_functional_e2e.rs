@@ -151,13 +151,13 @@ fn e2e_settings_startup_appearance_search_performance_downloads_and_reset() {
     let perms_path = dir.join("site-permissions.json");
     let mut perms = SitePermissionsStore::default();
     perms.set_permission(
-        "meet.example.com",
+        "https://meet.example.com",
         SitePermissionKind::Camera,
         PermissionState::Allow,
         1_700_000_000_000,
     );
     perms.set_permission(
-        "meet.example.com",
+        "https://meet.example.com",
         SitePermissionKind::Microphone,
         PermissionState::Block,
         1_700_000_000_000,
@@ -165,11 +165,15 @@ fn e2e_settings_startup_appearance_search_performance_downloads_and_reset() {
     perms.save_to_path(&perms_path).unwrap();
     let mut perms_reloaded = SitePermissionsStore::load_from_path(&perms_path);
     assert_eq!(
-        perms_reloaded.for_host(Some("meet.example.com")).camera,
+        perms_reloaded
+            .for_origin(Some("https://meet.example.com"))
+            .camera,
         PermissionState::Allow
     );
     assert_eq!(
-        perms_reloaded.for_host(Some("meet.example.com")).microphone,
+        perms_reloaded
+            .for_origin(Some("https://meet.example.com"))
+            .microphone,
         PermissionState::Block
     );
     perms_reloaded.clear_since(None);

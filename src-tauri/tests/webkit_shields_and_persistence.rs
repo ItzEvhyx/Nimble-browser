@@ -1,22 +1,113 @@
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nimble_lib::shields::{BlockingLevel, SiteShieldsConfig, linux::CompiledShieldsEngine};
-use nimble_lib::storage::{
-    PersistedSessionCookie, linux::build_persistent_context, save_session_cookies,
+use keyring::credential::{
+    Credential, CredentialApi, CredentialBuilder, CredentialBuilderApi, CredentialPersistence,
 };
+use nimble_lib::shields::{BlockingLevel, SiteShieldsConfig, linux::CompiledShieldsEngine};
+use nimble_lib::storage::linux::{build_persistent_context, snapshot_context_cookies_sync};
+use nimble_lib::storage::{persistent_cookies_path, session_cookies_path};
 use webkit2gtk::{
     CookieManagerExt, LoadEvent, UserContentManager, WebContextExt, WebView, WebViewExt,
     WebsiteDataManagerExt,
 };
+
+#[derive(Default)]
+struct MemoryKeyringState {
+    entries: Mutex<HashMap<(String, String), Vec<u8>>>,
+}
+
+struct MemoryCredential {
+    state: Arc<MemoryKeyringState>,
+    key: (String, String),
+}
+
+impl CredentialApi for MemoryCredential {
+    fn set_password(&self, password: &str) -> keyring::Result<()> {
+        self.set_secret(password.as_bytes())
+    }
+
+    fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+        self.state
+            .entries
+            .lock()
+            .unwrap()
+            .insert(self.key.clone(), secret.to_vec());
+        Ok(())
+    }
+
+    fn get_password(&self) -> keyring::Result<String> {
+        let bytes = self.get_secret()?;
+        String::from_utf8(bytes).map_err(|e| keyring::Error::BadEncoding(e.into_bytes()))
+    }
+
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        self.state
+            .entries
+            .lock()
+            .unwrap()
+            .get(&self.key)
+            .cloned()
+            .ok_or(keyring::Error::NoEntry)
+    }
+
+    fn delete_credential(&self) -> keyring::Result<()> {
+        self.state
+            .entries
+            .lock()
+            .unwrap()
+            .remove(&self.key)
+            .map(|_| ())
+            .ok_or(keyring::Error::NoEntry)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn debug_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemoryCredential([REDACTED])")
+    }
+}
+
+struct MemoryCredentialBuilder(Arc<MemoryKeyringState>);
+
+impl CredentialBuilderApi for MemoryCredentialBuilder {
+    fn build(
+        &self,
+        _target: Option<&str>,
+        service: &str,
+        user: &str,
+    ) -> keyring::Result<Box<Credential>> {
+        Ok(Box::new(MemoryCredential {
+            state: Arc::clone(&self.0),
+            key: (service.to_string(), user.to_string()),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn persistence(&self) -> CredentialPersistence {
+        CredentialPersistence::ProcessOnly
+    }
+}
+
+fn install_isolated_mock_keyring() {
+    let state = Arc::new(MemoryKeyringState::default());
+    let builder: Box<CredentialBuilder> = Box::new(MemoryCredentialBuilder(state));
+    keyring::set_default_credential_builder(builder);
+}
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -48,8 +139,11 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
         return;
     }
 
+    install_isolated_mock_keyring();
+
     // -------------------------------------------------------------------------
     // Part 1: Real WebKitGTK Persistent + Session Cookie survival across restart
+    //         using in-memory engine cookies + encrypted OS-keyring snapshots
     // -------------------------------------------------------------------------
     let profile_dir = unique_temp_dir("persistence");
     let main = glib::MainContext::default();
@@ -68,8 +162,7 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
             .expect("add persistent cookie");
 
         // Pinterest's core session cookie uses SameSite=None; Secure; HttpOnly — verify
-        // our startup repair preserves SameSite=None across restarts despite libsoup3's
-        // SoupCookieJarDB reload bug.
+        // encrypted persistent cookie snapshots preserve SameSite=None across restarts.
         let mut pin_sess = soup::Cookie::new(
             "_pinterest_sess",
             "logged_in_token",
@@ -89,30 +182,45 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
         main.block_on(cm.add_cookie_future(&mut session))
             .expect("add session cookie");
 
-        let mut all = main
-            .block_on(cm.cookies_future("https://pinterest.com/"))
-            .expect("read cookies");
-        let to_save: Vec<_> = all
-            .iter_mut()
-            .filter_map(|c| {
-                if c.expires().is_some() {
-                    return None;
-                }
-                Some(PersistedSessionCookie {
-                    name: c.name()?.to_string(),
-                    value: c.value().map(|v| v.to_string()).unwrap_or_default(),
-                    domain: c.domain()?.to_string(),
-                    path: c
-                        .path()
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "/".to_string()),
-                    secure: c.is_secure(),
-                    http_only: c.is_http_only(),
-                    same_site: "none".to_string(),
-                })
-            })
-            .collect();
-        save_session_cookies(&profile_dir, &to_save).expect("save session cookies");
+        snapshot_context_cookies_sync(&profile_dir, &ctx, true)
+            .expect("snapshot persistent + session cookies encrypted");
+    }
+
+    // Verify no plaintext SQLite/JSON cookie jar was written and encrypted files hide secrets.
+    assert!(
+        !profile_dir.join("cookies.sqlite").exists(),
+        "plaintext cookies.sqlite must not be created"
+    );
+    assert!(
+        !profile_dir.join("session_cookies.json").exists(),
+        "plaintext session_cookies.json must not be created"
+    );
+    for enc_file in [
+        persistent_cookies_path(&profile_dir),
+        session_cookies_path(&profile_dir),
+    ] {
+        assert!(
+            enc_file.is_file(),
+            "missing encrypted cookie store: {}",
+            enc_file.display()
+        );
+        let raw = fs::read_to_string(&enc_file).expect("read encrypted cookie store");
+        for secret in [
+            "_auth",
+            "_pinterest_sess",
+            "logged_in_token",
+            "_qr_sess",
+            "qr_ok",
+        ] {
+            assert!(
+                !raw.contains(secret),
+                "encrypted store {} leaked plaintext marker {secret}",
+                enc_file.display()
+            );
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&enc_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "encrypted cookie store must be owner-only");
     }
 
     {

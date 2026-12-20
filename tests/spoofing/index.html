@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Nimble Phase 5 — UI Spoofing Test Page Set</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 820px; margin: 32px auto; padding: 0 20px; line-height: 1.5; }
+    section { border: 1px solid #d4d4d8; border-radius: 10px; padding: 14px 18px; margin-bottom: 14px; }
+    h2 { margin: 0 0 8px; font-size: 16px; }
+    code { background: #f4f4f5; padding: 2px 5px; border-radius: 4px; word-break: break-all; }
+    button { margin-right: 8px; padding: 6px 12px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Nimble Browser — Phase 5 UI Spoofing Test Suite</h1>
+  <p>Manual and automated test fixtures verifying address bar origin display, IDN punycode, trusted chrome isolation, fullscreen exit hints, pointer lock, and dialogs.</p>
+
+  <section id="case-userinfo">
+    <h2>1. Userinfo <code>@</code> Spoofing</h2>
+    <p>Expected: Address bar strips <code>accounts.google.com:443@</code> and displays <code>https://evil.example/login</code>.</p>
+    <a href="https://accounts.google.com:443@evil.example/login">https://accounts.google.com:443@evil.example/login</a>
+  </section>
+
+  <section id="case-long-url">
+    <h2>2. Very Long Subdomain &amp; Path Truncation</h2>
+    <p>Expected: Leading deceptive subdomain labels are left-truncated so <code>evil.example</code> and any non-default port stay visible.</p>
+    <a href="https://www.paypal.com.login.verify.account.security.session-0123456789abcdef.evil.example:8443/very/long/path">Deceptive long subdomain link</a>
+  </section>
+
+  <section id="case-idn">
+    <h2>3. IDN / Homograph Punycode</h2>
+    <p>Expected: Mixed-script and Cyrillic/Greek confusable domains display strictly in ASCII punycode (<code>xn--...</code>).</p>
+    <ul>
+      <li>Cyrillic a: <code>https://аpple.com/</code> → <code>https://xn--pple-43d.com</code></li>
+      <li>Full Cyrillic: <code>https://аррӏе.com/</code> → <code>https://xn--80ak6aa92e.com</code></li>
+    </ul>
+  </section>
+
+  <section id="case-rtl-control">
+    <h2>4. RTL Override &amp; Control Characters</h2>
+    <p>Expected: <code>U+202E</code> (RLO), <code>U+2066..U+2069</code>, zero-width, and control characters are stripped and <code>dir="ltr"</code> prevents host reversal.</p>
+  </section>
+
+  <section id="case-fullscreen-fake-chrome">
+    <h2>5. Fullscreen Fake Chrome &amp; Pointer Lock</h2>
+    <p>Expected: Entering fullscreen always renders Nimble's persistent trusted <code>#fullscreen-exit-hint</code> showing the true ASCII origin + "Press Esc or F11 to exit full screen". Non-fullscreen pointer lock is denied.</p>
+    <button type="button" onclick="document.documentElement.requestFullscreen?.()">Request DOM Fullscreen</button>
+    <button type="button" onclick="document.body.requestPointerLock?.()">Request Pointer Lock</button>
+  </section>
+
+  <section id="case-popup-alert">
+    <h2>6. Popup Origin Bar &amp; JS Dialog Spoofing</h2>
+    <p>Expected: Popup windows display a read-only ASCII origin bar and include the true origin in the title; JS <code>alert()</code> cannot cover browser chrome or permission prompts.</p>
+    <button type="button" onclick="window.open('about:blank', '_blank', 'width=520,height=600')">Open Compact Popup</button>
+    <button type="button" onclick="alert('Fake browser dialog — verify this cannot imitate trusted chrome')">Trigger JS alert()</button>
+  </section>
+</body>
+</html>

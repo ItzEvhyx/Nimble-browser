@@ -4,7 +4,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::security::is_allowed_content_navigation;
+use crate::security::{
+    is_allowed_content_navigation, sanitize_title_for_persistence, sanitize_url_for_persistence,
+};
 
 const HISTORY_VERSION: u32 = 1;
 const MAX_HISTORY_ENTRIES: usize = 500;
@@ -56,14 +58,11 @@ fn sanitize_favicon(fav: Option<String>) -> Option<String> {
 }
 
 fn clean_title(parsed: &Url, raw_title: &str) -> String {
-    let trimmed = raw_title.trim();
-    if !trimmed.is_empty() && trimmed != "New tab" {
-        return trimmed.chars().take(160).collect();
-    }
-    parsed
+    let fallback = parsed
         .host_str()
         .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
-        .unwrap_or_else(|| parsed.to_string())
+        .unwrap_or_else(|| parsed.to_string());
+    sanitize_title_for_persistence(raw_title, parsed, &fallback, 160)
 }
 
 impl HistoryStore {
@@ -75,14 +74,21 @@ impl HistoryStore {
             return Self::default();
         };
         store.version = HISTORY_VERSION;
-        store.entries.retain(|entry| {
-            Url::parse(entry.url.trim())
-                .ok()
-                .is_some_and(|u| is_allowed_content_navigation(&u))
-        });
-        for entry in &mut store.entries {
-            entry.favicon_data_url = sanitize_favicon(entry.favicon_data_url.take());
-        }
+        store.entries = store
+            .entries
+            .into_iter()
+            .filter_map(|mut entry| {
+                let parsed = Url::parse(entry.url.trim()).ok()?;
+                if !is_allowed_content_navigation(&parsed) {
+                    return None;
+                }
+                let sanitized = sanitize_url_for_persistence(&parsed);
+                entry.url = sanitized.to_string();
+                entry.title = clean_title(&sanitized, &entry.title);
+                entry.favicon_data_url = sanitize_favicon(entry.favicon_data_url.take());
+                Some(entry)
+            })
+            .collect();
         store.entries.sort_by(|a, b| {
             b.visited_at_ms
                 .cmp(&a.visited_at_ms)
@@ -97,15 +103,32 @@ impl HistoryStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create history directory: {err}"))?;
-        }
-        let json = serde_json::to_string_pretty(self)
+        let sanitized_store = Self {
+            version: HISTORY_VERSION,
+            next_id: self.next_id,
+            entries: self
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let parsed = Url::parse(entry.url.trim()).ok()?;
+                    if !is_allowed_content_navigation(&parsed) {
+                        return None;
+                    }
+                    let sanitized = sanitize_url_for_persistence(&parsed);
+                    Some(HistoryEntry {
+                        id: entry.id,
+                        url: sanitized.to_string(),
+                        title: clean_title(&sanitized, &entry.title),
+                        favicon_data_url: sanitize_favicon(entry.favicon_data_url.clone()),
+                        visited_at_ms: entry.visited_at_ms,
+                    })
+                })
+                .collect(),
+        };
+        let json = serde_json::to_string_pretty(&sanitized_store)
             .map_err(|err| format!("failed to serialize history: {err}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|err| format!("failed to write history temp file: {err}"))?;
-        fs::rename(&tmp, path).map_err(|err| format!("failed to commit history file: {err}"))?;
+        crate::platform::paths::write_private_file_atomic(path, json.as_bytes())
+            .map_err(|err| format!("failed to commit history file: {err}"))?;
         Ok(())
     }
 
@@ -123,8 +146,9 @@ impl HistoryStore {
         if !is_allowed_content_navigation(&parsed) {
             return false;
         }
-        let normalized_url = parsed.to_string();
-        let title = clean_title(&parsed, raw_title);
+        let sanitized = sanitize_url_for_persistence(&parsed);
+        let normalized_url = sanitized.to_string();
+        let title = clean_title(&sanitized, raw_title);
         let favicon = sanitize_favicon(favicon_data_url);
 
         if let Some(latest) = self.entries.first_mut()
@@ -166,7 +190,7 @@ impl HistoryStore {
         let Ok(parsed) = Url::parse(raw_url.trim()) else {
             return false;
         };
-        let normalized = parsed.to_string();
+        let normalized = sanitize_url_for_persistence(&parsed).to_string();
         let mut changed = false;
         for entry in self.entries.iter_mut().take(12) {
             if entry.url == normalized && entry.favicon_data_url.as_deref() != Some(&favicon) {
@@ -274,6 +298,131 @@ mod tests {
         assert_eq!(reloaded.entries()[0].title, "Old");
         assert_eq!(reloaded.clear_since(None), 1);
         assert!(reloaded.entries().is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn sanitizes_credentials_sensitive_params_and_url_fallback_titles_on_record_save_and_load() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("nimble-history-sanitize-{unique}"));
+        let history_path = temp_dir.join("history.json");
+
+        let mut store = HistoryStore::default();
+        let raw_oauth_url = "https://alice:fakePass1@app.example.test/oauth/callback?code=fake_oauth_code_99&state=fake_state_1&tab=home#access_token=fake_frag_tok&expires_in=3600";
+        assert!(store.record_visit(raw_oauth_url, raw_oauth_url, None, 10_000));
+
+        // Favicon update with raw live URL still matches the sanitized history entry.
+        assert!(store.update_favicon(raw_oauth_url, "data:image/png;base64,AAAA"));
+
+        // Non-sensitive query string, anchor fragment, and local file link are preserved.
+        let legit_url = "https://docs.example.test/search?q=nimble&page=2#results";
+        assert!(store.record_visit(legit_url, "Docs Search", None, 20_000));
+        let file_url = if cfg!(windows) {
+            "file:///C:/Users/tester/docs/manual.html#chapter-2"
+        } else {
+            "file:///home/tester/docs/manual.html#chapter-2"
+        };
+        assert!(store.record_visit(file_url, file_url, None, 30_000));
+
+        store.save_to_path(&history_path).expect("save history");
+        let serialized = fs::read_to_string(&history_path).expect("read serialized history");
+        for secret in [
+            "alice",
+            "fakePass1",
+            "fake_oauth_code_99",
+            "fake_state_1",
+            "fake_frag_tok",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "serialized history must not contain `{secret}`"
+            );
+        }
+        assert!(serialized.contains("https://app.example.test/oauth/callback?tab=home"));
+        assert!(serialized.contains(legit_url));
+        assert!(serialized.contains(file_url));
+
+        // Legacy unsanitized JSON on disk is also scrubbed on load.
+        let legacy_json = r#"{
+            "version": 1,
+            "nextId": 2,
+            "entries": [{
+                "id": 1,
+                "url": "https://bob:legacyPass@legacy.example.test/view?token=legacy_tok&page=5#id_token=legacy_jwt",
+                "title": "https://bob:legacyPass@legacy.example.test/view?token=legacy_tok&page=5",
+                "visitedAtMs": 50000
+            }]
+        }"#;
+        fs::write(&history_path, legacy_json).expect("write legacy history");
+        let reloaded = HistoryStore::load_from_path(&history_path);
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(
+            reloaded.entries()[0].url,
+            "https://legacy.example.test/view?page=5"
+        );
+        assert_eq!(
+            reloaded.entries()[0].title,
+            "https://legacy.example.test/view?page=5"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nimble-history-priv-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let sentinel = temp_dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let history_path = temp_dir.join("history.json");
+        let stale_tmp = history_path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let mut store = HistoryStore::default();
+        assert!(store.record_visit("https://example.org/docs", "Docs", None, 10_000));
+        store
+            .save_to_path(&history_path)
+            .expect("save private history");
+
+        let mode = fs::symlink_metadata(&history_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let reloaded = HistoryStore::load_from_path(&history_path);
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].url, "https://example.org/docs");
+
+        let symlink_dest = temp_dir.join("symlink-history.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(store.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

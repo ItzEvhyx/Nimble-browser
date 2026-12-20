@@ -19,7 +19,8 @@
   <a href="#uninstalling">Uninstall</a> ·
   <a href="#permissions">Permissions</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
-  <a href="#privacy-policy">Privacy</a>
+  <a href="#privacy-policy">Privacy</a> ·
+  <a href="SECURITY.md">Security</a>
 </p>
 
 ---
@@ -87,33 +88,43 @@ Configure **On startup**, **Appearance** (Clear Glass Dark & Light previews, wit
 - **Built-in BetterMarks** — Visual category-based bookmark manager with custom backgrounds, typography, JSON import/export, and remappable shortcuts.
 - **Local Spellcheck & Highlight Translation** — Built-in offline spellcheck with red squiggly underlines and top-of-context-menu spelling corrections, plus right-click translation for highlighted text (or your own local LibreTranslate endpoint).
 - **Persistent PDF Reader** — Built-in dark/light PDF viewer that remembers your exact page, scroll position, and zoom level when switching tabs.
-- **Encrypted Password Vault** — Locally encrypted AES-256-GCM credentials protected by your operating system's keyring.
+- **Encrypted Password Vault** — Local AES-256-GCM encryption. See the keyring and migration guidance below.
 - **Performance & Developer Tools** — Automatic idle tab sleeping with host exclusions, live CPU/RAM **Task Manager**, Split View, docked/detached **Web Inspector**, and first-class `localhost` / port support.
 
 ## Goals
 
 1. **Keep browsing lightweight.** Launch quickly, restore background tabs lazily on demand, sleep idle tabs automatically, and expose live memory/CPU telemetry in the Task Manager.
 2. **Make local development effortless.** Jump directly to `localhost:PORT`, run web apps side by side in Split View, and inspect pages with native Web Inspector.
-3. **Stay local-first and private.** Zero telemetry, zero sponsored new-tab feeds, on-device content blocking, and OS-keyring encrypted credential storage.
+3. **Stay local-first and private.** Zero telemetry, zero sponsored new-tab feeds, on-device content blocking, and local credential encryption.
 4. **Separate browser controls from untrusted web pages.** Run the trusted browser shell and webpage content in isolated webviews with tightly scoped native commands.
 
 ## Installation
 
 Prebuilt desktop installers and archives are published on [GitHub Releases](https://github.com/ItzEvhyx/Nimble-browser/releases) — no Rust, Node.js, or terminal required.
 
-### Download installer (recommended — no terminal required)
+### Download native installer (recommended — no terminal or `minisign` required)
 
-Direct downloads always point to the latest release and include a graphical setup experience, first-launch welcome & Floating Mode setup guide, and signed in-app updates.
+Direct downloads always point to the latest release and provide a trusted native installation path with a graphical setup experience, OS-native signature/package verification, first-launch welcome & Floating Mode setup guide, and cryptographically signed in-app updates via the embedded Tauri updater public key.
 
 | Platform | Direct download | Notes |
 | --- | --- | --- |
-| **Windows** (x64) | [**Nimble-Setup-x64.exe**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Setup-x64.exe) | Per-user installation wizard for Windows 10 & 11 (no admin prompt required; automatically installs WebView2 Runtime if missing, and includes native built-in PDF viewing). Adds a Start Menu shortcut and registers **Nimble** in **Settings → Apps → Installed apps**, **Control Panel**, and **Default apps**. |
-| **macOS** (Apple Silicon & Intel) | [**Nimble-macOS.dmg**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS.dmg) | Universal `.dmg` (or download [Apple Silicon](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-AppleSilicon.dmg) / [Intel](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-Intel.dmg)). Open the disk image and drag **Nimble** into **Applications** so it appears in Launchpad, Spotlight, and **System Settings**. See [macOS Gatekeeper troubleshooting](#macos-unverified-developer-or-gatekeeper-warning) if blocked on first launch. |
-| **Linux** (Debian / Ubuntu) | [**Nimble-Linux-x64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-x64.deb) · [**Nimble-Linux-arm64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-arm64.deb) | Double-click to install via your Software Center (or run `sudo apt install ./Nimble-Linux-x64.deb` — pulls WebKitGTK 4.1, GTK 3, and recommended PDF/media packages automatically). Arch, Fedora, and other distros can use the one-line terminal installer below. |
+| **Windows** (x64) | [**Nimble-Setup-x64.exe**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Setup-x64.exe) | Per-user installation wizard for Windows 10 & 11 (no admin prompt required; automatically installs WebView2 Runtime if missing, and includes native built-in PDF viewing). Adds a Start Menu shortcut and registers **Nimble** in **Settings → Apps → Installed apps**, **Control Panel**, and **Default apps**. Verify with `Get-FileHash` and `Get-AuthenticodeSignature` before running. |
+| **macOS** (Apple Silicon & Intel) | [**Nimble-macOS.dmg**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS.dmg) | Universal `.dmg` (or download [Apple Silicon](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-AppleSilicon.dmg) / [Intel](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-macOS-Intel.dmg)). Open the disk image and drag **Nimble** into **Applications** so it appears in Launchpad, Spotlight, and **System Settings**. Keep macOS Gatekeeper enabled; see [macOS verification](#macos-code-signing-and-gatekeeper-verification) for signing status and verification commands. |
+| **Linux** (Debian / Ubuntu) | [**Nimble-Linux-x64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-x64.deb) · [**Nimble-Linux-arm64.deb**](https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/Nimble-Linux-arm64.deb) | Double-click to install via your Software Center (or run `sudo apt install ./Nimble-Linux-x64.deb` — pulls WebKitGTK 4.1, GTK 3, and recommended PDF/media packages automatically). Verify against the published `.sha256` / `SHA256SUMS.txt` and release GPG signatures. Arch, Fedora, and other distros can use the verified terminal installer below. |
 
-### Install via terminal (optional)
+### Install via terminal (optional — requires `minisign`)
 
-The terminal installers download prebuilt archives from [GitHub Releases](https://github.com/ItzEvhyx/Nimble-browser/releases) and verify their SHA-256 checksums.
+The terminal installers download versioned standalone archives (`.tar.gz` / `.zip`) from [GitHub Releases](https://github.com/ItzEvhyx/Nimble-browser/releases) over HTTPS (including redirects), validate repository and release-tag metadata, and **mandatorily require** both a `.sha256` checksum and a version-bound detached `.sig` signature (produced by `tauri signer sign --app-version`) before extraction. Both `installer.sh` and `installer.ps1` verify the `.sig` with `minisign` against the provisioned updater public key and require the authenticated trusted comment's `version:` field to match the exact requested release tag — failing closed if the signature, `minisign`, checksum, or OS signature approval is unavailable or mismatched (including on the explicit `--version` / `-Version` path when GitHub API metadata lookup fails). You can also download the installer script first to inspect it before running.
+
+#### Required verification dependencies
+
+Install **`minisign`** before running `installer.sh` or `installer.ps1`:
+
+| Platform | Required verification tools | Install `minisign` |
+| --- | --- | --- |
+| **Linux** | `curl`, `tar`, `sha256sum` (or `shasum`), `base64`, **`minisign`** | Arch: `sudo pacman -S minisign` · Debian/Ubuntu: `sudo apt install minisign` · Fedora: `sudo dnf install minisign` |
+| **macOS** | `curl`, `tar`, `shasum`, `base64`, **`minisign`**, `codesign`, `spctl` | Homebrew: `brew install minisign` |
+| **Windows** | PowerShell 5.1+ / 7+ (`Get-FileHash`, `Get-AuthenticodeSignature`), **`minisign`** on `PATH` | `winget install jedisct1.minisign` · `scoop install minisign` · `choco install minisign` |
 
 #### Linux (x86_64 & ARM64)
 
@@ -123,35 +134,42 @@ Run the one-line installer in Bash, Zsh, or Fish:
 curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash
 ```
 
-This downloads the latest Nimble release binary, verifies its SHA-256 checksum, installs `nimble` into `~/.local/bin`, registers hicolor app icons, and adds a **Nimble** desktop launcher (`~/.local/share/applications/nimble.desktop`).
+This downloads the latest Nimble release archive over HTTPS, requires a valid `.sha256` checksum and a mandatory version-bound `.sig` verified with `minisign` against the provisioned updater public key (checking that the authenticated trusted `version:` matches the release tag), checks archive safety and ELF format before installation, installs `nimble` into `~/.local/bin`, registers hicolor app icons, and adds a **Nimble** desktop launcher (`~/.local/share/applications/nimble.desktop`).
 
 **Runtime library prerequisites (if not already installed on your distro):**
 
 | Distribution | Command |
 | --- | --- |
-| **Arch / CachyOS / Manjaro** | `sudo pacman -S webkit2gtk-4.1 gtk3 poppler` |
-| **Ubuntu / Debian / Pop!_OS** | `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 poppler-utils` |
-| **Fedora** | `sudo dnf install webkit2gtk4.1 gtk3 poppler-utils` |
+| **Arch / CachyOS / Manjaro** | `sudo pacman -S webkit2gtk-4.1 gtk3 poppler minisign` |
+| **Ubuntu / Debian / Pop!_OS** | `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 poppler-utils minisign` |
+| **Fedora** | `sudo dnf install webkit2gtk4.1 gtk3 poppler-utils minisign` |
 
 #### macOS (Apple Silicon & Intel)
 
-Open Terminal and run:
+Open Terminal (with `minisign` installed) and run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash
 ```
 
-This installs `Nimble.app` to `/Applications` (or `~/Applications` if `/Applications` is not writable), clears the download quarantine attribute, registers it with LaunchServices, and installs a `nimble` CLI launcher into `~/.local/bin`.
+This downloads the release archive over HTTPS, requires a valid `.sha256` checksum and a mandatory version-bound `.sig` verified with `minisign` against the provisioned updater public key (exact trusted `version:` match), checks archive entries before extraction, verifies `Nimble.app` with `codesign --verify --deep --strict`, hardened runtime inspection, `Info.plist` version matching, and `spctl --assess --type execute` while preserving macOS quarantine attributes, then installs `Nimble.app` to `/Applications` (or `~/Applications` if `/Applications` is not writable), registers it with LaunchServices, and installs a `nimble` CLI launcher into `~/.local/bin`.
 
 #### Windows (x64)
 
-Open PowerShell and run:
+Open PowerShell (with `minisign` on `PATH`) and run:
 
 ```powershell
 irm https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.ps1 | iex
 ```
 
-This installs `nimble.exe` into `%USERPROFILE%\.local\bin`, adds that directory to your user `PATH`, creates a **Nimble** Start Menu shortcut, and registers **Nimble** in Windows **Settings → Apps → Installed apps**, **Control Panel**, and **Default apps**.
+This downloads the release ZIP over TLS 1.2+ HTTPS (enforcing HTTPS on redirects), requires a valid `.sha256` checksum and a mandatory version-bound `.sig` verified with `minisign` against the provisioned updater public key (exact trusted `version:` match), inspects ZIP entries before extraction, verifies the PE header, binary version, and Windows Authenticode signature on `nimble.exe` (and on the Microsoft WebView2 bootstrapper if needed), installs `nimble.exe` into `%USERPROFILE%\.local\bin`, adds that directory to your user `PATH`, creates a **Nimble** Start Menu shortcut, and registers **Nimble** in Windows **Settings → Apps → Installed apps**, **Control Panel**, and **Default apps**.
+
+#### Verification, legacy release limitation, and current signing status
+
+- **Mandatory version-bound archive signatures (no legacy unsigned fallback):** Both `installer.sh` and `installer.ps1` require a matching `.sig` file (signed with `tauri signer sign --app-version`) alongside `.sha256` for every `.tar.gz` and `.zip` archive, verify it with `minisign` against the provisioned updater public key, and require the authenticated trusted comment's `version:` field to match the exact requested release tag. Older/legacy releases published without version-bound `.tar.gz.sig` / `.zip.sig` assets are **intentionally rejected** and cannot be installed via `installer.sh` or `installer.ps1` — even when passing `--version` / `-Version` or when GitHub API metadata lookup fails.
+- **Trusted native installation recommended:** For most users (and on machines where installing `minisign` is undesirable), use the native platform installers above (`Nimble-Setup-x64.exe`, `Nimble-macOS.dmg`, or `.deb`), which rely on native OS trust verification (Authenticode, Apple Developer ID / notarization / Gatekeeper, or APT/dpkg with release checksums and GPG signatures) and receive signed in-app updates automatically.
+- **OS signing not yet provisioned in public CI:** Until production Apple Developer / notarization certificates and a Windows Authenticode certificate are provisioned in release CI, `installer.sh` (on macOS) and `installer.ps1` (on Windows) will fail closed on unsigned builds rather than bypassing Gatekeeper or Authenticode. Do not clear quarantine attributes or bypass OS security prompts; build from source locally if you need to test before signed releases are published.
+- **Bootstrap script trust:** Piping a remote script directly into a shell trusts the HTTPS origin serving that script. For higher assurance, inspect the script from a pinned release tag, use a verified native installer, or build from source.
 
 ### Build from source
 
@@ -175,7 +193,7 @@ npm run tauri -- build --no-bundle
 
 Nimble automatically checks for signed updates in the background and shows an **in-app update banner** whenever a new version is available — click **Update & Restart** to upgrade immediately or **Later** to skip. You can also check manually anytime under **Settings → About Nimble → Check for updates**.
 
-You can also update via the direct installers above or by re-running the terminal installer (all profiles, workspaces, bookmarks, passwords, and settings are preserved):
+You can also update via the direct native installers above or by re-running the terminal installer (requires `minisign`), which applies the same HTTPS, SHA-256, mandatory version-bound `.sig`, archive safety, and OS signature checks while preserving local profiles, workspaces, bookmarks, passwords, and settings:
 
 - **Linux & macOS:**
   ```bash
@@ -190,6 +208,9 @@ To install or pin a specific version tag:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.0.9
+```
+```powershell
+.\installer.ps1 -Version v1.0.9
 ```
 
 ## Uninstalling
@@ -218,8 +239,8 @@ No terminal is required on Windows, macOS, or user-space Linux installs. You can
 
 ### OS keyring & site permissions
 
-- **Password Vault:** Nimble stores its vault master key in your OS keyring (Secret Service / `gnome-keyring` / KWallet on Linux, Keychain on macOS, Credential Manager on Windows). On minimal Linux window managers without a keyring daemon, Nimble falls back to a `0600` user-only key file inside your local profile directory.
-- **Camera, Microphone, Location, Notifications, Autoplay & Popups:** Websites must request access explicitly; all per-site rules can be reviewed or revoked anytime under **Settings → Privacy & security**.
+- **Password vault** — Saving logins requires an available OS credential store. Nimble uses Secret Service on Linux, Keychain on macOS and Credential Manager on Windows. If the vault appears empty after an upgrade, unlock your original keyring and restart Nimble. Keep both the vault and any existing `.vault.key` file until migration succeeds. Deleting the only working key can permanently lock you out.
+- **Site permissions** — Review and reset saved decisions in **Settings → Privacy & security**. Rules are scoped to scheme, host and port. Support for camera, microphone, location, notifications and clipboard prompts varies by engine. Autoplay and popups have separate controls.
 
 ## Troubleshooting
 
@@ -241,40 +262,43 @@ On **Windows**, close and reopen PowerShell after installing so the updated user
   WEBKIT_DISABLE_DMABUF_RENDERER=1 nimble
   ```
 
-### macOS: "Unverified developer" or Gatekeeper warning
+### macOS: code signing and Gatekeeper verification
 
-Because beta builds are not yet notarized with an Apple Developer certificate, macOS may block first launch:
+Nimble's standalone macOS installer preserves `com.apple.quarantine` and requires a valid code signature, hardened runtime, and Gatekeeper approval (`spctl`). You can verify an installed or extracted bundle manually:
 
-1. Try opening **Nimble** once from **Applications**, then click **Done** (do not move to Trash).
-2. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway**.
-3. If macOS says the app is *"damaged and can't be opened"*, clear the quarantine attribute in Terminal:
-   ```bash
-   xattr -cr /Applications/Nimble.app
-   ```
+```bash
+codesign --verify --deep --strict --verbose=2 /Applications/Nimble.app
+spctl --assess --type execute --verbose /Applications/Nimble.app
+```
 
-### Windows: SmartScreen ("Windows protected your PC") or PowerShell script policy
+Do not strip quarantine attributes or bypass Gatekeeper warnings to run an unverified binary. Until signed and notarized macOS production releases are published, build from source locally instead.
 
-- **Why SmartScreen may appear:** Microsoft Defender SmartScreen flags newly released indie `.exe` installers until they are signed with a paid Authenticode certificate (such as Azure Trusted Signing or an EV Code Signing certificate) and establish download reputation. Every official release is built transparently in public GitHub Actions and ships with matching `.sha256` / `SHA256SUMS.txt` checksums so you can verify file integrity before running:
-  ```powershell
-  Get-FileHash .\Nimble-Setup-x64.exe -Algorithm SHA256
-  ```
-- To proceed past SmartScreen on an unsigned build, click **More info → Run anyway** (or install via the PowerShell one-liner above).
-- If PowerShell blocks running a downloaded `.ps1` file, run:
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\installer.ps1
-  ```
+### Windows: checksum and Authenticode verification
+
+Official releases publish matching `.sha256` / `SHA256SUMS.txt` checksums, and `installer.ps1` verifies both the archive SHA-256 checksum and the Windows Authenticode signature on `nimble.exe` before installing. You can verify a downloaded installer or binary manually:
+
+```powershell
+Get-FileHash .\Nimble-Setup-x64.exe -Algorithm SHA256
+Get-AuthenticodeSignature .\Nimble-Setup-x64.exe
+```
+
+Do not override SmartScreen warnings or disable PowerShell script execution policies to run unsigned builds. Until production Authenticode signing is provisioned in release CI, build from source locally instead.
 
 ## Privacy Policy
 
-Nimble Browser is built as a **local-first desktop browser**:
+Nimble does not send usage analytics, installation identifiers or crash reports. Websites and services can see your IP address, request time and standard headers. They apply their own privacy policies.
 
-- **Zero Telemetry:** No analytics, crash beacons, or background usage tracking.
-- **Local Storage Only:** Tabs, workspaces, history, Quick Sites, BetterMarks collections, downloads, and preferences stay strictly inside your local profile directory.
-- **Encrypted Credentials:** Saved website logins are encrypted locally with AES-256-GCM backed by your OS keyring.
-- **Direct Network Requests Only:** Nimble only contacts external servers when you navigate to a website, submit a search query to your chosen engine, or explicitly translate highlighted text (configurable to a local LibreTranslate endpoint in **Settings → Languages**).
-- **Full Data Control:** Delete history, cookies, cached files, download records, site permissions, and uploaded wallpapers anytime via **Settings → Privacy & security** (`Ctrl+Shift+Del`).
+- **On this device** — Nimble stores regular browsing history, tabs, workspaces, Quick Sites, BetterMarks, settings and download records locally. These records and website storage such as IndexedDB can contain readable personal data. Nimble removes recognized credentials from saved URLs, but sites can put sensitive information in other parts of a URL or page title.
+- **Cookies** — On Linux, Nimble encrypts saved cookies using a separate key in the OS keyring. It saves session cookies only when session recovery is enabled. If the keyring is unavailable, sites may ask you to sign in again. Unlock the original keyring and restart Nimble. Older JSON, SQLite or text cookie files can remain readable until migration succeeds. Windows and macOS use their native web engines for cookie storage.
+- **Saved logins** — Nimble encrypts saved logins locally and requires the OS keyring for new saves. Earlier versions could store a plaintext key in `.vault.key`. Nimble checks that the key opens the vault and verifies the keyring copy before removing the matching file. An old key file can remain if migration fails. Anyone who can read both files may recover your logins.
+- **Automatic connections** — About three seconds after each regular window starts, Nimble checks GitHub Releases for a signed manifest and its signature. The check sends no browsing history or installation ID. Private and app windows skip it. Startup can also restore sites and refresh Quick Sites icons.
+- **Browsing** — Websites may load third-party resources. Nimble’s own icon requests go directly to sites. Submitted searches go to your chosen provider. Translate sends up to 4,000 selected characters and the target language to Google Translate in the request URL or to your LibreTranslate endpoint in the request body. BetterMarks can load Google Fonts, fetch bookmark icons and download backgrounds you select. Downloads, PDF viewing and saving pages can contact the source again.
+- **Private windows** — These share a separate session. Nimble excludes private visits from regular history, Quick Sites and session restore. The session’s site data, permissions and download list are discarded on normal close of the last private window. Downloads and bookmark edits can remain. Linux PDF previews use temporary files that can survive a crash. Websites, networks and OS records such as DNS caches and crash dumps can still reveal activity.
+- **Controls** — Review permissions under **Settings → Privacy & security**. Use `Ctrl+Shift+Del` to clear browsing data. Clearing download records leaves saved files on disk.
 
-Read the full Privacy Policy and Legal Terms anytime inside Nimble under **Settings → About Nimble**. For privacy inquiries, security reports, or feedback, contact **[subayhvhan@gmail.com](mailto:subayhvhan@gmail.com)**.
+See the [network inventory and verification limits](docs/network-inventory.md).
+
+Read the full Privacy Policy and Legal Terms anytime inside Nimble under **Settings → About Nimble**. To report a security vulnerability privately, see [SECURITY.md](SECURITY.md). For privacy inquiries, security reports, or feedback, contact **[subayhvhan@gmail.com](mailto:subayhvhan@gmail.com)**.
 
 ## License
 

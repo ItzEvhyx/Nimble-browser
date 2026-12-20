@@ -33,3 +33,6 @@ dist-ssr
 /platform.md
 /requirements.md
 /wallpaper-modal.md
+
+# Local Python test bytecode
+__pycache__/

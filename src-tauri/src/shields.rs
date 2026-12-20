@@ -14,7 +14,7 @@ pub const FILTER_ID_STANDARD: &str = "nimble-shields-standard-v4";
 pub const FILTER_ID_STRICT: &str = "nimble-shields-strict-v2";
 pub const FILTER_ID_HTTPS: &str = "nimble-shields-https-v1";
 pub const FILTER_ID_SCRIPTS: &str = "nimble-shields-scripts-v1";
-pub const FILTER_ID_3P_COOKIES: &str = "nimble-shields-3p-cookies-v1";
+pub const FILTER_ID_3P_COOKIES: &str = "nimble-shields-3p-cookies-v2";
 pub const FILTER_ID_CUSTOM: &str = "nimble-shields-custom-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -174,15 +174,10 @@ impl ShieldsStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create shields dir: {err}"))?;
-        }
         let payload = serde_json::to_vec_pretty(self)
             .map_err(|err| format!("failed to serialize shields config: {err}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, payload).map_err(|err| format!("failed to write temp shields: {err}"))?;
-        fs::rename(&tmp, path).map_err(|err| format!("failed to commit shields config: {err}"))?;
+        crate::platform::paths::write_private_file_atomic(path, &payload)
+            .map_err(|err| format!("failed to commit shields config: {err}"))?;
         Ok(())
     }
 
@@ -772,19 +767,53 @@ pub fn block_scripts_filter_json() -> Vec<u8> {
     .unwrap_or_else(|_| b"[]".to_vec())
 }
 
+/// Dedicated third-party CAPTCHA / anti-bot challenge domains that must remain exempted
+/// from third-party cookie blocking and popunder heuristics so human verification completes
+/// and redirects back to the host website instead of looping.
+pub const CAPTCHA_CHALLENGE_DOMAINS: &[&str] = &[
+    "challenges.cloudflare.com",
+    "recaptcha.net",
+    "hcaptcha.com",
+    "arkoselabs.com",
+    "funcaptcha.com",
+    "captcha-delivery.com",
+    "datadome.co",
+    "awswaf.com",
+    "geetest.com",
+    "mtcaptcha.com",
+    "friendlycaptcha.com",
+    "friendlycaptcha.eu",
+];
+
 pub fn block_3p_cookies_filter_json() -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!([
-        {
+    let mut rules = vec![serde_json::json!({
+        "trigger": {
+            "url-filter": ".*",
+            "load-type": ["third-party"]
+        },
+        "action": {
+            "type": "block-cookies"
+        }
+    })];
+    for domain in CAPTCHA_CHALLENGE_DOMAINS {
+        rules.push(serde_json::json!({
             "trigger": {
-                "url-filter": ".*",
-                "load-type": ["third-party"]
+                "url-filter": domain_url_filter(domain)
             },
             "action": {
-                "type": "block-cookies"
+                "type": "ignore-previous-rules"
             }
+        }));
+    }
+    rules.push(serde_json::json!({
+        "trigger": {
+            "url-filter": "^https?://([a-z0-9-]+\\.)*google\\.com/recaptcha/"
+        },
+        "action": {
+            "type": "ignore-previous-rules"
         }
-    ]))
-    .unwrap_or_else(|_| b"[]".to_vec())
+    }));
+    serde_json::to_vec(&rules).unwrap_or_else(|_| b"[]".to_vec())
 }
 
 #[derive(Debug, Clone)]
@@ -1080,6 +1109,9 @@ pub fn matched_blocked_domain_for_page(
     if !resource_url.starts_with("https://") && !resource_url.starts_with("http://") {
         return None;
     }
+    if is_captcha_or_challenge_url(resource_url) {
+        return None;
+    }
     let parsed = Url::parse(resource_url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
 
@@ -1173,8 +1205,41 @@ fn is_same_site(a: Option<&str>, b: &str) -> bool {
     registrable_site(&opener_host) == registrable_site(&target_host)
 }
 
+/// Returns `true` for CAPTCHA and anti-bot verification origins/paths (Cloudflare Turnstile
+/// & Managed Challenge, Google reCAPTCHA, hCaptcha, Arkose/FunCaptcha, DataDome, AWS WAF,
+/// GeeTest, MTCaptcha, Friendly Captcha) that must never be blocked, tampered with, or allowed
+/// to clobber a parent tab's User-Agent / Shields configuration.
+pub fn is_captcha_or_challenge_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = normalize_host(parsed.host_str().unwrap_or(""));
+    if host.is_empty() {
+        return false;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    if path.starts_with("/cdn-cgi/challenge-platform") {
+        return true;
+    }
+    if (host == "google.com" || host.ends_with(".google.com")) && path.starts_with("/recaptcha") {
+        return true;
+    }
+    CAPTCHA_CHALLENGE_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || (host.len() > domain.len()
+                && host.ends_with(domain)
+                && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+    })
+}
+
 /// Returns true for trusted OAuth/SSO/payment/captcha flows that legitimately spawn popups.
 pub fn is_oauth_or_identity_url(raw_url: &str) -> bool {
+    if is_captcha_or_challenge_url(raw_url) {
+        return true;
+    }
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
     };
@@ -1468,18 +1533,43 @@ pub fn build_cosmetic_style_js(level: BlockingLevel) -> String {
     )
 }
 
-/// Lightweight DocumentStart scriptlet for anti-popunder/click-hijack defense (all frames) plus
-/// first-party ad pruning on YouTube & Pinterest (top frame). Only injected when Shields are UP.
+/// Lightweight DocumentStart scriptlet for anti-popunder/click-hijack defense plus
+/// first-party ad pruning on YouTube & Pinterest (used on Windows WebView2). Only injected
+/// when Shields are UP, and explicitly skips CAPTCHA/challenge origins and subframes so
+/// verification widgets never observe tampered prototypes or synthetic clicks.
 pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
-  if (window.__nimbleShieldsInstalled) return;
-  window.__nimbleShieldsInstalled = true;
-
   const isTopFrame = (function() {
     try { return window === window.top; } catch (_) { return false; }
   })();
   const host = (location.hostname || '').toLowerCase();
+  const hrefLower = (location.href || '').toLowerCase();
+  const isCaptchaContext =
+    /(?:^|\.)(?:challenges\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|captcha-delivery\.com|datadome\.co|awswaf\.com|geetest\.com|mtcaptcha\.com|friendlycaptcha\.(?:com|eu))$/.test(host) ||
+    ((host === 'google.com' || host.endsWith('.google.com')) && (location.pathname || '').toLowerCase().startsWith('/recaptcha')) ||
+    hrefLower.indexOf('/cdn-cgi/challenge-platform') !== -1 ||
+    hrefLower.indexOf('__cf_chl_') !== -1;
+  if (isCaptchaContext) return;
+  if (!isTopFrame) return;
+
+  if (window.__nimbleShieldsInstalled) return;
+  window.__nimbleShieldsInstalled = true;
+
   const isYouTube = isTopFrame && (host === 'youtube.com' || host.endsWith('.youtube.com'));
   const isPinterest = isTopFrame && (host === 'pinterest.com' || host.endsWith('.pinterest.com'));
+
+  function pageHasCaptchaChallenge() {
+    try {
+      return Boolean(
+        document.querySelector(
+          '#challenge-form, #turnstile-wrapper, .cf-turnstile, .g-recaptcha, .h-captcha, ' +
+          'iframe[src*="challenges.cloudflare.com"], iframe[src*="/recaptcha/"], iframe[src*="hcaptcha.com"], ' +
+          'iframe[src*="arkoselabs.com"], iframe[src*="captcha-delivery.com"]'
+        )
+      );
+    } catch (_) {
+      return false;
+    }
+  }
 
   let reportedCount = 0;
   function postMsg(payload) {
@@ -1549,6 +1639,8 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
   let lastHoverSweepAt = 0;
 
   function isClickTrapOverlay(el) {
+    if (!isTopFrame || window.innerWidth < 400 || window.innerHeight < 300) return false;
+    if (pageHasCaptchaChallenge()) return false;
     if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
     if (document.readyState === 'loading') return false;
     const tag = el.tagName;
@@ -1908,6 +2000,375 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
   }
 })();"#;
 
+/// Isolated-world Linux WebKitGTK Shields scriptlet (`NIMBLE_INTERNAL_WORLD`).
+///
+/// Runs completely outside the webpage's main JS world so websites and CAPTCHA / anti-bot
+/// challenges (Cloudflare Turnstile, Google reCAPTCHA, hCaptcha, DataDome, Arkose, AWS WAF)
+/// never observe `window.webkit.messageHandlers`, custom `window.__nimble*` properties, or
+/// monkey-patched native prototypes (`window.open`, `HTMLAnchorElement.prototype.click`, etc.).
+/// Native WebKit Content Blocker + `WebView::create` / `decide-policy` handle network and
+/// popunder blocking at the browser layer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const LINUX_SHIELDS_ISOLATED_JS: &str = r#"(function() {
+  if (window.__nimbleShieldsIsolatedInstalled) return;
+  window.__nimbleShieldsIsolatedInstalled = true;
+
+  const isTopFrame = (function() {
+    try { return window === window.top; } catch (_) { return false; }
+  })();
+  const host = (location.hostname || '').toLowerCase();
+  const hrefLower = (location.href || '').toLowerCase();
+  const isCaptchaContext =
+    /(?:^|\.)(?:challenges\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|captcha-delivery\.com|datadome\.co|awswaf\.com|geetest\.com|mtcaptcha\.com|friendlycaptcha\.(?:com|eu))$/.test(host) ||
+    ((host === 'google.com' || host.endsWith('.google.com')) && (location.pathname || '').toLowerCase().startsWith('/recaptcha')) ||
+    hrefLower.indexOf('/cdn-cgi/challenge-platform') !== -1 ||
+    hrefLower.indexOf('__cf_chl_') !== -1;
+
+  const isYouTube = isTopFrame && (host === 'youtube.com' || host.endsWith('.youtube.com'));
+  const isPinterest = isTopFrame && (host === 'pinterest.com' || host.endsWith('.pinterest.com'));
+
+  let reportedCount = 0;
+  function postMsg(payload) {
+    if (reportedCount >= 120) return;
+    reportedCount += 1;
+    try {
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nimbleShields;
+      if (handler) handler.postMessage(String(payload));
+    } catch (_) {}
+  }
+  function reportBlock(domain) {
+    postMsg('domain:' + (domain || host));
+  }
+
+  // Report subresources cancelled by WebKit's native C++ Content Blocker back to Rust.
+  window.addEventListener('error', function(ev) {
+    const el = ev && ev.target;
+    if (!el || el === window) return;
+    const raw = el.src || el.href;
+    if (typeof raw === 'string' && raw.length > 0 && raw.length <= 2048) {
+      postMsg('url:' + raw);
+    }
+  }, true);
+
+  if (isCaptchaContext) return;
+
+  if (isTopFrame) {
+    const AD_POP_RE = /(?:acscdn\.com|adcash\.|usrpubtrck\.com|popads\.net|popcash\.net|propellerads\.com|onclickalgo\.com|onclickmax\.com|dolohen\.com|monetag\.com|alwingulla\.com|tzegilo\.com|glizauvo\.net|propu\.sh|adsterra\.com|highperformanceformat\.com|effectivegatecpm\.com|profitablegatecpm\.com|hilltopads\.|clickadu\.com|clickadilla\.com|galaksion\.com|exoclick\.com|tsyndicate\.com|magsrv\.com|realsrv\.com|pemsrv\.com|bidgear\.com|doublepimp\.com|s\.shopee\.|shope\.ee|invl\.io|invol\.co|\/afu\.php|\/popunder|\/pop\.php|[?&](?:zoneid|zone_id|clickid|click_id|bannerid)=)/i;
+    const OAUTH_RE = /(?:accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|login\.live\.com|github\.com|facebook\.com|discord\.com|pinterest\.com|challenges\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|auth0\.com|okta\.com|stripe\.com|paypal\.com|\/oauth|\/authorize|response_type=)/i;
+
+    function parseUrlSafe(raw) {
+      if (!raw || typeof raw !== 'string') return null;
+      try { return new URL(raw, location.href); } catch (_) { return null; }
+    }
+    function isSameOriginUrl(parsed) {
+      if (!parsed) return true;
+      return parsed.origin === location.origin || parsed.protocol === 'about:' || parsed.protocol === 'blob:' || parsed.protocol === 'data:';
+    }
+    function pageHasCaptchaChallenge() {
+      try {
+        return Boolean(
+          document.querySelector(
+            '#challenge-form, #turnstile-wrapper, .cf-turnstile, .g-recaptcha, .h-captcha, ' +
+            'iframe[src*="challenges.cloudflare.com"], iframe[src*="/recaptcha/"], iframe[src*="hcaptcha.com"], ' +
+            'iframe[src*="arkoselabs.com"], iframe[src*="captcha-delivery.com"]'
+          )
+        );
+      } catch (_) {
+        return false;
+      }
+    }
+
+    let lastHoverSweepAt = 0;
+
+    function isClickTrapOverlay(el) {
+      if (window.innerWidth < 400 || window.innerHeight < 300) return false;
+      if (pageHasCaptchaChallenge()) return false;
+      if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
+      if (document.readyState === 'loading') return false;
+      const tag = el.tagName;
+      if (tag !== 'A' && tag !== 'DIV' && tag !== 'INS' && tag !== 'IFRAME') return false;
+      if (tag === 'DIV' || tag === 'INS') {
+        const parent = el.parentElement;
+        if (parent !== document.body && parent !== document.documentElement) return false;
+      }
+      if (el.getAttribute && (el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true' || el.getAttribute('role') === 'application')) return false;
+      if (tag !== 'IFRAME' && el.children && el.children.length > 0 && tag !== 'A') return false;
+      if (tag !== 'IFRAME' && el.textContent && el.textContent.trim().length > 0) return false;
+
+      const style = window.getComputedStyle(el);
+      const pos = style.position;
+      if (pos !== 'fixed' && pos !== 'absolute') return false;
+      const z = parseInt(style.zIndex, 10) || 0;
+      if (z < 999) return false;
+      const opacity = parseFloat(style.opacity);
+      const bg = style.backgroundColor || '';
+      const isTransparent = opacity <= 0.05 || bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent';
+      if (!isTransparent) return false;
+
+      const rect = el.getBoundingClientRect();
+      const coversViewport = rect.width >= window.innerWidth * 0.45 && rect.height >= window.innerHeight * 0.45;
+      if (!coversViewport) return false;
+
+      if (tag === 'A') {
+        const href = el.getAttribute('href') || '';
+        const parsed = parseUrlSafe(href);
+        return !href || (parsed && !isSameOriginUrl(parsed) && !OAUTH_RE.test(parsed.href));
+      }
+      if (tag === 'IFRAME') {
+        const src = el.getAttribute('src') || '';
+        const parsed = parseUrlSafe(src);
+        return !src || src === 'about:blank' || (parsed && !isSameOriginUrl(parsed) && AD_POP_RE.test(parsed.href));
+      }
+      return opacity <= 0.05 || z >= 9999;
+    }
+
+    function neutralizeOverlay(el, ev, forwardClick) {
+      const href = (el.getAttribute && (el.getAttribute('href') || el.getAttribute('src'))) || '';
+      const parsed = parseUrlSafe(href);
+      try { el.remove(); } catch (_) {}
+      reportBlock((parsed && parsed.hostname) || host);
+      if (ev) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        if (forwardClick && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+          const under = document.elementFromPoint(ev.clientX, ev.clientY);
+          if (under && under !== document.body && under !== document.documentElement && !isClickTrapOverlay(under)) {
+            try { under.click(); } catch (_) {}
+          }
+        }
+      }
+    }
+
+    function handleInteraction(ev) {
+      if (!ev || ev.isTrusted === false) return;
+      const el = ev.target;
+      if (el && el.nodeType === 1) {
+        try {
+          if (isClickTrapOverlay(el)) {
+            neutralizeOverlay(el, ev, ev.type === 'click');
+          }
+        } catch (_) {}
+      }
+    }
+
+    window.addEventListener('pointermove', function(ev) {
+      if (document.readyState === 'loading') return;
+      const now = Date.now();
+      if (now - lastHoverSweepAt < 500) return;
+      lastHoverSweepAt = now;
+      const el = ev && ev.target;
+      if (el && el.nodeType === 1) {
+        try {
+          if (isClickTrapOverlay(el)) neutralizeOverlay(el, null, false);
+        } catch (_) {}
+      }
+    }, { passive: true, capture: true });
+    window.addEventListener('pointerdown', handleInteraction, true);
+    window.addEventListener('click', handleInteraction, true);
+  }
+
+  if (isYouTube) {
+    document.addEventListener('__nimble_shields_yt_block', function() {
+      reportBlock('youtube.com');
+    });
+
+    let adActive = false;
+    let savedMuted = false;
+    let lastHandledAdSig = '';
+    let observedPlayer = null;
+    let attachRetries = 0;
+
+    const handlePlayerClass = () => {
+      const player = observedPlayer && observedPlayer.isConnected
+        ? observedPlayer
+        : document.querySelector('.html5-video-player');
+      if (!player) return;
+      const video = player.querySelector('video');
+      const showingAd = player.classList.contains('ad-showing');
+
+      if (!showingAd) {
+        if (adActive) {
+          adActive = false;
+          lastHandledAdSig = '';
+          if (video) {
+            try { video.muted = savedMuted; } catch (_) {}
+          }
+        }
+        return;
+      }
+
+      if (!adActive) {
+        adActive = true;
+        savedMuted = video ? Boolean(video.muted) : false;
+        reportBlock('youtube.com');
+      }
+
+      const skip = player.querySelector(
+        '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern'
+      );
+      if (skip && skip.offsetParent !== null) {
+        try { skip.click(); } catch (_) {}
+      }
+
+      if (video) {
+        try { video.muted = true; } catch (_) {}
+        if (
+          Number.isFinite(video.duration) &&
+          video.duration > 0.25 &&
+          video.readyState >= 2
+        ) {
+          const adSig = `${video.currentSrc || ''}|${video.duration.toFixed(2)}`;
+          if (adSig !== lastHandledAdSig && video.currentTime < video.duration - 0.25) {
+            lastHandledAdSig = adSig;
+            try { video.currentTime = Math.max(0, video.duration - 0.05); } catch (_) {}
+          }
+        }
+      }
+    };
+
+    const playerObserver = new MutationObserver(handlePlayerClass);
+    const attachPlayerObserver = () => {
+      const player = document.querySelector('.html5-video-player');
+      if (!player) {
+        if (attachRetries < 25) {
+          attachRetries += 1;
+          window.setTimeout(attachPlayerObserver, 400);
+        }
+        return;
+      }
+      attachRetries = 0;
+      if (observedPlayer !== player) {
+        playerObserver.disconnect();
+        observedPlayer = player;
+        playerObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
+      }
+      handlePlayerClass();
+    };
+
+    window.addEventListener('yt-navigate-finish', () => {
+      attachRetries = 0;
+      attachPlayerObserver();
+    });
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', attachPlayerObserver, { once: true });
+    } else {
+      attachPlayerObserver();
+    }
+  }
+
+  if (isPinterest) {
+    let sweepTimer = 0;
+    let lastScrollAt = 0;
+    const hidePromoted = () => {
+      sweepTimer = 0;
+      if (Date.now() - lastScrollAt < 240) {
+        sweepTimer = window.setTimeout(hidePromoted, 260);
+        return;
+      }
+      const badges = document.querySelectorAll('[data-test-id="promoted-badge"], [data-test-id="pin-promoted"]');
+      for (const el of badges) {
+        const card = el.closest('[data-test-id="pin"], [role="listitem"]') || el;
+        if (card.dataset && card.dataset.nimblePromotedHidden === '1') continue;
+        if (card.dataset) card.dataset.nimblePromotedHidden = '1';
+        card.style.visibility = 'hidden';
+        card.style.pointerEvents = 'none';
+        reportBlock('ads.pinterest.com');
+      }
+    };
+    const scheduleSweep = () => {
+      if (sweepTimer) return;
+      sweepTimer = window.setTimeout(hidePromoted, 250);
+    };
+    window.addEventListener('scroll', () => { lastScrollAt = Date.now(); }, { passive: true, capture: true });
+    const observer = new MutationObserver(scheduleSweep);
+    const startObserver = () => {
+      if (document.body) {
+        observer.observe(document.body, { childList: true, subtree: true });
+        scheduleSweep();
+      }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+    } else {
+      startObserver();
+    }
+  }
+})();"#;
+
+/// Narrow YouTube-only main-world scriptlet on Linux (`allow_list` restricted strictly to
+/// `youtube.com` / `*.youtube.com` top frames) to prune `ytInitialPlayerResponse` and
+/// `/youtubei/v1/player` ad payloads without ever touching any other site or CAPTCHA frame.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const YOUTUBE_ADBLOCK_MAIN_WORLD_JS: &str = r#"(function() {
+  const host = (location.hostname || '').toLowerCase();
+  if (host !== 'youtube.com' && !host.endsWith('.youtube.com')) return;
+  const mark = Symbol.for('nimble.yt.adprune');
+  if (window[mark]) return;
+  window[mark] = true;
+
+  const notifyBlock = () => {
+    try { document.dispatchEvent(new Event('__nimble_shields_yt_block')); } catch (_) {}
+  };
+  const pruneAdKeys = (obj) => {
+    if (!obj || typeof obj !== 'object') return false;
+    let removed = false;
+    for (const key of ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams']) {
+      if (key in obj) {
+        delete obj[key];
+        removed = true;
+      }
+    }
+    return removed;
+  };
+
+  let initialResp;
+  try {
+    Object.defineProperty(window, 'ytInitialPlayerResponse', {
+      configurable: true,
+      get() { return initialResp; },
+      set(val) {
+        if (pruneAdKeys(val)) notifyBlock();
+        initialResp = val;
+      }
+    });
+  } catch (_) {}
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const resPromise = origFetch.apply(this, arguments);
+      if (url.includes('/youtubei/v1/player')) {
+        return resPromise.then((res) => {
+          try {
+            if (!res || !res.ok) return res;
+            const cloned = res.clone();
+            return cloned.json().then((data) => {
+              if (!pruneAdKeys(data)) return res;
+              notifyBlock();
+              const headers = new Headers(res.headers);
+              headers.delete('content-encoding');
+              headers.delete('content-length');
+              const patched = new Response(JSON.stringify(data), {
+                status: res.status,
+                statusText: res.statusText,
+                headers,
+              });
+              try {
+                Object.defineProperty(patched, 'url', { value: res.url });
+              } catch (_) {}
+              return patched;
+            }).catch(() => res);
+          } catch (_) {
+            return res;
+          }
+        });
+      }
+      return resPromise;
+    };
+  }
+})();"#;
+
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
@@ -2136,7 +2597,8 @@ pub mod linux {
         custom: Option<ContentFilter>,
         custom_domains: HashSet<String>,
         custom_source: String,
-        cosmetic_script: UserScript,
+        isolated_script: UserScript,
+        youtube_main_script: UserScript,
     }
 
     thread_local! {
@@ -2160,11 +2622,19 @@ pub mod linux {
                 None
             };
 
-            let cosmetic_script = UserScript::new(
-                COSMETIC_AND_VIDEO_ADBLOCK_JS,
+            let isolated_script = UserScript::for_world(
+                LINUX_SHIELDS_ISOLATED_JS,
                 UserContentInjectedFrames::AllFrames,
                 UserScriptInjectionTime::Start,
+                crate::NIMBLE_INTERNAL_WORLD,
+                &["https://*/*", "http://*/*"],
                 &[],
+            );
+            let youtube_main_script = UserScript::new(
+                YOUTUBE_ADBLOCK_MAIN_WORLD_JS,
+                UserContentInjectedFrames::TopFrame,
+                UserScriptInjectionTime::Start,
+                &["https://youtube.com/*", "https://*.youtube.com/*"],
                 &[],
             );
 
@@ -2179,7 +2649,8 @@ pub mod linux {
                 custom,
                 custom_domains: compiled_custom.blocked_domains,
                 custom_source: custom_rules.to_string(),
-                cosmetic_script,
+                isolated_script,
+                youtube_main_script,
             })
         }
 
@@ -2290,7 +2761,8 @@ pub mod linux {
                     if let Some(ref custom) = self.custom {
                         add_filter_to_manager(manager, custom);
                     }
-                    manager.add_script(&self.cosmetic_script);
+                    manager.add_script(&self.isolated_script);
+                    manager.add_script(&self.youtube_main_script);
                 }
                 BlockingLevel::Strict => {
                     add_filter_to_manager(manager, &self.standard);
@@ -2300,7 +2772,8 @@ pub mod linux {
                     if let Some(ref custom) = self.custom {
                         add_filter_to_manager(manager, custom);
                     }
-                    manager.add_script(&self.cosmetic_script);
+                    manager.add_script(&self.isolated_script);
+                    manager.add_script(&self.youtube_main_script);
                 }
             }
 
@@ -2866,5 +3339,141 @@ youtube.com##.promo-slot
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn captcha_challenge_origins_are_exempted_from_blocking_popups_and_3p_cookie_rules() {
+        let mut custom = HashSet::new();
+        custom.insert("challenges.cloudflare.com".to_string());
+        let strict_cfg = SiteShieldsConfig {
+            level: BlockingLevel::Strict,
+            ..SiteShieldsConfig::default()
+        };
+
+        for url in [
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/",
+            "https://example.com/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1",
+            "https://www.google.com/recaptcha/api2/anchor?k=abc",
+            "https://www.recaptcha.net/recaptcha/api2/bframe?k=abc",
+            "https://newassets.hcaptcha.com/captcha/v1/static/hcaptcha.html",
+            "https://client-api.arkoselabs.com/fc/gc/",
+            "https://geo.captcha-delivery.com/captcha/",
+            "https://0123.edge.sdk.awswaf.com/challenge",
+        ] {
+            assert!(
+                is_captcha_or_challenge_url(url),
+                "expected CAPTCHA recognition for {url}"
+            );
+            assert!(
+                is_oauth_or_identity_url(url),
+                "expected popup/redirect exemption for {url}"
+            );
+            assert!(
+                matched_blocked_domain_for_page(
+                    url,
+                    Some("example.com"),
+                    BlockingLevel::Strict,
+                    &custom
+                )
+                .is_none(),
+                "CAPTCHA URL must never be blocked: {url}"
+            );
+            assert!(
+                should_block_popup_request(
+                    url,
+                    Some("https://example.com/"),
+                    false,
+                    false,
+                    &strict_cfg,
+                    &custom,
+                )
+                .is_none(),
+                "CAPTCHA popup must never be blocked: {url}"
+            );
+        }
+
+        assert!(!is_captcha_or_challenge_url("https://example.com/login"));
+        assert!(!is_captcha_or_challenge_url(
+            "https://www.google.com/search?q=captcha"
+        ));
+
+        let cookie_rules: Vec<serde_json::Value> =
+            serde_json::from_slice(&block_3p_cookies_filter_json())
+                .expect("valid 3p cookie filter json");
+        assert!(cookie_rules.len() > 2);
+        assert_eq!(cookie_rules[0]["action"]["type"], "block-cookies");
+        assert!(cookie_rules.iter().skip(1).any(|r| {
+            r["action"]["type"] == "ignore-previous-rules"
+                && r["trigger"]["url-filter"]
+                    .as_str()
+                    .is_some_and(|u| u.contains("challenges\\.cloudflare\\.com"))
+        }));
+        assert!(cookie_rules.iter().skip(1).any(|r| {
+            r["action"]["type"] == "ignore-previous-rules"
+                && r["trigger"]["url-filter"]
+                    .as_str()
+                    .is_some_and(|u| u.contains("hcaptcha\\.com"))
+        }));
+        assert!(cookie_rules.iter().skip(1).any(|r| {
+            r["action"]["type"] == "ignore-previous-rules"
+                && r["trigger"]["url-filter"]
+                    .as_str()
+                    .is_some_and(|u| u.contains("google\\.com/recaptcha/"))
+        }));
+
+        // Both isolated Linux scriptlet and Windows scriptlet must guard CAPTCHA pages.
+        assert!(LINUX_SHIELDS_ISOLATED_JS.contains("challenges\\.cloudflare\\.com"));
+        assert!(LINUX_SHIELDS_ISOLATED_JS.contains("pageHasCaptchaChallenge"));
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("challenges\\.cloudflare\\.com"));
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("if (!isTopFrame) return;"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = temp_dir("priv");
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = dir.join("shields.json");
+        let stale_tmp = path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let mut store = ShieldsStore::default();
+        store.update_site(
+            "example.org",
+            SiteShieldsPatch {
+                level: Some(BlockingLevel::Strict),
+                ..Default::default()
+            },
+        );
+        store.save_to_path(&path).expect("save private shields");
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let reloaded = ShieldsStore::load_from_path(&path);
+        assert_eq!(
+            reloaded.effective_for_host(Some("example.org")).level,
+            BlockingLevel::Strict
+        );
+
+        let symlink_dest = dir.join("symlink-shields.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(store.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,12 +1,14 @@
 use std::{
     fs,
     net::IpAddr,
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::security::{sanitize_title_for_persistence, sanitize_url_for_persistence};
 
 const PINNED_PROJECTS_VERSION: u32 = 1;
 const MAX_PINNED_PROJECTS: usize = 12;
@@ -91,7 +93,15 @@ pub fn normalize_local_project_url(raw: &str) -> Result<Url, String> {
         );
     }
 
-    Ok(parsed)
+    Ok(sanitize_url_for_persistence(&parsed))
+}
+
+fn clean_project_label(raw_label: Option<&str>, sanitized_url: &Url) -> String {
+    let fallback = default_project_label(sanitized_url);
+    let Some(raw) = raw_label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    sanitize_title_for_persistence(raw, sanitized_url, &fallback, 48)
 }
 
 pub fn default_project_label(url: &Url) -> String {
@@ -139,12 +149,7 @@ impl PinnedProjectStore {
                 continue;
             }
             item.url = canonical;
-            let trimmed_label: String = item.label.trim().chars().take(48).collect();
-            item.label = if trimmed_label.is_empty() {
-                default_project_label(&url)
-            } else {
-                trimmed_label
-            };
+            item.label = clean_project_label(Some(&item.label), &url);
             projects.push(item);
             if projects.len() >= MAX_PINNED_PROJECTS {
                 break;
@@ -158,21 +163,36 @@ impl PinnedProjectStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create pinned projects directory: {err}"))?;
+        let mut sanitized_projects = Vec::with_capacity(self.projects.len());
+        for item in &self.projects {
+            let Ok(url) = normalize_local_project_url(&item.url) else {
+                continue;
+            };
+            let canonical = url.to_string();
+            if sanitized_projects
+                .iter()
+                .any(|p: &PinnedProject| p.url == canonical)
+            {
+                continue;
+            }
+            sanitized_projects.push(PinnedProject {
+                id: item.id,
+                label: clean_project_label(Some(&item.label), &url),
+                url: canonical,
+                pinned_at_ms: item.pinned_at_ms,
+            });
+            if sanitized_projects.len() >= MAX_PINNED_PROJECTS {
+                break;
+            }
         }
         let payload = PersistedPinnedProjects {
             version: PINNED_PROJECTS_VERSION,
             next_id: self.next_id,
-            projects: self.projects.clone(),
+            projects: sanitized_projects,
         };
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|err| format!("failed to serialize pinned projects: {err}"))?;
-        let tmp_path: PathBuf = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)
-            .map_err(|err| format!("failed to write pinned projects temp file: {err}"))?;
-        fs::rename(&tmp_path, path)
+        crate::platform::paths::write_private_file_atomic(path, json.as_bytes())
             .map_err(|err| format!("failed to persist pinned projects file: {err}"))?;
         Ok(())
     }
@@ -192,10 +212,7 @@ impl PinnedProjectStore {
     ) -> Result<PinnedProject, String> {
         let parsed = normalize_local_project_url(raw_url)?;
         let canonical = parsed.to_string();
-        let label = custom_label
-            .map(|s| s.trim().chars().take(48).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_project_label(&parsed));
+        let label = clean_project_label(custom_label, &parsed);
 
         if let Some(existing) = self.projects.iter_mut().find(|p| p.url == canonical) {
             existing.label = label;
@@ -306,5 +323,159 @@ mod tests {
         assert_eq!(loaded.list().len(), 1);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sanitizes_userinfo_and_tokens_on_pinned_projects_while_keeping_safe_queries_and_anchors() {
+        let mut store = PinnedProjectStore::default();
+        let p1 = store
+            .pin(
+                "http://admin:fakeDevPass@localhost:5173/dashboard?env=dev&access_token=fake_tok_123&sort=asc#panel-1",
+                Some("http://admin:fakeDevPass@localhost:5173/?token=fake_label_tok"),
+            )
+            .expect("pin credentialed local project");
+        assert_eq!(
+            p1.url,
+            "http://localhost:5173/dashboard?env=dev&sort=asc#panel-1"
+        );
+        assert_eq!(p1.label, "http://localhost:5173/");
+
+        let p2 = store
+            .pin(
+                "https://127.0.0.1:8443/oauth/callback?code=fake_oauth_code_123&state=fake_st&tab=metrics#access_token=fake_frag_tok&token_type=bearer",
+                Some("Local Metrics"),
+            )
+            .expect("pin oauth callback local project");
+        assert_eq!(p2.url, "https://127.0.0.1:8443/oauth/callback?tab=metrics");
+        assert_eq!(p2.label, "Local Metrics");
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("nimble-pinned-projects-sec-{stamp}.json"));
+        store.save_to_path(&path).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        for secret in [
+            "fakeDevPass",
+            "fake_tok_123",
+            "fake_label_tok",
+            "fake_oauth_code_123",
+            "fake_st",
+            "fake_frag_tok",
+        ] {
+            assert!(
+                !raw.contains(secret),
+                "pinned projects file must not contain secret `{secret}`"
+            );
+        }
+
+        let loaded = PinnedProjectStore::load_from_path(&path);
+        assert_eq!(loaded.list().len(), 2);
+        assert_eq!(
+            loaded.list()[0].url,
+            "http://localhost:5173/dashboard?env=dev&sort=asc#panel-1"
+        );
+        assert_eq!(
+            loaded.list()[1].url,
+            "https://127.0.0.1:8443/oauth/callback?tab=metrics"
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loading_legacy_pinned_projects_scrubs_secrets_without_deleting_entries() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("nimble-pinned-projects-legacy-{stamp}.json"));
+        fs::write(
+            &path,
+            r#"{
+              "version": 1,
+              "nextId": 3,
+              "projects": [
+                {
+                  "id": 1,
+                  "label": "Dev API",
+                  "url": "http://dev:legacySecret@localhost:3000/docs?api_key=legacy_key_99&page=2#auth",
+                  "pinnedAtMs": 1000
+                },
+                {
+                  "id": 2,
+                  "label": "Storybook",
+                  "url": "http://127.0.0.1:6006/?path=/story/button#canvas",
+                  "pinnedAtMs": 2000
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = PinnedProjectStore::load_from_path(&path);
+        assert_eq!(loaded.list().len(), 2);
+        assert_eq!(
+            loaded.list()[0].url,
+            "http://localhost:3000/docs?page=2#auth"
+        );
+        assert_eq!(loaded.list()[0].label, "Dev API");
+        assert_eq!(
+            loaded.list()[1].url,
+            "http://127.0.0.1:6006/?path=/story/button#canvas"
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("nimble-pinned-priv-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = dir.join("pinned_projects.json");
+        let stale_tmp = path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let mut store = PinnedProjectStore::default();
+        store.pin("localhost:5173", Some("Vite App")).unwrap();
+        store
+            .save_to_path(&path)
+            .expect("save private pinned projects");
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let loaded = PinnedProjectStore::load_from_path(&path);
+        assert_eq!(loaded.list().len(), 1);
+        assert_eq!(loaded.list()[0].label, "Vite App");
+
+        let symlink_dest = dir.join("symlink-pinned.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(store.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -129,6 +129,46 @@ export function isValidHex(val: string): boolean {
   return /^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/.test(val.trim());
 }
 
+/**
+ * Returns true iff `val` is a safe base64-encoded raster image data URL (PNG, JPEG, WebP, GIF)
+ * with no SVG/XML payload and no CSS breakout characters.
+ */
+export function isSafeRasterImageDataUrl(val: string): boolean {
+  return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(val.trim());
+}
+
+/**
+ * Validates a BetterMarks CSS background value (for page or category cards) against CSS
+ * breakout characters, executable `data:image/svg+xml` payloads, and remote `http(s)://`
+ * tracking URLs.
+ */
+export function isSafeBetterMarksBackgroundValue(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 20 * 1024 * 1024) return false;
+  if (trimmed === NIMBLE_AUTO_BG) return true;
+  if (isValidHex(trimmed)) return true;
+  if (isSafeRasterImageDataUrl(trimmed)) return true;
+  // Hydrated page background: `url('data:image/jpeg;base64,...') center/cover no-repeat`
+  const cssDataUrlMatch = trimmed.match(
+    /^url\('([^']+)'\)(?:\s+center\/cover\s+no-repeat)?$/,
+  );
+  if (cssDataUrlMatch && isSafeRasterImageDataUrl(cssDataUrlMatch[1])) {
+    return true;
+  }
+  // Safe color / gradient values (no quotes, backslashes, semicolons, braces, newlines, or url()).
+  if (/[;{}\\"'\r\n]/.test(trimmed) || /\burl\s*\(/i.test(trimmed)) {
+    return false;
+  }
+  if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i.test(trimmed)) {
+    return true;
+  }
+  if (/^(?:linear|radial)-gradient\([A-Za-z0-9#%,.\s()-]+\)$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 export function normalizeHex(val: string): string {
   const trimmed = val.trim();
   return trimmed.startsWith("#") ? trimmed : `#${trimmed}`;

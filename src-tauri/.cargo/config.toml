@@ -1,0 +1,7 @@
+# Windows MSVC Control Flow Guard (CFG) compiler instrumentation.
+# Paired with /DYNAMICBASE, /HIGHENTROPYVA, /NXCOMPAT, and /GUARD:CF in build.rs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard=yes"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard=yes"]

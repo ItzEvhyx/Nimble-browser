@@ -4,6 +4,10 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Scrub URLs, tokens, cookies, and credential data from any unexpected panic output
+    // before Tauri, native engines, or standalone uninstall helpers execute.
+    nimble_lib::diagnostics::install_redacting_panic_hook();
+
     let args: Vec<String> = std::env::args().collect();
 
     // Handle standalone `--uninstall` (invoked by Windows Control Panel / Settings -> Installed apps)
@@ -12,27 +16,12 @@ fn main() -> ExitCode {
         return ExitCode::from(nimble_lib::run_standalone_uninstall(&args[1..]));
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        // Configure WebView2's shared Chromium environment before Tauri initializes any WebView:
-        // cap renderer process sprawl by host RAM (mirroring Linux's bounded WebProcess pool)
-        // while keeping BackForwardCache enabled for instant history navigation.
-        // SAFETY: Called at process start before any threads are spawned.
-        if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
-            let total_ram_mib =
-                nimble_lib::task_manager::read_system_total_memory_bytes() / (1024 * 1024);
-            let effective_mib = if total_ram_mib > 0 {
-                total_ram_mib
-            } else {
-                8 * 1024
-            };
-            unsafe {
-                std::env::set_var(
-                    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                    nimble_lib::platform::default_windows_webview2_browser_args(effective_mib),
-                );
-            }
-        }
+    // Harden runtime process environment before any threads or native WebView engines start
+    // (strips sandbox-disable and remote-inspector variables on Linux/macOS and locks
+    // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS on Windows in release builds).
+    // SAFETY: Called at process start before any threads are spawned.
+    unsafe {
+        nimble_lib::sandbox::harden_process_environment_at_startup(!cfg!(debug_assertions));
     }
 
     #[cfg(target_os = "macos")]

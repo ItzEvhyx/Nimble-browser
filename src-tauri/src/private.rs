@@ -7,6 +7,8 @@ pub(super) struct PrivateSession {
     pub downloads: DownloadStore,
     pub wallpapers: WallpaperStore,
     pub site_permissions: SitePermissionsStore,
+    #[cfg(target_os = "linux")]
+    pdf_cache: Option<tempfile::TempDir>,
 }
 
 impl PrivateSession {
@@ -19,8 +21,28 @@ impl PrivateSession {
             downloads: DownloadStore::default(),
             wallpapers: WallpaperStore::with_defaults(PathBuf::new()),
             site_permissions: SitePermissionsStore::default(),
+            #[cfg(target_os = "linux")]
+            pdf_cache: None,
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pdf_cache_dir(&mut self) -> std::io::Result<PathBuf> {
+        if self.pdf_cache.is_none() {
+            self.pdf_cache = Some(create_ephemeral_pdf_cache_dir()?);
+        }
+        Ok(self.pdf_cache.as_ref().unwrap().path().to_path_buf())
+    }
+}
+
+/// The private session owns the only cleanup handle. Never reopen a directory by ID.
+#[cfg(target_os = "linux")]
+pub fn create_ephemeral_pdf_cache_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix("nimble-private-pdf-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
 }
 
 #[cfg(target_os = "linux")]
@@ -42,7 +64,7 @@ fn apply_cookie_policy(context: &webkit2gtk::WebContext, blocked: bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn create_context(block_third_party_cookies: bool) -> webkit2gtk::WebContext {
+pub(crate) fn create_context(block_third_party_cookies: bool) -> webkit2gtk::WebContext {
     use webkit2gtk::{CacheModel, WebContextExt, WebsiteDataManager, WebsiteDataManagerExt};
 
     let data = WebsiteDataManager::new_ephemeral();
@@ -53,6 +75,7 @@ fn create_context(block_third_party_cookies: bool) -> webkit2gtk::WebContext {
         .website_data_manager(&data)
         .memory_pressure_settings(&mps)
         .build();
+    crate::sandbox::configure_linux_web_context(&context);
     crate::attach_procname_web_extension(&context);
     context.set_cache_model(CacheModel::DocumentBrowser);
     apply_cookie_policy(&context, block_third_party_cookies);
@@ -158,6 +181,16 @@ pub(super) fn set_cookie_policy(
 mod tests {
     use super::*;
     use webkit2gtk::{CookieAcceptPolicy, CookieManagerExt, WebContextExt, WebsiteDataManagerExt};
+
+    #[test]
+    fn pdf_cache_lives_only_as_long_as_its_session() {
+        let mut session = PrivateSession::new(3, UserPreferences::default());
+        let dir = session.pdf_cache_dir().unwrap();
+        assert_eq!(session.pdf_cache_dir().unwrap(), dir);
+        fs::write(dir.join("preview.pdf"), b"%PDF").unwrap();
+        drop(session);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn private_cookie_switch_sets_webkits_accept_policy() {

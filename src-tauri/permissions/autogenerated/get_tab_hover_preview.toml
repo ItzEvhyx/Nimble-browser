@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-tab-hover-preview"
+description = "Enables the get_tab_hover_preview command without any pre-configured scope."
+commands.allow = ["get_tab_hover_preview"]
+
+[[permission]]
+identifier = "deny-get-tab-hover-preview"
+description = "Denies the get_tab_hover_preview command without any pre-configured scope."
+commands.deny = ["get_tab_hover_preview"]

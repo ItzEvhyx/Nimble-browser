@@ -19,6 +19,34 @@ shell?.addEventListener("pointerdown", (ev) => {
   void getCurrentWindow().startDragging().catch(() => {});
 });
 
+const SAFE_ERROR_NAME_RE = /^(?:[A-Z][A-Za-z]{0,24})?(?:Error|Exception)$/;
+const SAFE_ERROR_CODE_RE = /^(?:E[A-Z]{2,15}|ERR_[A-Z0-9_]{1,20})$/;
+
+function summarizeDiagnosticError(err: unknown): string {
+  if (err === null) return "null_error";
+  if (err === undefined) return "unknown_error";
+  if (typeof err === "string") return "ipc_or_string_error";
+  if (typeof err === "number" && Number.isInteger(err) && Math.abs(err) < 100_000) {
+    return `code=${err}`;
+  }
+  if (typeof err !== "object") return `${typeof err}_error`;
+  const record = err as { name?: unknown; code?: unknown };
+  const parts: string[] = [];
+  if (typeof record.name === "string" && SAFE_ERROR_NAME_RE.test(record.name)) {
+    parts.push(record.name);
+  }
+  if (
+    typeof record.code === "number" &&
+    Number.isInteger(record.code) &&
+    Math.abs(record.code) < 100_000
+  ) {
+    parts.push(`code=${record.code}`);
+  } else if (typeof record.code === "string" && SAFE_ERROR_CODE_RE.test(record.code)) {
+    parts.push(`code=${record.code}`);
+  }
+  return parts.length > 0 ? parts.join(", ") : "object_error";
+}
+
 async function handleContinue(): Promise<void> {
   if (busy) return;
   busy = true;
@@ -28,7 +56,7 @@ async function handleContinue(): Promise<void> {
   try {
     await invoke("complete_onboarding");
   } catch (err) {
-    console.error("Failed to complete onboarding:", err);
+    console.error(`[Nimble] complete_onboarding failed (${summarizeDiagnosticError(err)})`);
     busy = false;
     if (continueBtn) {
       continueBtn.disabled = false;

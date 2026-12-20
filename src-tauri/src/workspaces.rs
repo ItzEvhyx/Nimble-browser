@@ -2,9 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use url::Url;
 
-use crate::security::is_allowed_content_navigation;
 use crate::session::{PersistedSession, PersistedTab};
 
 pub const WORKSPACE_SESSION_VERSION: u32 = 2;
@@ -154,25 +152,14 @@ impl Default for WorkspaceStore {
 fn sanitize_persisted_tabs(raw: Vec<PersistedTab>) -> Vec<PersistedTab> {
     raw.into_iter()
         .take(MAX_TABS_PER_WORKSPACE)
-        .map(|mut tab| {
+        .map(|tab| {
+            let mut tab = tab.sanitized();
             tab.title = tab.title.trim().chars().take(180).collect();
             if tab.title.is_empty() {
                 tab.title = "New tab".to_string();
             }
-            tab.favicon_data_url = tab
-                .favicon_data_url
-                .filter(|s| s.starts_with("data:image/png;base64,") && s.len() <= 32 * 1024);
             match tab.page_kind.as_str() {
                 "web" => {
-                    let valid = Url::parse(&tab.url)
-                        .ok()
-                        .is_some_and(|u| is_allowed_content_navigation(&u));
-                    if !valid {
-                        tab.page_kind = "new-tab".to_string();
-                        tab.url.clear();
-                        tab.title = "New tab".to_string();
-                        tab.favicon_data_url = None;
-                    }
                     tab.pdf_path = None;
                 }
                 "downloads" => {
@@ -282,15 +269,27 @@ impl WorkspaceStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create session directory: {err}"))?;
+        let mut sanitized = self.clone();
+        for ws in &mut sanitized.workspaces {
+            ws.tabs = sanitize_persisted_tabs(std::mem::take(&mut ws.tabs));
+            if ws.tabs.is_empty() {
+                ws.tabs.push(PersistedTab::new_tab());
+            }
+            ws.active_index = ws.active_index.min(ws.tabs.len() - 1);
         }
-        let json = serde_json::to_string_pretty(self)
+        sanitized.disposable_tabs =
+            sanitize_persisted_tabs(std::mem::take(&mut sanitized.disposable_tabs));
+        if !sanitized.disposable_tabs.is_empty() {
+            sanitized.disposable_active_index = sanitized
+                .disposable_active_index
+                .min(sanitized.disposable_tabs.len() - 1);
+        } else {
+            sanitized.disposable_active_index = 0;
+        }
+        let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|err| format!("failed to serialize workspace session: {err}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|err| format!("failed to write session temp file: {err}"))?;
-        fs::rename(&tmp, path).map_err(|err| format!("failed to commit session file: {err}"))?;
+        crate::platform::paths::write_private_file_atomic(path, json.as_bytes())
+            .map_err(|err| format!("failed to commit session file: {err}"))?;
         Ok(())
     }
 
@@ -338,10 +337,11 @@ impl WorkspaceStore {
 
     /// Updates the currently active workspace (or disposable session) with the live tab list.
     pub fn sync_live_tabs(&mut self, tabs: Vec<PersistedTab>, active_index: usize) {
-        let clamped = if tabs.is_empty() {
+        let sanitized = sanitize_persisted_tabs(tabs);
+        let clamped = if sanitized.is_empty() {
             vec![PersistedTab::new_tab()]
         } else {
-            tabs.into_iter().take(MAX_TABS_PER_WORKSPACE).collect()
+            sanitized
         };
         let idx = active_index.min(clamped.len() - 1);
 
@@ -610,5 +610,114 @@ mod tests {
         assert_eq!(ws.name, "Research");
         assert_eq!(ws.icon, "reading");
         assert_eq!(ws.tabs.len(), 2);
+    }
+
+    #[test]
+    fn workspace_sync_save_and_load_scrub_sensitive_urls_and_fallback_titles() {
+        let mut store = WorkspaceStore::default();
+        let raw_url = "https://carol:fakePass3@portal.example.test/auth?access_token=fake_ws_tok&tab=billing#id_token=fake_ws_id&state=fake_ws_state";
+        let legit_url = "https://docs.example.test/api?v=2#overview";
+
+        store.sync_live_tabs(
+            vec![web_tab(raw_url, raw_url), web_tab("API Docs", legit_url)],
+            0,
+        );
+        let active = store.active_session();
+        assert_eq!(
+            active.tabs[0].url,
+            "https://portal.example.test/auth?tab=billing"
+        );
+        assert_eq!(
+            active.tabs[0].title,
+            "https://portal.example.test/auth?tab=billing"
+        );
+        assert_eq!(active.tabs[1].url, legit_url);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("nimble-ws-sanitize-{stamp}.json"));
+        store.save_to_path(&path).expect("save sanitized workspace");
+
+        let serialized = fs::read_to_string(&path).expect("read workspace json");
+        for secret in [
+            "carol",
+            "fakePass3",
+            "fake_ws_tok",
+            "fake_ws_id",
+            "fake_ws_state",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "serialized workspace json must not contain `{secret}`"
+            );
+        }
+
+        // Legacy unsanitized workspace JSON on disk is scrubbed on load.
+        let legacy = serialized.replace(
+            "https://portal.example.test/auth?tab=billing",
+            "https://dave:legacyWsPass@portal.example.test/auth?tab=billing&token=legacy_ws_tok",
+        );
+        fs::write(&path, legacy).expect("write legacy workspace json");
+        let loaded = WorkspaceStore::load_from_path(&path).expect("load sanitized workspace");
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            loaded.active_session().tabs[0].url,
+            "https://portal.example.test/auth?tab=billing"
+        );
+        assert_eq!(
+            loaded.active_session().tabs[0].title,
+            "https://portal.example.test/auth?tab=billing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("nimble-ws-priv-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = dir.join("session.json");
+        let stale_tmp = path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let mut store = WorkspaceStore::default();
+        store.sync_live_tabs(vec![web_tab("Docs", "https://docs.example.test/")], 0);
+        store.save_to_path(&path).expect("save private workspace");
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let loaded = WorkspaceStore::load_from_path(&path).expect("reload workspace");
+        assert_eq!(
+            loaded.active_session().tabs[0].url,
+            "https://docs.example.test/"
+        );
+
+        let symlink_dest = dir.join("symlink-session.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(store.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

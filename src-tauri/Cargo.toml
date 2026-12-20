@@ -1,6 +1,6 @@
 [package]
 name = "nimble"
-version = "1.0.9"
+version = "1.1.0"
 description = "Nimble personal desktop browser"
 authors = ["Yhvhan"]
 edition = "2024"
@@ -15,40 +15,45 @@ name = "nimble_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "=2.8.0", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["unstable", "devtools"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-single-instance = "2"
-tauri-plugin-updater = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-url = "2"
-base64 = "0.23"
-image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
-qrcode = { version = "0.15", default-features = false }
-sha2 = "0.11"
-aes-gcm = "0.10"
-arboard = { version = "3", default-features = false, features = ["image-data"] }
-getrandom = "0.3"
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+tauri = { version = "=2.13.0", features = ["unstable", "devtools"] }
+tauri-plugin-dialog = "=2.9.0"
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-updater = "=2.14.1"
+minisign-verify = "=0.3.2"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "stream", "system-proxy"] }
+semver = "=1.0.28"
+tokio = { version = "=1.54.1", features = ["sync", "time"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+url = "=2.5.9"
+base64 = "=0.23.1"
+image = { version = "=0.25.10", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
+qrcode = { version = "=0.15.0", default-features = false }
+sha2 = "=0.11.3"
+aes-gcm = "=0.10.3"
+arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }
+getrandom = "=0.3.4"
+keyring = { version = "=3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+sysinfo = { version = "=0.33.1", default-features = false, features = ["system"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gdk = "0.19"
-gio = "0.22"
-glib = "0.22"
-gtk = "0.19"
-soup = { package = "soup3", version = "0.9" }
-webkit2gtk = { version = "3.1", features = ["v2_40"] }
+tempfile = "=3.27.0"
+gdk = "=0.19.0"
+gio = "=0.22.11"
+glib = "=0.22.11"
+gtk = "=0.19.0"
+soup = { package = "soup3", version = "=0.9.0" }
+webkit2gtk = { version = "=3.1.0", features = ["v2_40"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-webview2-com = "0.39"
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
     "Data_Pdf",
     "Foundation",
     "Storage",
@@ -61,30 +66,37 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_System_Registry",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-objc2 = "0.6"
-objc2-foundation = { version = "0.3.2", default-features = false, features = [
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "std",
     "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSError",
     "NSObject",
+    "NSValue",
     "NSString",
     "NSURL",
     "NSURLRequest",
 ] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
     "std",
     "CALayer",
 ] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "std",
     "NSApplication",
+    "NSBitmapImageRep",
+    "NSImage",
+    "NSImageRep",
     "NSEvent",
     "NSGraphics",
     "NSResponder",
@@ -92,7 +104,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSWindow",
     "objc2-quartz-core",
 ] }
-objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = [
     "std",
     "block2",
     "objc2-app-kit",
@@ -101,6 +113,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "WKScriptMessage",
     "WKScriptMessageHandler",
     "WKSecurityOrigin",
+    "WKSnapshotConfiguration",
     "WKUIDelegate",
     "WKUserContentController",
     "WKWebView",
@@ -109,6 +122,10 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[dev-dependencies]
+ring = "=0.17.14"
+tauri = { version = "=2.13.0", features = ["test"] }
+
 [profile.release]
 codegen-units = 1
 lto = true

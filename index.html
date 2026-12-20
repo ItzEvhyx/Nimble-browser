@@ -185,7 +185,7 @@
             role="tab"
             aria-selected="false"
             data-settings-tab="appearance"
-            aria-controls="settings-appearance-card"
+            aria-controls="settings-appearance-card settings-layout-card"
           >
             <span class="settings-nav-icon" aria-hidden="true">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
@@ -453,8 +453,8 @@
 
               <section id="settings-appearance-card" class="settings-card" data-settings-category="appearance" role="tabpanel" aria-labelledby="settings-appearance-heading" hidden>
                 <div class="settings-card-header">
-                  <h2 id="settings-appearance-heading" class="settings-card-title">Appearance</h2>
-                  <p class="settings-card-copy">Choose a browser control style and theme. Private windows always stay in Dark mode.</p>
+                  <h2 id="settings-appearance-heading" class="settings-card-title">General</h2>
+                  <p class="settings-card-copy">Customize the browser interface and tab previews. Private windows always stay in Dark mode.</p>
                 </div>
 
                 <div class="appearance-styles-stack">
@@ -549,11 +549,44 @@
                   </div>
                 </div>
 
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-tab-hover-previews">Tab hover previews</label>
+                    <p>Show a thumbnail of the page when hovering over a tab.</p>
+                  </div>
+                  <button id="pref-tab-hover-previews" class="nimble-switch" type="button" role="switch" aria-checked="true"><span aria-hidden="true"></span></button>
+                </div>
+                <div class="settings-toggle-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-tab-hover-preview-memory">Show memory usage in tab previews</label>
+                    <p>Display renderer memory for the hovered tab.</p>
+                  </div>
+                  <button id="pref-tab-hover-preview-memory" class="nimble-switch" type="button" role="switch" aria-checked="true"><span aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-toggle-row settings-ui-size-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-ui-scale-select">Browser text size</label>
+                    <p>Resize tabs, controls, menus and Settings instantly. Choose the size that feels comfortable.</p>
+                  </div>
+                  <select id="pref-ui-scale-select" class="delete-data-range-select">
+                    <option value="90">90% — Smaller</option>
+                    <option value="100">100% — Default</option>
+                    <option value="110">110%</option>
+                    <option value="125">125%</option>
+                    <option value="140">140%</option>
+                    <option value="150">150% — Largest</option>
+                  </select>
+                </div>
+
+              </section>
+
+              <section id="settings-layout-card" class="settings-card" data-settings-category="appearance" role="tabpanel" aria-labelledby="settings-browser-layout-heading" hidden>
                 <div id="settings-browser-layout-section" class="browser-layout-section">
                   <div class="browser-layout-header">
                     <div class="browser-layout-heading-wrap">
-                      <h3 id="settings-browser-layout-heading" class="browser-layout-heading">Browser layout</h3>
-                      <p class="browser-layout-copy">
+                      <h2 id="settings-browser-layout-heading" class="settings-card-title">Browser layout</h2>
+                      <p class="settings-card-copy">
                         Choose how tabs, navigation, address bar, and tools are arranged. Selecting a layout previews the arrangement here; click <strong>Save and restart</strong> to apply it.
                       </p>
                     </div>
@@ -1093,7 +1126,7 @@
               <section id="settings-passwords-card" class="settings-card" data-settings-category="passwords" role="tabpanel" aria-labelledby="settings-passwords-heading" hidden>
                 <div class="settings-card-header">
                   <h2 id="settings-passwords-heading" class="settings-card-title">Passwords &amp; Autofill</h2>
-                  <p class="settings-card-copy">Encrypted local login vault backed by your OS keyring.</p>
+                  <p class="settings-card-copy">Encrypted local vault. New password saves require a working OS keyring. An old <code>.vault.key</code> may remain until migration is verified, and access to both files can expose saved logins.</p>
                 </div>
                 <form id="settings-add-login-form" class="settings-login-add-grid" novalidate>
                   <input id="login-add-origin" class="settings-dir-input" type="url" placeholder="https://github.com" aria-label="Website link" required />
@@ -1404,7 +1437,7 @@
                 <span class="legal-doc-brand-mark" aria-hidden="true"></span>
                 <span class="legal-doc-brand-name">Nimble Browser</span>
               </div>
-              <span class="legal-doc-date">Effective: December 10, 2026</span>
+              <span class="legal-doc-date">Effective: December 20, 2026</span>
             </div>
             <h1 class="legal-doc-title">Privacy Policy</h1>
             <p class="legal-doc-lead">
@@ -1413,7 +1446,7 @@
             <div class="legal-summary-grid">
               <div class="legal-summary-pill">
                 <strong>Zero Telemetry</strong>
-                <span>No analytics, crash beacons, or background usage tracking.</span>
+                <span>No analytics, crash beacons, usage tracking, or install identifiers.</span>
               </div>
               <div class="legal-summary-pill">
                 <strong>Local Storage</strong>
@@ -1421,51 +1454,52 @@
               </div>
               <div class="legal-summary-pill">
                 <strong>Encrypted Vault</strong>
-                <span>Saved logins are encrypted locally using your OS keyring.</span>
+                <span>Saved logins are encrypted locally. See where the key is stored below.</span>
               </div>
             </div>
           </header>
 
           <section class="legal-section">
             <h2>1. Information Stored Locally on Your Device</h2>
-            <p>To deliver browser functionality, Nimble stores the following data strictly inside your local user profile directory:</p>
+            <p>Nimble keeps browser records on this device. The browser profile and web engine can store the following data:</p>
             <ul>
               <li><strong>Browsing state:</strong> Open tabs, workspaces, history entries, Quick Sites, download records, and BetterMarks collections.</li>
               <li><strong>Preferences &amp; Shields:</strong> Appearance mode, default search engine, tab sleep preferences, site permissions, and custom content filter rules.</li>
-              <li><strong>Credentials:</strong> Website usernames and passwords you explicitly choose to save are encrypted locally and protected by your operating system&rsquo;s keyring.</li>
-              <li><strong>WebKit website data:</strong> Cookies, localStorage, IndexedDB, and HTTP cache created by websites you visit.</li>
+              <li><strong>Credentials:</strong> Saved logins are encrypted locally. New password saves require a working OS keyring. An old <code>.vault.key</code> may remain alongside the vault until migration is verified, and access to both files can expose saved logins.</li>
+              <li><strong>Website data:</strong> Cookies, local storage, IndexedDB, and the HTTP cache. On Linux, Nimble encrypts saved cookies using a separate key in the OS keyring and saves session cookies only when session restore is enabled. If the keyring is unavailable, sites may ask you to sign in again until you unlock the original keyring and restart Nimble. Older JSON, SQLite, or text cookie files can remain readable until migration succeeds. Other website storage (such as local storage, IndexedDB, and the HTTP cache) and cookies on Windows and macOS are managed by the native web engine and can contain readable site data.</li>
             </ul>
           </section>
 
           <section class="legal-section">
             <h2>2. Private Browsing Windows</h2>
             <p>
-              Private windows run in an ephemeral session isolated from your regular profile. When all private windows are closed, Nimble clears private browsing history, cookies, site storage, and form entries from memory. Files you explicitly download remain on disk where you saved them.
+              Private windows share a separate session. Nimble excludes private visits from regular history, Quick Sites and session restore. When the last private window closes normally, Nimble discards the session’s site data, permissions and download list. Files you save and bookmark changes can remain. On Linux, inline PDF previews use a temporary directory that may survive a crash. Private mode does not hide your activity from websites or networks, or erase operating system records such as DNS caches or crash dumps.
             </p>
           </section>
 
           <section class="legal-section">
-            <h2>3. Network Requests Initiated by You</h2>
-            <p>Nimble does not send background telemetry. Network requests occur only when you take a direct action:</p>
+            <h2>3. Network Requests</h2>
+            <p>Nimble does not send usage analytics or crash reports. Services you contact can see your IP address, request time and standard request headers. Websites can collect data under their own policies.</p>
             <ul>
-              <li><strong>Web navigation:</strong> Visiting URLs connects directly to the destination website.</li>
-              <li><strong>Address bar searches:</strong> Queries are sent to your selected search engine (Google, Brave, DuckDuckGo, or Bing) only when you press Enter.</li>
-              <li><strong>Text translation:</strong> Highlighting text and choosing Translate sends only the highlighted excerpt to either your configured local LibreTranslate endpoint or the default translation service.</li>
-              <li><strong>Favicons &amp; downloads:</strong> Site icons and files are fetched only for sites you visit or explicitly import.</li>
+              <li><strong>Automatic checks.</strong> About three seconds after each regular window starts, Nimble checks GitHub Releases for the update manifest and its signature. Downloads may use GitHub’s delivery network. The check sends no browsing history or installation ID. Private and app windows skip it.</li>
+              <li><strong>Browsing and startup.</strong> Restored tabs can reconnect to websites and their third-party resources. Nimble can refresh Quick Sites icons on startup. Its own icon lookups contact the site directly. Pages may load other resources independently.</li>
+              <li><strong>Search and translation.</strong> Submitted searches go to your selected provider. Translate sends up to 4,000 selected characters and the target language to Google Translate in a request URL or to your configured LibreTranslate service in a request body.</li>
+              <li><strong>BetterMarks.</strong> Opening it can load Google Fonts, including the default Nunito stylesheet. Bookmark icons contact bookmarked sites. Importing a remote background contacts the URL you enter.</li>
+              <li><strong>Files and updates.</strong> Downloads and PDF viewing contact the file source. Saving a page on Windows or macOS can fetch it again. Installing an update downloads a signed package from GitHub Releases.</li>
             </ul>
           </section>
 
           <section class="legal-section">
             <h2>4. Built-in Ad &amp; Tracker Blocking (Shields)</h2>
             <p>
-              Nimble Shields compiles built-in EasyList-style rules and your custom filter rules locally into WebKit&rsquo;s native content blocker. Filtering happens entirely on-device without forwarding URLs to any external scanning service.
+              On Linux, Nimble Shields compiles built-in rules and your custom filters locally into WebKit’s native content blocker. Filtering happens entirely on-device without forwarding URLs to any external scanning service.
             </p>
           </section>
 
           <section class="legal-section">
             <h2>5. Your Controls &amp; Data Deletion</h2>
             <p>
-              You retain full ownership and control of your data. At any time you can inspect or clear history, cookies, cached files, site permissions, saved logins, and uploaded wallpapers via <strong>Settings &rarr; Privacy &amp; security</strong> or by pressing <code>Ctrl+Shift+Del</code>.
+              Use <strong>Settings &rarr; Privacy &amp; security</strong> to review permissions and browsing data. <code>Ctrl+Shift+Del</code> opens the clearing controls. Clearing download records leaves saved files on your device.
             </p>
           </section>
 
@@ -1791,6 +1825,7 @@
               id="address-input"
               class="address-input"
               type="text"
+              dir="ltr"
               inputmode="url"
               autocomplete="off"
               autocapitalize="off"
@@ -2091,6 +2126,14 @@
                   <button type="button" role="radio" aria-checked="true" data-perm-kind="notifications" data-perm-state="ask">Ask</button>
                   <button type="button" role="radio" aria-checked="false" data-perm-kind="notifications" data-perm-state="allow">Allow</button>
                   <button type="button" role="radio" aria-checked="false" data-perm-kind="notifications" data-perm-state="block">Block</button>
+                </div>
+              </div>
+              <div class="site-info-perm-row" data-perm="clipboard-read">
+                <span class="site-info-perm-name">Clipboard</span>
+                <div class="site-info-perm-seg" role="radiogroup" aria-label="Clipboard read permission">
+                  <button type="button" role="radio" aria-checked="true" data-perm-kind="clipboard-read" data-perm-state="ask">Ask</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="clipboard-read" data-perm-state="allow">Allow</button>
+                  <button type="button" role="radio" aria-checked="false" data-perm-kind="clipboard-read" data-perm-state="block">Block</button>
                 </div>
               </div>
               <div class="site-info-perm-row" data-perm="autoplay">
@@ -2654,6 +2697,30 @@
 
       <p id="wallpaper-status" class="nimble-dialog-status" role="status" hidden></p>
     </dialog>
+
+    <aside id="tab-hover-preview" class="tab-hover-preview" role="tooltip" hidden>
+      <div class="tab-preview-heading">
+        <strong class="tab-preview-title"></strong>
+        <span class="tab-preview-domain"></span>
+      </div>
+      <div class="tab-preview-viewport">
+        <img class="tab-preview-image" alt="" hidden />
+        <div class="tab-preview-placeholder">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M5 3.5h14A3.5 3.5 0 0 1 22.5 7v10a3.5 3.5 0 0 1-3.5 3.5H5A3.5 3.5 0 0 1 1.5 17V7A3.5 3.5 0 0 1 5 3.5Zm-.5 6V17c0 .28.22.5.5.5h14c.28 0 .5-.22.5-.5V9.5h-15Z" clip-rule="evenodd" />
+          </svg>
+          <span class="tab-preview-placeholder-text"></span>
+        </div>
+      </div>
+      <div class="tab-preview-memory">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M5 4a1.5 1.5 0 0 1 3 0v1H5V4Zm5.5 0a1.5 1.5 0 0 1 3 0v1h-3V4ZM16 4a1.5 1.5 0 0 1 3 0v1h-3V4ZM5 19h3v1a1.5 1.5 0 0 1-3 0v-1Zm5.5 0h3v1a1.5 1.5 0 0 1-3 0v-1Zm5.5 0h3v1a1.5 1.5 0 0 1-3 0v-1Z" />
+          <path fill-rule="evenodd" d="M4.5 6h15A3.5 3.5 0 0 1 23 9.5v5a3.5 3.5 0 0 1-3.5 3.5h-15A3.5 3.5 0 0 1 1 14.5v-5A3.5 3.5 0 0 1 4.5 6ZM6 9a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-4a1 1 0 0 0-1-1H6Zm5 0a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-4a1 1 0 0 0-1-1h-2Zm5 0a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-4a1 1 0 0 0-1-1h-2Z" clip-rule="evenodd" />
+        </svg>
+        <span>Memory usage</span>
+        <span class="tab-preview-memory-value"></span>
+      </div>
+    </aside>
 
     <div id="tab-menu-layer" class="tab-menu-layer" hidden>
       <div id="tab-context-menu" class="tab-context-menu" role="menu" aria-label="Tab actions"></div>
@@ -3226,6 +3293,13 @@
     <div id="extension-overlay-backdrop" class="extension-overlay-backdrop" hidden></div>
     <div id="extension-overlay-host" class="extension-overlay-host" hidden></div>
     <div id="extension-notice-host" class="extension-notice-host" hidden></div>
+
+    <!-- Trusted Persistent Fullscreen Exit Hint (Anti-Spoofing Safeguard) -->
+    <div id="fullscreen-exit-hint" class="fullscreen-exit-hint" role="status" aria-live="polite" hidden>
+      <span id="fullscreen-exit-origin" class="fullscreen-exit-origin" dir="ltr"></span>
+      <span class="fullscreen-exit-copy">Press Esc or F11 to exit full screen</span>
+      <button id="btn-exit-fullscreen" class="fullscreen-exit-btn" type="button">Exit</button>
+    </div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::security::is_allowed_content_navigation;
+use crate::security::{
+    is_allowed_content_navigation, sanitize_title_for_persistence, sanitize_url_for_persistence,
+};
 
 const SESSION_SCHEMA_VERSION: u32 = 1;
 const MAX_RESTORED_TABS: usize = 64;
@@ -65,15 +67,29 @@ impl PersistedTab {
             clone.favicon_data_url = None;
         }
         if clone.page_kind == "web" {
-            let valid = Url::parse(&clone.url)
-                .map(|u| is_allowed_content_navigation(&u))
-                .unwrap_or(false);
-            if !valid {
-                clone.page_kind = "new-tab".to_string();
-                clone.url.clear();
-                clone.title = "New tab".to_string();
-                clone.favicon_data_url = None;
+            match Url::parse(&clone.url)
+                .ok()
+                .filter(is_allowed_content_navigation)
+            {
+                Some(parsed) => {
+                    let sanitized = sanitize_url_for_persistence(&parsed);
+                    let fallback = sanitized
+                        .host_str()
+                        .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+                        .unwrap_or_else(|| sanitized.to_string());
+                    clone.title =
+                        sanitize_title_for_persistence(&clone.title, &sanitized, &fallback, 180);
+                    clone.url = sanitized.to_string();
+                }
+                None => {
+                    clone.page_kind = "new-tab".to_string();
+                    clone.url.clear();
+                    clone.title = "New tab".to_string();
+                    clone.favicon_data_url = None;
+                }
             }
+        } else {
+            clone.url.clear();
         }
         clone
     }
@@ -124,17 +140,10 @@ impl PersistedSession {
 
     #[cfg(test)]
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create session metadata dir: {err}"))?;
-        }
         let normalized = Self::new(self.tabs.clone(), self.active_index);
         let payload = serde_json::to_vec_pretty(&normalized)
             .map_err(|err| format!("failed to serialize session metadata: {err}"))?;
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, payload)
-            .map_err(|err| format!("failed to write temp session metadata: {err}"))?;
-        fs::rename(&tmp_path, path)
+        crate::platform::paths::write_private_file_atomic(path, &payload)
             .map_err(|err| format!("failed to commit session metadata: {err}"))?;
         Ok(())
     }
@@ -359,5 +368,125 @@ mod tests {
         // Disallowed file:// scheme is sanitized back to a safe local new-tab entry.
         assert_eq!(restored.tabs[2].page_kind, "new-tab");
         assert_eq!(restored.tabs[2].url, "");
+    }
+
+    #[test]
+    fn scrubs_credentials_tokens_and_url_fallback_titles_in_session_and_closed_tabs() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = env::temp_dir().join(format!(
+            "nimble-session-sanitize-{}-{stamp}.json",
+            std::process::id()
+        ));
+
+        let raw_sensitive_url = "https://alice:fakePass2@app.example.test/callback?code=fake_code_77&state=fake_st_77&view=inbox#access_token=fake_tok_77&expires_in=3600";
+        let legit_url = "https://docs.example.test/guide?lang=en&page=3#install";
+        let file_url = if cfg!(windows) {
+            "file:///C:/Users/tester/guide.html#sec-1"
+        } else {
+            "file:///home/tester/guide.html#sec-1"
+        };
+
+        let session = PersistedSession::new(
+            vec![
+                web_tab(raw_sensitive_url, raw_sensitive_url),
+                web_tab("Guide", legit_url),
+                web_tab(file_url, file_url),
+            ],
+            0,
+        );
+        session.save_to_path(&path).expect("save session");
+        let serialized = fs::read_to_string(&path).expect("read serialized session");
+        for secret in [
+            "alice",
+            "fakePass2",
+            "fake_code_77",
+            "fake_st_77",
+            "fake_tok_77",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "serialized session must not contain `{secret}`"
+            );
+        }
+
+        let restored = PersistedSession::load_from_path(&path).expect("reload session");
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            restored.tabs[0].url,
+            "https://app.example.test/callback?view=inbox"
+        );
+        assert_eq!(
+            restored.tabs[0].title,
+            "https://app.example.test/callback?view=inbox"
+        );
+        assert_eq!(restored.tabs[1].url, legit_url);
+        assert_eq!(restored.tabs[2].url, file_url);
+
+        let mut stack = ClosedTabStack::default();
+        assert!(stack.push(web_tab(raw_sensitive_url, raw_sensitive_url), 0));
+        let popped = stack.pop().expect("popped closed tab");
+        assert_eq!(
+            popped.tab.url,
+            "https://app.example.test/callback?view=inbox"
+        );
+        assert_eq!(
+            popped.tab.title,
+            "https://app.example.test/callback?view=inbox"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "nimble-session-priv-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = dir.join("session.json");
+        let stale_tmp = path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let session = PersistedSession::new(vec![web_tab("Example", "https://example.com/")], 0);
+        session.save_to_path(&path).expect("save private session");
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            PersistedSession::load_from_path(&path)
+                .expect("reload")
+                .tabs[0]
+                .url,
+            "https://example.com/"
+        );
+
+        let symlink_dest = dir.join("symlink-session.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(session.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

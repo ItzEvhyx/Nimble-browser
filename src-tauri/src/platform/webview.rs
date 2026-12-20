@@ -38,6 +38,15 @@ pub fn scale_rect_for_window(rect: LogicalRect, chrome_scale: f64) -> LogicalRec
     }
 }
 
+/// Convert native logical dimensions to the shell's CSS viewport, and vice versa.
+pub fn scale_viewport(viewport: ViewportMetrics, scale: f64) -> ViewportMetrics {
+    ViewportMetrics {
+        width: (viewport.width * scale).max(1.0),
+        height: (viewport.height * scale).max(1.0),
+        scale_factor: viewport.scale_factor,
+    }
+}
+
 /// Converts physical window dimensions into the effective CSS viewport seen inside
 /// `shell-topbar` after applying `chrome_scale`.
 pub fn effective_shell_viewport(
@@ -52,11 +61,7 @@ pub fn effective_shell_viewport(
     } else {
         1.0
     };
-    ViewportMetrics {
-        width: (logical.width / safe_chrome).max(1.0),
-        height: (logical.height / safe_chrome).max(1.0),
-        scale_factor: logical.scale_factor,
-    }
+    scale_viewport(logical, 1.0 / safe_chrome)
 }
 
 /// Compact top-strip height on Windows when ONLY the floating toolbar is open over
@@ -76,6 +81,10 @@ pub const WINDOWS_FIND_BAR_STRIP_HEIGHT: f64 = 116.0;
 /// Compact top-strip height on Windows when ONLY the floating Brave-style Default Browser
 /// popup card is open over a web page, keeping the lower webpage live and visible.
 pub const WINDOWS_DEFAULT_BROWSER_CARD_EXTRA_HEIGHT: f64 = 228.0;
+
+/// Extra strip height below `content_rect.y` on Windows when a horizontal tab hover preview
+/// card is open over a web page, keeping the lower webpage visible and unobstructed.
+pub const WINDOWS_HOVER_PREVIEW_EXTRA_HEIGHT: f64 = 320.0;
 
 /// Strips Microsoft Edge branding tokens (`Edg/...`, `EdgA/...`, `EdgiOS/...`) from a
 /// WebView2 User-Agent string while keeping the exact Chromium version intact so sites like
@@ -99,7 +108,7 @@ pub fn strip_edge_from_user_agent(ua: &str) -> String {
 /// `navigator.userAgentData` (`brands` & `getHighEntropyValues().fullVersionList`) so web apps
 /// like Facebook don't display Edge-specific prompts inside Nimble.
 #[cfg(target_os = "windows")]
-pub const WINDOWS_STRIP_EDGE_BRAND_JS: &str = r#"(function(){try{var uad=navigator.userAgentData;if(!uad||!Array.isArray(uad.brands))return;var keep=function(list){return Array.isArray(list)?list.filter(function(b){return!b||!/microsoft\s*edge/i.test(String(b.brand||''));}):list;};var filteredBrands=keep(uad.brands);if(filteredBrands.length===uad.brands.length)return;var origHigh=typeof uad.getHighEntropyValues==='function'?uad.getHighEntropyValues.bind(uad):null;var origJson=typeof uad.toJSON==='function'?uad.toJSON.bind(uad):null;var proxy={brands:Object.freeze(filteredBrands),mobile:Boolean(uad.mobile),platform:uad.platform||'Windows',getHighEntropyValues:function(hints){if(!origHigh)return Promise.resolve({});return origHigh(hints).then(function(res){if(!res||typeof res!=='object')return res;var out=Object.assign({},res);if(Array.isArray(out.brands))out.brands=keep(out.brands);if(Array.isArray(out.fullVersionList))out.fullVersionList=keep(out.fullVersionList);return out;});},toJSON:function(){var base=origJson?origJson():{mobile:Boolean(uad.mobile),platform:uad.platform||'Windows'};return Object.assign({},base,{brands:filteredBrands.slice()});}};Object.defineProperty(Navigator.prototype,'userAgentData',{get:function(){return proxy;},configurable:true});}catch(_){}})();"#;
+pub const WINDOWS_STRIP_EDGE_BRAND_JS: &str = r#"(function(){try{var uad=navigator.userAgentData;if(!uad||!Array.isArray(uad.brands))return;var keep=function(list){return Array.isArray(list)?list.filter(function(b){return!b||!/microsoft\s*edge/i.test(String(b.brand||''));}):list;};var filteredBrands=keep(uad.brands);if(filteredBrands.length===uad.brands.length)return;var origHigh=typeof uad.getHighEntropyValues==='function'?uad.getHighEntropyValues.bind(uad):null;var origJson=typeof uad.toJSON==='function'?uad.toJSON.bind(uad):null;var proxy=Object.create(Object.getPrototypeOf(uad)||Object.prototype);Object.defineProperties(proxy,{brands:{value:Object.freeze(filteredBrands),enumerable:true},mobile:{value:Boolean(uad.mobile),enumerable:true},platform:{value:uad.platform||'Windows',enumerable:true},getHighEntropyValues:{value:function(hints){if(!origHigh)return Promise.resolve({});return origHigh(hints).then(function(res){if(!res||typeof res!=='object')return res;var out=Object.assign({},res);if(Array.isArray(out.brands))out.brands=keep(out.brands);if(Array.isArray(out.fullVersionList))out.fullVersionList=keep(out.fullVersionList);return out;});},enumerable:true},toJSON:{value:function(){var base=origJson?origJson():{mobile:Boolean(uad.mobile),platform:uad.platform||'Windows'};return Object.assign({},base,{brands:filteredBrands.slice()});},enumerable:true}});Object.defineProperty(Navigator.prototype,'userAgentData',{get:function(){return proxy;},configurable:true});}catch(_){}})();"#;
 
 /// Initial floating desktop window logical size for Windows and macOS.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -166,6 +175,7 @@ pub enum NonLinuxChromeMode {
 pub fn compute_non_linux_chrome_mode(
     snapshot: &ShellSnapshot,
     suggestions_open: bool,
+    hover_preview_open: bool,
     is_windows: bool,
 ) -> NonLinuxChromeMode {
     let vh = snapshot.viewport.height.round().max(1.0);
@@ -196,12 +206,13 @@ pub fn compute_non_linux_chrome_mode(
 
     if default_browser_card_open {
         if is_windows && !snapshot.preferences.vertical_tabs {
-            let card_h = snapshot.content_rect.y + WINDOWS_DEFAULT_BROWSER_CARD_EXTRA_HEIGHT;
-            let strip_h = if suggestions_open {
-                WINDOWS_SUGGESTIONS_STRIP_HEIGHT.max(card_h)
-            } else {
-                card_h
-            };
+            let mut strip_h = snapshot.content_rect.y + WINDOWS_DEFAULT_BROWSER_CARD_EXTRA_HEIGHT;
+            if suggestions_open {
+                strip_h = strip_h.max(WINDOWS_SUGGESTIONS_STRIP_HEIGHT);
+            }
+            if hover_preview_open {
+                strip_h = strip_h.max(snapshot.content_rect.y + WINDOWS_HOVER_PREVIEW_EXTRA_HEIGHT);
+            }
             return NonLinuxChromeMode::AboveTopStrip {
                 height: strip_h.min(vh).max(1.0),
             };
@@ -210,19 +221,22 @@ pub fn compute_non_linux_chrome_mode(
     }
 
     if snapshot.browser_layout.is_docked() && !snapshot.app_mode && !snapshot.fullscreen {
-        if suggestions_open {
+        if suggestions_open || hover_preview_open || snapshot.find_in_page.visible {
             if is_windows && !snapshot.preferences.vertical_tabs {
+                let mut strip_h = 0.0f64;
+                if suggestions_open {
+                    strip_h = strip_h.max(WINDOWS_SUGGESTIONS_STRIP_HEIGHT);
+                }
+                if hover_preview_open {
+                    strip_h =
+                        strip_h.max(snapshot.content_rect.y + WINDOWS_HOVER_PREVIEW_EXTRA_HEIGHT);
+                }
+                if snapshot.find_in_page.visible {
+                    strip_h = strip_h
+                        .max((snapshot.content_rect.y + 72.0).max(WINDOWS_FIND_BAR_STRIP_HEIGHT));
+                }
                 return NonLinuxChromeMode::AboveTopStrip {
-                    height: WINDOWS_SUGGESTIONS_STRIP_HEIGHT.min(vh).max(1.0),
-                };
-            }
-            return NonLinuxChromeMode::AboveFullViewport;
-        }
-        if snapshot.find_in_page.visible {
-            if is_windows && !snapshot.preferences.vertical_tabs {
-                let find_h = (snapshot.content_rect.y + 72.0).max(WINDOWS_FIND_BAR_STRIP_HEIGHT);
-                return NonLinuxChromeMode::AboveTopStrip {
-                    height: find_h.min(vh).max(1.0),
+                    height: strip_h.min(vh).max(1.0),
                 };
             }
             return NonLinuxChromeMode::AboveFullViewport;
@@ -232,11 +246,25 @@ pub fn compute_non_linux_chrome_mode(
 
     if snapshot.tools_visible {
         if is_windows && !snapshot.preferences.vertical_tabs {
-            let strip_h = if suggestions_open {
+            let mut strip_h = if suggestions_open {
                 WINDOWS_SUGGESTIONS_STRIP_HEIGHT
             } else {
                 WINDOWS_TOOLBAR_STRIP_HEIGHT
             };
+            if hover_preview_open {
+                strip_h = strip_h.max(snapshot.content_rect.y + WINDOWS_HOVER_PREVIEW_EXTRA_HEIGHT);
+            }
+            return NonLinuxChromeMode::AboveTopStrip {
+                height: strip_h.min(vh).max(1.0),
+            };
+        }
+        return NonLinuxChromeMode::AboveFullViewport;
+    }
+
+    if hover_preview_open {
+        if is_windows && !snapshot.preferences.vertical_tabs {
+            let strip_h = (snapshot.content_rect.y + WINDOWS_HOVER_PREVIEW_EXTRA_HEIGHT)
+                .max(WINDOWS_FIND_BAR_STRIP_HEIGHT);
             return NonLinuxChromeMode::AboveTopStrip {
                 height: strip_h.min(vh).max(1.0),
             };
@@ -260,11 +288,13 @@ pub fn compute_non_linux_chrome_mode(
 pub fn non_linux_chrome_bounds(
     snapshot: &ShellSnapshot,
     suggestions_open: bool,
+    hover_preview_open: bool,
     is_windows: bool,
 ) -> LogicalRect {
     let vw = snapshot.viewport.width.round().max(1.0);
     let vh = snapshot.viewport.height.round().max(1.0);
-    match compute_non_linux_chrome_mode(snapshot, suggestions_open, is_windows) {
+    match compute_non_linux_chrome_mode(snapshot, suggestions_open, hover_preview_open, is_windows)
+    {
         NonLinuxChromeMode::AboveTopStrip { height } => LogicalRect {
             x: 0.0,
             y: 0.0,
@@ -574,6 +604,7 @@ pub fn map_windows_permission_kind(
         2 => Some(SitePermissionKind::Camera),
         3 => Some(SitePermissionKind::Location),
         4 => Some(SitePermissionKind::Notifications),
+        6 => Some(SitePermissionKind::ClipboardRead),
         9 => Some(SitePermissionKind::Autoplay),
         _ => None,
     }
@@ -589,7 +620,8 @@ pub fn map_macos_media_capture_type(
     match capture_type_raw {
         0 => vec![SitePermissionKind::Camera],
         1 => vec![SitePermissionKind::Microphone],
-        _ => vec![SitePermissionKind::Camera, SitePermissionKind::Microphone],
+        2 => vec![SitePermissionKind::Camera, SitePermissionKind::Microphone],
+        _ => Vec::new(),
     }
 }
 
@@ -681,6 +713,7 @@ pub mod windows {
             SitePermissionKind::Microphone => Some(COREWEBVIEW2_PERMISSION_KIND_MICROPHONE),
             SitePermissionKind::Location => Some(COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION),
             SitePermissionKind::Notifications => Some(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS),
+            SitePermissionKind::ClipboardRead => Some(COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ),
             SitePermissionKind::Autoplay => Some(COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY),
             SitePermissionKind::Popups => None,
         }
@@ -731,10 +764,18 @@ pub mod windows {
     /// single source of truth after toggling or resetting permissions in Site Info.
     pub fn clear_profile_permission_overrides(
         webview: &Webview,
-        host: &str,
+        origin_or_host: &str,
         kind: Option<SitePermissionKind>,
     ) {
-        let origins = vec![format!("https://{host}"), format!("http://{host}")];
+        let origins =
+            if origin_or_host.starts_with("http://") || origin_or_host.starts_with("https://") {
+                vec![origin_or_host.to_string()]
+            } else {
+                vec![
+                    format!("https://{origin_or_host}"),
+                    format!("http://{origin_or_host}"),
+                ]
+            };
         let kinds: Vec<COREWEBVIEW2_PERMISSION_KIND> = match kind {
             Some(k) => site_permission_to_webview2_kind(k).into_iter().collect(),
             None => vec![
@@ -742,6 +783,7 @@ pub mod windows {
                 COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
                 COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
                 COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
                 COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
             ],
         };
@@ -951,6 +993,84 @@ pub mod windows {
                 let _ = core.Reload();
             }
         });
+    }
+
+    /// Captures a compact 16:10 JPEG thumbnail of a WebView2 content tab via CDP
+    /// `Page.captureScreenshot`, storing it in `tab_preview` and optionally replying on `reply`.
+    pub fn capture_tab_thumbnail_async(
+        webview: &Webview,
+        tab_id: u64,
+        url: String,
+        reply: Option<std::sync::mpsc::Sender<Option<String>>>,
+    ) {
+        if url.trim().is_empty() || url.starts_with("nimble://") {
+            if let Some(tx) = reply {
+                let _ = tx.send(None);
+            }
+            return;
+        }
+        let ticket = crate::tab_preview::begin_capture(tab_id, url);
+        let reply_slot = std::sync::Arc::new(std::sync::Mutex::new(reply));
+        let reply_err = reply_slot.clone();
+        let dispatch_res = webview.with_webview(move |platform| unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                if let Ok(mut slot) = reply_slot.lock()
+                    && let Some(tx) = slot.take()
+                {
+                    let _ = tx.send(None);
+                }
+                return;
+            };
+            let reply_cb = reply_slot.clone();
+            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |err_code, json| {
+                    let tx = reply_cb.lock().ok().and_then(|mut slot| slot.take());
+                    if err_code.is_err() || json.is_empty() {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(None);
+                        }
+                        return Ok(());
+                    }
+                    tauri::async_runtime::spawn_blocking(move || {
+                        use base64::Engine;
+                        let encoded = serde_json::from_str::<serde_json::Value>(&json)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("data").and_then(|d| d.as_str()).map(str::to_string)
+                            })
+                            .and_then(|b64| {
+                                base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                            })
+                            .and_then(|raw| {
+                                crate::tab_preview::reencode_image_bytes_thumbnail(&raw)
+                            });
+                        let encoded = ticket.finish(encoded);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(encoded);
+                        }
+                    });
+                    Ok(())
+                },
+            ));
+            if core
+                .CallDevToolsProtocolMethod(
+                    w!("Page.captureScreenshot"),
+                    w!(r#"{"format":"jpeg","quality":72}"#),
+                    &handler,
+                )
+                .is_err()
+                && let Ok(mut slot) = reply_slot.lock()
+                && let Some(tx) = slot.take()
+            {
+                let _ = tx.send(None);
+            }
+        });
+        if dispatch_res.is_err()
+            && let Ok(mut slot) = reply_err.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(None);
+        }
     }
 
     /// Synchronizes Nimble Shields' DocumentStart scriptlet + cosmetic CSS injection on a Windows
@@ -1495,24 +1615,31 @@ pub mod windows {
                 //    pill-styled `#permission-prompt` instead of Edge's built-in dialog.
                 let mut perm_token: i64 = 0;
                 let perm_handler =
-                    PermissionRequestedEventHandler::create(Box::new(move |sender, args| {
+                    PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
                         let Some(args) = args else {
                             return Ok(());
                         };
                         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                         if args.PermissionKind(&mut kind).is_err() {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                             return Ok(());
                         }
-                        if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
-                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                        // Keep Nimble's `SitePermissionsStore` as the single source of truth
+                        // so resetting or changing permissions in Site Info always takes effect.
+                        if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>()
+                        {
+                            let _ = args3.SetSavesInProfile(false);
+                        }
+                        let Some(site_kind) = map_windows_permission_kind(kind.0) else {
+                            // Fail closed for unmapped WebView2 permission kinds (e.g. sensors,
+                            // MIDI SysEx, local fonts, file read/write, window management) so
+                            // no sensitive capability can ever be silently granted.
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                             if let Ok(args2) =
                                 args.cast::<ICoreWebView2PermissionRequestedEventArgs2>()
                             {
                                 let _ = args2.SetHandled(true);
                             }
-                            return Ok(());
-                        }
-                        let Some(site_kind) = map_windows_permission_kind(kind.0) else {
                             return Ok(());
                         };
 
@@ -1522,27 +1649,8 @@ pub mod windows {
                         } else {
                             None
                         };
-                        let fallback_uri = || {
-                            sender.as_ref().and_then(|core_sender| {
-                                let mut src_ptr = PWSTR::null();
-                                if core_sender.Source(&mut src_ptr).is_ok() {
-                                    take_com_pwstr(src_ptr)
-                                } else {
-                                    None
-                                }
-                            })
-                        };
-                        let raw_url = req_uri
-                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                            .or_else(fallback_uri)
-                            .unwrap_or_default();
-
-                        // Keep Nimble's `SitePermissionsStore` as the single source of truth
-                        // so resetting or changing permissions in Site Info always takes effect.
-                        if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>()
-                        {
-                            let _ = args3.SetSavesInProfile(false);
-                        }
+                        // Never substitute the top page for an unknown requesting frame.
+                        let raw_url = req_uri.unwrap_or_default();
 
                         if site_kind == SitePermissionKind::Autoplay {
                             let blocked =
@@ -1608,6 +1716,8 @@ pub mod windows {
                                             &app_h, &win_l, prompt,
                                         );
                                     });
+                                } else {
+                                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                                 }
                             }
                         }
@@ -1618,6 +1728,11 @@ pub mod windows {
         });
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use macos::capture_tab_thumbnail_async;
+#[cfg(target_os = "windows")]
+pub use windows::capture_tab_thumbnail_async;
 
 #[cfg(target_os = "macos")]
 pub mod macos {
@@ -1710,24 +1825,27 @@ pub mod macos {
             #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
             fn __nimble_request_media_capture_permission(
                 &self,
-                web_view: &WKWebView,
+                _web_view: &WKWebView,
                 origin: &WKSecurityOrigin,
-                _frame: &WKFrameInfo,
+                frame: &WKFrameInfo,
                 capture_type: WKMediaCaptureType,
                 decision_handler: &Block<dyn Fn(WKPermissionDecision)>,
             ) {
                 let ivars = self.ivars();
-                let origin_host = unsafe { origin.host().to_string() };
-                let raw_url = if !origin_host.is_empty() {
-                    format!("https://{origin_host}/")
+                let host = unsafe { origin.host().to_string() };
+                let scheme = unsafe { origin.protocol().to_string() };
+                let port = unsafe { origin.port() };
+                let host = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
                 } else {
-                    unsafe {
-                        web_view
-                            .URL()
-                            .and_then(|u| u.absoluteString())
-                            .map(|s| s.to_string())
-                            .unwrap_or_default()
-                    }
+                    host
+                };
+                let raw_url = if !unsafe { frame.isMainFrame() } || host.is_empty() {
+                    String::new()
+                } else if port == 0 {
+                    format!("{scheme}://{host}")
+                } else {
+                    format!("{scheme}://{host}:{port}")
                 };
                 let requested = map_macos_media_capture_type(capture_type.0);
                 match crate::decide_site_permission_request(
@@ -1986,6 +2104,85 @@ pub mod macos {
         }
         rx.recv_timeout(std::time::Duration::from_millis(120))
             .unwrap_or(false)
+    }
+
+    /// Queries the underlying `WebContent` helper process ID backing a `WKWebView` tab.
+    pub fn web_process_pid(webview: &Webview) -> Option<u32> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if webview
+            .with_webview(move |platform| unsafe {
+                let ptr = platform.inner().cast::<WKWebView>();
+                let pid = ptr.as_ref().and_then(|wk| {
+                    if wk.respondsToSelector(sel!(_webProcessIdentifier)) {
+                        let raw: i32 = objc2::msg_send![wk, _webProcessIdentifier];
+                        (raw > 0).then_some(raw as u32)
+                    } else {
+                        None
+                    }
+                });
+                let _ = tx.send(pid);
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.recv_timeout(std::time::Duration::from_millis(120))
+            .ok()
+            .flatten()
+    }
+
+    /// Capture a visible WKWebView using WebKit's native snapshot API. The thumbnail is
+    /// encoded on a blocking worker after the AppKit image has been copied into bytes.
+    pub fn capture_tab_thumbnail_async(
+        webview: &Webview,
+        tab_id: u64,
+        url: String,
+        reply: Option<std::sync::mpsc::Sender<Option<String>>>,
+    ) {
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+        use objc2_foundation::{NSDictionary, NSError, NSNumber};
+        use objc2_web_kit::WKSnapshotConfiguration;
+
+        let ticket = crate::tab_preview::begin_capture(tab_id, url);
+        let _ = webview.with_webview(move |platform| unsafe {
+            let ptr = platform.inner().cast::<WKWebView>();
+            let Some(wk) = ptr.as_ref() else {
+                return;
+            };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let config = WKSnapshotConfiguration::new(mtm);
+            config.setSnapshotWidth(Some(&NSNumber::numberWithDouble(600.0)));
+            config.setAfterScreenUpdates(false);
+            let job = RefCell::new(Some((ticket, reply)));
+            let completion = RcBlock::new(move |image: *mut NSImage, _: *mut NSError| {
+                let Some((ticket, reply)) = job.borrow_mut().take() else {
+                    return;
+                };
+                let raw = image
+                    .as_ref()
+                    .and_then(NSImage::TIFFRepresentation)
+                    .and_then(|tiff| NSBitmapImageRep::imageRepWithData(&tiff))
+                    .and_then(|bitmap| {
+                        bitmap.representationUsingType_properties(
+                            NSBitmapImageFileType::PNG,
+                            &NSDictionary::new(),
+                        )
+                    })
+                    .map(|png| png.to_vec());
+                tauri::async_runtime::spawn_blocking(move || {
+                    let encoded = raw
+                        .as_deref()
+                        .and_then(crate::tab_preview::reencode_image_bytes_thumbnail);
+                    let encoded = ticket.finish(encoded);
+                    if let Some(tx) = reply {
+                        let _ = tx.send(encoded);
+                    }
+                });
+            });
+            wk.takeSnapshotWithConfiguration_completionHandler(Some(&config), &completion);
+        });
     }
 
     /// Returns `true` when AppKit reports that no part of `window` is visible on any
@@ -2254,32 +2451,32 @@ mod tests {
 
         // Normal web browsing: chrome sits BELOW content so clicks go straight to webpage & tab bar
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::BelowContent
         );
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, false),
+            compute_non_linux_chrome_mode(&snap, false, false, false),
             NonLinuxChromeMode::BelowContent
         );
 
         // Windows toolbar only -> compact top strip keeping lower webpage live & clickable
         snap.tools_visible = true;
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::AboveTopStrip {
                 height: WINDOWS_TOOLBAR_STRIP_HEIGHT
             }
         );
         // Windows toolbar + suggestions -> taller strip still leaving bottom live
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, true, true),
+            compute_non_linux_chrome_mode(&snap, true, false, true),
             NonLinuxChromeMode::AboveTopStrip {
                 height: WINDOWS_SUGGESTIONS_STRIP_HEIGHT
             }
         );
         // macOS translucent toolbar -> full viewport above content (live page shines through)
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, false),
+            compute_non_linux_chrome_mode(&snap, false, false, false),
             NonLinuxChromeMode::AboveFullViewport
         );
 
@@ -2287,13 +2484,13 @@ mod tests {
         snap.tools_visible = false;
         snap.tab_ui = Some(TabUi::Extension);
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::AboveFullViewport
         );
         snap.tab_ui = None;
         snap.active_overlay = Some(ActiveOverlay::Menu);
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::AboveFullViewport
         );
 
@@ -2301,7 +2498,7 @@ mod tests {
         snap.active_overlay = None;
         snap.find_in_page.visible = true;
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::AboveTopStrip {
                 height: WINDOWS_FIND_BAR_STRIP_HEIGHT
             }
@@ -2316,7 +2513,7 @@ mod tests {
             ratio: 0.5,
         });
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::BelowContent
         );
 
@@ -2326,27 +2523,45 @@ mod tests {
         docked.browser_layout = crate::preferences::BrowserLayout::Classic;
         docked.tools_visible = true;
         assert_eq!(
-            compute_non_linux_chrome_mode(&docked, false, true),
+            compute_non_linux_chrome_mode(&docked, false, false, true),
             NonLinuxChromeMode::BelowContent
         );
         assert_eq!(
-            compute_non_linux_chrome_mode(&docked, false, false),
+            compute_non_linux_chrome_mode(&docked, false, false, false),
             NonLinuxChromeMode::BelowContent
         );
+        // Hover preview in horizontal docked mode uses a compact top strip on Windows and full viewport on macOS.
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, true, true),
+            NonLinuxChromeMode::AboveTopStrip {
+                height: docked.content_rect.y + WINDOWS_HOVER_PREVIEW_EXTRA_HEIGHT
+            }
+        );
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, true, false),
+            NonLinuxChromeMode::AboveFullViewport
+        );
+        // Hover preview in vertical tabs mode uses full viewport on both Windows and macOS so the right-side card renders over content.
+        docked.preferences.vertical_tabs = true;
+        assert_eq!(
+            compute_non_linux_chrome_mode(&docked, false, true, true),
+            NonLinuxChromeMode::AboveFullViewport
+        );
+        docked.preferences.vertical_tabs = false;
         docked.fullscreen = true;
         assert_eq!(
-            compute_non_linux_chrome_mode(&docked, false, true),
+            compute_non_linux_chrome_mode(&docked, false, false, true),
             NonLinuxChromeMode::AboveTopStrip {
                 height: WINDOWS_TOOLBAR_STRIP_HEIGHT
             }
         );
         assert_eq!(
-            compute_non_linux_chrome_mode(&docked, false, false),
+            compute_non_linux_chrome_mode(&docked, false, false, false),
             NonLinuxChromeMode::AboveFullViewport
         );
         docked.tools_visible = false;
         assert_eq!(
-            compute_non_linux_chrome_mode(&docked, false, true),
+            compute_non_linux_chrome_mode(&docked, false, false, true),
             NonLinuxChromeMode::BelowContent
         );
     }
@@ -2441,13 +2656,13 @@ mod tests {
         let mut snap = base_web_snapshot();
         snap.tab_ui = Some(crate::tab_layout::TabUi::DefaultBrowserPrompt);
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::AboveTopStrip {
                 height: snap.content_rect.y + WINDOWS_DEFAULT_BROWSER_CARD_EXTRA_HEIGHT
             }
         );
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, false),
+            compute_non_linux_chrome_mode(&snap, false, false, false),
             NonLinuxChromeMode::AboveFullViewport
         );
     }
@@ -2480,12 +2695,18 @@ mod tests {
             Some(SitePermissionKind::Notifications)
         );
         assert_eq!(
+            map_windows_permission_kind(6),
+            Some(SitePermissionKind::ClipboardRead)
+        );
+        assert_eq!(
             map_windows_permission_kind(9),
             Some(SitePermissionKind::Autoplay)
         );
-        assert_eq!(map_windows_permission_kind(6), None);
+        assert_eq!(map_windows_permission_kind(5), None);
+        assert_eq!(map_windows_permission_kind(11), None);
         assert_eq!(map_windows_permission_kind(0), None);
 
+        assert!(map_macos_media_capture_type(999).is_empty());
         assert_eq!(
             map_macos_media_capture_type(0),
             vec![SitePermissionKind::Camera]
@@ -2513,11 +2734,11 @@ mod tests {
             ],
         });
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, true),
+            compute_non_linux_chrome_mode(&snap, false, false, true),
             NonLinuxChromeMode::AboveFullViewport
         );
         assert_eq!(
-            compute_non_linux_chrome_mode(&snap, false, false),
+            compute_non_linux_chrome_mode(&snap, false, false, false),
             NonLinuxChromeMode::AboveFullViewport
         );
     }

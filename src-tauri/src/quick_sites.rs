@@ -6,7 +6,10 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::security::is_allowed_content_navigation;
+use crate::security::{
+    is_allowed_content_navigation, is_url_like_title, sanitize_title_for_persistence,
+    sanitize_url_for_persistence,
+};
 
 pub const MAX_QUICK_SITES: usize = 6;
 const MAX_TRACKED_SITES: usize = 48;
@@ -187,20 +190,17 @@ fn raw_root_url(url: &Url) -> Option<String> {
 }
 
 fn clean_site_label(url: &Url, raw_title: &str) -> String {
-    let trimmed = raw_title.trim();
-    if !trimmed.is_empty()
-        && !trimmed.starts_with("http://")
-        && !trimmed.starts_with("https://")
-        && trimmed != "New tab"
-    {
-        return trimmed.chars().take(48).collect();
-    }
     let host = canonical_host_for_grouping(url.host_str().unwrap_or("Site"));
-    if let Some(port) = url.port() {
+    let host_fallback = if let Some(port) = url.port() {
         format!("{host}:{port}")
     } else {
         host
+    };
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() || trimmed == "New tab" || is_url_like_title(trimmed, url) {
+        return host_fallback;
     }
+    sanitize_title_for_persistence(trimmed, url, &host_fallback, 48)
 }
 
 impl QuickSiteStore {
@@ -220,13 +220,14 @@ impl QuickSiteStore {
             let Ok(parsed) = Url::parse(&site.url) else {
                 continue;
             };
-            if !is_allowed_content_navigation(&parsed)
-                || is_search_engine_results_page(&parsed)
-                || is_auth_or_utility_site(&parsed)
+            let sanitized = sanitize_url_for_persistence(&parsed);
+            if !is_allowed_content_navigation(&sanitized)
+                || is_search_engine_results_page(&sanitized)
+                || is_auth_or_utility_site(&sanitized)
             {
                 continue;
             }
-            let Some(canon_origin) = canonical_origin(&parsed) else {
+            let Some(canon_origin) = canonical_origin(&sanitized) else {
                 continue;
             };
             if store.dismissed_origins.contains(&site.origin)
@@ -235,6 +236,8 @@ impl QuickSiteStore {
                 continue;
             }
             site.origin = canon_origin.clone();
+            site.url = raw_root_url(&sanitized).unwrap_or_else(|| sanitized.to_string());
+            site.title = clean_site_label(&sanitized, &site.title);
             site.favicon_data_url = site
                 .favicon_data_url
                 .take()
@@ -263,16 +266,36 @@ impl QuickSiteStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create quick sites directory: {err}"))?;
-        }
-        let json = serde_json::to_string_pretty(self)
+        let sanitized_store = Self {
+            version: self.version,
+            sites: self
+                .sites
+                .iter()
+                .filter_map(|site| {
+                    let parsed = Url::parse(site.url.trim()).ok()?;
+                    let sanitized = sanitize_url_for_persistence(&parsed);
+                    if !is_allowed_content_navigation(&sanitized) {
+                        return None;
+                    }
+                    let origin = canonical_origin(&sanitized)?;
+                    Some(QuickSiteRecord {
+                        origin,
+                        url: raw_root_url(&sanitized).unwrap_or_else(|| sanitized.to_string()),
+                        title: clean_site_label(&sanitized, &site.title),
+                        favicon_data_url: site
+                            .favicon_data_url
+                            .clone()
+                            .filter(|s| is_valid_favicon_data_url(s)),
+                        visit_count: site.visit_count,
+                        last_visited_ms: site.last_visited_ms,
+                    })
+                })
+                .collect(),
+            dismissed_origins: self.dismissed_origins.clone(),
+        };
+        let json = serde_json::to_string_pretty(&sanitized_store)
             .map_err(|err| format!("failed to serialize quick sites: {err}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)
-            .map_err(|err| format!("failed to write quick sites temp file: {err}"))?;
-        fs::rename(&tmp, path)
+        crate::platform::paths::write_private_file_atomic(path, json.as_bytes())
             .map_err(|err| format!("failed to commit quick sites file: {err}"))?;
         Ok(())
     }
@@ -288,21 +311,22 @@ impl QuickSiteStore {
         let Ok(parsed) = Url::parse(raw_url.trim()) else {
             return false;
         };
-        if !is_allowed_content_navigation(&parsed)
-            || is_search_engine_results_page(&parsed)
-            || is_auth_or_utility_site(&parsed)
+        let sanitized = sanitize_url_for_persistence(&parsed);
+        if !is_allowed_content_navigation(&sanitized)
+            || is_search_engine_results_page(&sanitized)
+            || is_auth_or_utility_site(&sanitized)
         {
             return false;
         }
-        let Some(origin) = canonical_origin(&parsed) else {
+        let Some(origin) = canonical_origin(&sanitized) else {
             return false;
         };
         if self.dismissed_origins.contains(&origin) {
             return false;
         }
 
-        let label = clean_site_label(&parsed, raw_title);
-        let root_url = raw_root_url(&parsed).unwrap_or_else(|| format!("{origin}/"));
+        let label = clean_site_label(&sanitized, raw_title);
+        let root_url = raw_root_url(&sanitized).unwrap_or_else(|| format!("{origin}/"));
         let sanitized_fav = favicon_data_url.filter(|s| is_valid_favicon_data_url(s));
 
         if let Some(existing) = self.sites.iter_mut().find(|s| s.origin == origin) {
@@ -557,5 +581,116 @@ mod tests {
             store.top_sites()[0].favicon_data_url.as_deref(),
             Some(large.as_str())
         );
+    }
+
+    #[test]
+    fn quick_sites_scrub_credentials_and_url_fallback_titles_across_persistence() {
+        let mut store = QuickSiteStore::default();
+        let raw_url = "https://alice:fakeQsPass@workspace.example.test/projects?access_token=fake_qs_tok#id_token=fake_qs_id";
+        assert!(store.record_visit(
+            raw_url,
+            "HTTPS://alice:fakeQsPass@workspace.example.test/projects?access_token=fake_qs_tok",
+            None,
+            100_000
+        ));
+        assert!(store.record_visit(
+            "https://docs.example.test/home?token=fake_tok_2",
+            "alice:fakeQsPass@docs.example.test/home?token=fake_tok_2",
+            None,
+            160_000
+        ));
+
+        let top = store.top_sites();
+        assert_eq!(top.len(), 2);
+        for site in &top {
+            assert!(!site.url.contains("fakeQsPass"));
+            assert!(!site.url.contains("fake_qs_tok"));
+            assert!(!site.title.contains("fakeQsPass"));
+            assert!(!site.title.contains("fake_qs_tok"));
+            assert!(!site.title.contains("fake_tok_2"));
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("nimble-qs-sanitize-{stamp}.json"));
+        store.save_to_path(&path).expect("save quick sites");
+        let serialized = fs::read_to_string(&path).expect("read quick sites");
+        for secret in [
+            "alice",
+            "fakeQsPass",
+            "fake_qs_tok",
+            "fake_qs_id",
+            "fake_tok_2",
+        ] {
+            assert!(!serialized.contains(secret));
+        }
+
+        // Legacy unsanitized quick_sites.json on disk is scrubbed on load.
+        let legacy = r#"{
+            "version": 1,
+            "sites": [{
+                "origin": "https://legacy.example.test",
+                "url": "https://bob:legacyQsPass@legacy.example.test/app?token=legacy_qs_tok",
+                "title": "https://bob:legacyQsPass@legacy.example.test/app?token=legacy_qs_tok",
+                "visitCount": 3,
+                "lastVisitedMs": 200000
+            }],
+            "dismissedOrigins": []
+        }"#;
+        fs::write(&path, legacy).expect("write legacy quick sites");
+        let loaded = QuickSiteStore::load_from_path(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(loaded.top_sites().len(), 1);
+        assert_eq!(loaded.top_sites()[0].url, "https://legacy.example.test/");
+        assert_eq!(loaded.top_sites()[0].title, "legacy.example.test");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("nimble-qs-priv-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = dir.join("quick_sites.json");
+        let stale_tmp = path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let mut store = QuickSiteStore::default();
+        assert!(store.record_visit("https://example.org/docs", "Example", None, 100_000));
+        store.save_to_path(&path).expect("save private quick sites");
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let loaded = QuickSiteStore::load_from_path(&path);
+        assert_eq!(loaded.top_sites().len(), 1);
+        assert_eq!(loaded.top_sites()[0].origin, "https://example.org");
+
+        let symlink_dest = dir.join("symlink-quick-sites.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(store.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

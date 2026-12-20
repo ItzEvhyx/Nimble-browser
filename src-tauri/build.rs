@@ -31,6 +31,10 @@ fn build_linux_procname_webext() {
         "-fPIC",
         "-O2",
         "-Wall",
+        "-fstack-protector-strong",
+        "-D_FORTIFY_SOURCE=2",
+        "-Wl,-z,relro,-z,now",
+        "-Wl,-z,noexecstack",
         "webext/procname.c",
         "-o",
     ])
@@ -52,7 +56,28 @@ fn build_linux_procname_webext() {
     }
 }
 
+fn emit_os_hardening_linker_flags() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    match target_os.as_str() {
+        "linux" => {
+            // Enforce full RELRO (immediate binding) and non-executable stack on Linux ELF binaries.
+            println!("cargo:rustc-link-arg=-Wl,-z,relro,-z,now");
+            println!("cargo:rustc-link-arg=-Wl,-z,noexecstack");
+        }
+        "windows" if target_env == "msvc" => {
+            // Explicitly enforce ASLR, 64-bit high-entropy ASLR, DEP, and Control Flow Guard.
+            println!("cargo:rustc-link-arg=/DYNAMICBASE");
+            println!("cargo:rustc-link-arg=/HIGHENTROPYVA");
+            println!("cargo:rustc-link-arg=/NXCOMPAT");
+            println!("cargo:rustc-link-arg=/GUARD:CF");
+        }
+        _ => {}
+    }
+}
+
 fn main() {
+    emit_os_hardening_linker_flags();
     build_linux_procname_webext();
     let attributes =
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
@@ -128,6 +153,7 @@ fn main() {
             "save_page_as",
             "create_webapp_shortcut",
             "get_task_manager_snapshot",
+            "get_tab_hover_preview",
             "end_tab_process",
             "reset_preferences_to_defaults",
             "get_default_browser_status",
@@ -143,6 +169,7 @@ fn main() {
             "autofill_active_tab",
             "translate_text",
             "copy_plain_text",
+            "ext_get_disabled_extensions",
             "ext_bettermarks_shortcuts",
             "ext_bettermarks_load_state",
             "ext_bettermarks_save_state",

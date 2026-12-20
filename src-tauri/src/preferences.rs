@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::inspector::{DEFAULT_INSPECTOR_DOCK_WIDTH, clamp_preferred_dock_width};
 use crate::navigation::SearchProvider;
+use crate::security::sanitize_url_for_persistence;
 
 const PREFERENCES_VERSION: u32 = 1;
+const TRANSLATE_ENDPOINT_SECRET_ERR: &str =
+    "Translation endpoint URL cannot include embedded credentials or token parameters.";
 
 pub const ZOOM_STEPS: &[u32] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
 pub const DEFAULT_ZOOM_PERCENT: u32 = 100;
@@ -149,6 +152,8 @@ pub struct UserPreferences {
     pub appearance: AppearanceMode,
     #[serde(default, deserialize_with = "deserialize_browser_layout_lossy")]
     pub browser_layout: BrowserLayout,
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u32,
     #[serde(default)]
     pub startup: StartupPreference,
     #[serde(default)]
@@ -185,12 +190,30 @@ pub struct UserPreferences {
     pub custom_shortcuts: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub confirm_close_multiple_tabs: bool,
+    #[serde(default = "default_true")]
+    pub tab_hover_previews: bool,
+    #[serde(default = "default_true")]
+    pub tab_hover_preview_memory: bool,
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
     pub setup_guide_seen: bool,
     #[serde(default)]
     pub default_browser_prompt_dismissed: bool,
+}
+
+pub const UI_SCALE_PERCENTAGES: &[u32] = &[90, 100, 110, 125, 140, 150];
+
+fn default_ui_scale_percent() -> u32 {
+    100
+}
+
+fn normalize_ui_scale_percent(percent: u32) -> u32 {
+    UI_SCALE_PERCENTAGES
+        .iter()
+        .copied()
+        .min_by_key(|value| value.abs_diff(percent))
+        .unwrap_or(100)
 }
 
 fn default_version() -> u32 {
@@ -314,6 +337,7 @@ impl Default for UserPreferences {
             search_provider: SearchProvider::default(),
             appearance: AppearanceMode::default(),
             browser_layout: BrowserLayout::default(),
+            ui_scale_percent: default_ui_scale_percent(),
             startup: StartupPreference::default(),
             download_behavior: DownloadBehavior::default(),
             download_dir: None,
@@ -332,6 +356,8 @@ impl Default for UserPreferences {
             translate_endpoint: String::new(),
             custom_shortcuts: BTreeMap::new(),
             confirm_close_multiple_tabs: true,
+            tab_hover_previews: true,
+            tab_hover_preview_memory: true,
             onboarding_completed: false,
             setup_guide_seen: false,
             default_browser_prompt_dismissed: false,
@@ -344,6 +370,7 @@ impl Default for UserPreferences {
 pub struct UserPreferencesUpdate {
     pub search_provider: Option<SearchProvider>,
     pub appearance: Option<AppearanceMode>,
+    pub ui_scale_percent: Option<u32>,
     pub startup: Option<StartupPreference>,
     pub download_behavior: Option<DownloadBehavior>,
     /// `Some("")` resets to the default downloads folder; `Some("/path")` sets a custom folder.
@@ -360,6 +387,8 @@ pub struct UserPreferencesUpdate {
     pub translate_endpoint: Option<String>,
     pub custom_shortcuts: Option<BTreeMap<String, String>>,
     pub confirm_close_multiple_tabs: Option<bool>,
+    pub tab_hover_previews: Option<bool>,
+    pub tab_hover_preview_memory: Option<bool>,
     pub onboarding_completed: Option<bool>,
     pub setup_guide_seen: Option<bool>,
     pub default_browser_prompt_dismissed: Option<bool>,
@@ -374,6 +403,7 @@ impl UserPreferences {
             return Self::default();
         };
         prefs.version = PREFERENCES_VERSION;
+        prefs.ui_scale_percent = normalize_ui_scale_percent(prefs.ui_scale_percent);
         prefs.download_dir = sanitize_download_dir(prefs.download_dir.as_deref());
         prefs
             .muted_origins
@@ -392,37 +422,18 @@ impl UserPreferences {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create preferences directory: {err}"))?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|err| format!("failed to serialize preferences: {err}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)
-            .map_err(|err| format!("failed to write preferences temp file: {err}"))?;
-        fs::rename(&tmp, path)
+        crate::platform::paths::write_private_file_atomic(path, json.as_bytes())
             .map_err(|err| format!("failed to commit preferences file: {err}"))?;
         Ok(())
     }
 
     pub fn apply_update(&mut self, update: UserPreferencesUpdate) -> Result<(), String> {
-        if let Some(provider) = update.search_provider {
-            self.search_provider = provider;
-        }
-        if let Some(appearance) = update.appearance {
-            self.appearance = appearance;
-        }
-        if let Some(startup) = update.startup {
-            self.startup = startup;
-        }
-        if let Some(behavior) = update.download_behavior {
-            self.download_behavior = behavior;
-        }
-        if let Some(raw_dir) = update.download_dir {
+        let validated_download_dir = if let Some(raw_dir) = update.download_dir {
             let trimmed = raw_dir.trim();
             if trimmed.is_empty() {
-                self.download_dir = None;
+                Some(None)
             } else {
                 let candidate = PathBuf::from(trimmed);
                 if !candidate.is_absolute() {
@@ -431,8 +442,34 @@ impl UserPreferences {
                 if !candidate.is_dir() {
                     return Err("Download folder does not exist".to_string());
                 }
-                self.download_dir = Some(candidate.to_string_lossy().to_string());
+                Some(Some(candidate.to_string_lossy().to_string()))
             }
+        } else {
+            None
+        };
+        let validated_translate_endpoint = if let Some(endpoint) = update.translate_endpoint {
+            Some(validate_new_translate_endpoint(&endpoint)?)
+        } else {
+            None
+        };
+
+        if let Some(provider) = update.search_provider {
+            self.search_provider = provider;
+        }
+        if let Some(appearance) = update.appearance {
+            self.appearance = appearance;
+        }
+        if let Some(percent) = update.ui_scale_percent {
+            self.ui_scale_percent = normalize_ui_scale_percent(percent);
+        }
+        if let Some(startup) = update.startup {
+            self.startup = startup;
+        }
+        if let Some(behavior) = update.download_behavior {
+            self.download_behavior = behavior;
+        }
+        if let Some(dir) = validated_download_dir {
+            self.download_dir = dir;
         }
         if let Some(mins) = update.tab_sleep_minutes {
             self.tab_sleep_minutes = mins.min(24 * 60);
@@ -471,25 +508,20 @@ impl UserPreferences {
         if let Some(lang) = update.translate_language {
             self.translate_language = sanitize_translate_language(&lang);
         }
-        if let Some(endpoint) = update.translate_endpoint {
-            let trimmed = endpoint.trim();
-            if trimmed.is_empty() {
-                self.translate_endpoint = String::new();
-            } else if let Ok(parsed) = url::Url::parse(trimmed)
-                && matches!(parsed.scheme(), "http" | "https")
-            {
-                self.translate_endpoint = parsed.to_string();
-            } else {
-                return Err(
-                    "Translation endpoint must be a valid http:// or https:// URL".to_string(),
-                );
-            }
+        if let Some(endpoint) = validated_translate_endpoint {
+            self.translate_endpoint = endpoint;
         }
         if let Some(shortcuts) = update.custom_shortcuts {
             self.custom_shortcuts = sanitize_custom_shortcuts(shortcuts);
         }
         if let Some(confirm) = update.confirm_close_multiple_tabs {
             self.confirm_close_multiple_tabs = confirm;
+        }
+        if let Some(hover_previews) = update.tab_hover_previews {
+            self.tab_hover_previews = hover_previews;
+        }
+        if let Some(hover_memory) = update.tab_hover_preview_memory {
+            self.tab_hover_preview_memory = hover_memory;
         }
         if let Some(done) = update.onboarding_completed {
             self.onboarding_completed = done;
@@ -501,6 +533,10 @@ impl UserPreferences {
             self.default_browser_prompt_dismissed = dismissed;
         }
         Ok(())
+    }
+
+    pub fn ui_scale(&self) -> f64 {
+        f64::from(normalize_ui_scale_percent(self.ui_scale_percent)) / 100.0
     }
 
     pub fn effective_shortcut(&self, action: &str) -> &str {
@@ -529,6 +565,46 @@ impl UserPreferences {
         }
         fallback
     }
+}
+
+fn translate_endpoint_has_credentials_or_tokens(parsed: &url::Url) -> bool {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return true;
+    }
+    if sanitize_url_for_persistence(parsed).as_str() != parsed.as_str() {
+        return true;
+    }
+    let has_key_param = |raw: &str| {
+        url::form_urlencoded::parse(raw.as_bytes())
+            .any(|(k, _)| k.trim().eq_ignore_ascii_case("key"))
+    };
+    if parsed.query().is_some_and(has_key_param) {
+        return true;
+    }
+    if let Some(frag) = parsed.fragment() {
+        let frag_query = frag.split_once('?').map(|(_, q)| q).unwrap_or(frag);
+        if frag_query.contains('=') && has_key_param(frag_query.trim_start_matches('!')) {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_new_translate_endpoint(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .ok_or_else(|| {
+            "Translation endpoint must be a valid http:// or https:// URL".to_string()
+        })?;
+    if translate_endpoint_has_credentials_or_tokens(&parsed) {
+        return Err(TRANSLATE_ENDPOINT_SECRET_ERR.to_string());
+    }
+    Ok(parsed.to_string())
 }
 
 fn normalize_host_list(raw: Vec<String>) -> Vec<String> {
@@ -679,6 +755,8 @@ mod tests {
 
         let mut prefs = UserPreferences::load_from_path(&prefs_path);
         assert_eq!(prefs, UserPreferences::default());
+        assert!(prefs.tab_hover_previews);
+        assert!(prefs.tab_hover_preview_memory);
 
         prefs
             .apply_update(UserPreferencesUpdate {
@@ -687,6 +765,8 @@ mod tests {
                 startup: Some(StartupPreference::NewTab),
                 download_behavior: Some(DownloadBehavior::AutoSave),
                 download_dir: Some(custom_dl_dir.to_string_lossy().to_string()),
+                tab_hover_previews: Some(false),
+                tab_hover_preview_memory: Some(false),
                 ..Default::default()
             })
             .expect("valid preferences update");
@@ -698,6 +778,8 @@ mod tests {
         assert_eq!(reloaded.appearance, AppearanceMode::Light);
         assert_eq!(reloaded.startup, StartupPreference::NewTab);
         assert_eq!(reloaded.download_behavior, DownloadBehavior::AutoSave);
+        assert!(!reloaded.tab_hover_previews);
+        assert!(!reloaded.tab_hover_preview_memory);
         assert_eq!(reloaded.inspector_dock_width, 512);
         assert_eq!(
             reloaded.download_dir.as_deref(),
@@ -805,6 +887,216 @@ mod tests {
         }
         assert!(BrowserLayout::parse_strict("obsolete-layout").is_err());
         assert!(BrowserLayout::parse_strict("").is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn rejects_credentials_and_tokens_on_new_translate_endpoint_updates_without_leaking_secrets() {
+        let mut prefs = UserPreferences::default();
+        prefs
+            .apply_update(UserPreferencesUpdate {
+                translate_endpoint: Some("http://127.0.0.1:5000/translate?mode=fast".to_string()),
+                ..Default::default()
+            })
+            .expect("clean local translate endpoint should be accepted");
+        assert_eq!(
+            prefs.translate_endpoint,
+            "http://127.0.0.1:5000/translate?mode=fast"
+        );
+
+        let fake_jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmYWtlLXRyIn0.fakeSigValue1234567890";
+        let rejected_cases = [
+            (
+                "https://alice:fakeTransPass@translate.example.test/translate",
+                &["alice", "fakeTransPass", "translate.example.test"][..],
+            ),
+            (
+                "https://alice@translate.example.test/translate",
+                &["alice", "translate.example.test"][..],
+            ),
+            (
+                "https://:fakeOnlyPass@translate.example.test/translate",
+                &["fakeOnlyPass", "translate.example.test"][..],
+            ),
+            (
+                "https://translate.example.test/translate?api_key=fake_api_key_99",
+                &["fake_api_key_99", "translate.example.test"][..],
+            ),
+            (
+                "https://translate.example.test/translate?token=fake_tok_88&format=text",
+                &["fake_tok_88", "translate.example.test"][..],
+            ),
+            (
+                "https://translate.example.test/translate?key=short_key_77",
+                &["short_key_77", "translate.example.test"][..],
+            ),
+            (
+                "https://translate.example.test/translate#access_token=fake_frag_66",
+                &["fake_frag_66", "translate.example.test"][..],
+            ),
+        ];
+
+        for (candidate, secrets) in rejected_cases {
+            let err = prefs
+                .apply_update(UserPreferencesUpdate {
+                    appearance: Some(AppearanceMode::Light),
+                    translate_endpoint: Some(candidate.to_string()),
+                    ..Default::default()
+                })
+                .expect_err("credential/token endpoint update must be rejected");
+            assert_eq!(err, TRANSLATE_ENDPOINT_SECRET_ERR);
+            for secret in secrets {
+                assert!(
+                    !err.contains(secret),
+                    "error message must not echo sensitive marker `{secret}`"
+                );
+            }
+            // Existing endpoint and unrelated preferences stay intact (no silent redirect to Google).
+            assert_eq!(
+                prefs.translate_endpoint,
+                "http://127.0.0.1:5000/translate?mode=fast"
+            );
+            assert_eq!(prefs.appearance, AppearanceMode::Dark);
+        }
+
+        let jwt_err = prefs
+            .apply_update(UserPreferencesUpdate {
+                translate_endpoint: Some(format!(
+                    "https://translate.example.test/translate?ctx={fake_jwt}"
+                )),
+                ..Default::default()
+            })
+            .expect_err("JWT parameter must be rejected");
+        assert_eq!(jwt_err, TRANSLATE_ENDPOINT_SECRET_ERR);
+        assert!(!jwt_err.contains(fake_jwt));
+
+        // Explicit empty string clears the endpoint back to default.
+        prefs
+            .apply_update(UserPreferencesUpdate {
+                translate_endpoint: Some(String::new()),
+                ..Default::default()
+            })
+            .expect("explicit clear should succeed");
+        assert!(prefs.translate_endpoint.is_empty());
+    }
+
+    #[test]
+    fn preserves_existing_translate_endpoint_on_load_without_silently_redirecting_to_google() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nimble-translate-legacy-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let prefs_path = temp_dir.join("preferences.json");
+
+        let legacy_endpoint =
+            "https://legacyUser:legacyPass@translate.internal.test/translate?api_key=legacy_key";
+        fs::write(
+            &prefs_path,
+            format!(
+                r#"{{"version":1,"translateEndpoint":"{legacy_endpoint}","appearance":"dark"}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut loaded = UserPreferences::load_from_path(&prefs_path);
+        assert!(
+            !loaded.translate_endpoint.is_empty(),
+            "existing translation endpoint must never be cleared to empty (Google fallback)"
+        );
+        assert_eq!(loaded.translate_endpoint, legacy_endpoint);
+
+        // Updating unrelated preferences keeps the existing endpoint intact.
+        loaded
+            .apply_update(UserPreferencesUpdate {
+                appearance: Some(AppearanceMode::Light),
+                ..Default::default()
+            })
+            .expect("unrelated update should succeed");
+        assert_eq!(loaded.translate_endpoint, legacy_endpoint);
+
+        // Trying to save a new credentialed endpoint is rejected while preserving the existing one.
+        let err = loaded
+            .apply_update(UserPreferencesUpdate {
+                translate_endpoint: Some(
+                    "https://newUser:newPass@translate.other.test/translate".to_string(),
+                ),
+                ..Default::default()
+            })
+            .expect_err("new credentialed update must fail");
+        assert_eq!(err, TRANSLATE_ENDPOINT_SECRET_ERR);
+        assert_eq!(loaded.translate_endpoint, legacy_endpoint);
+
+        // Replacing with a clean endpoint succeeds.
+        loaded
+            .apply_update(UserPreferencesUpdate {
+                translate_endpoint: Some("https://translate.internal.test/translate".to_string()),
+                ..Default::default()
+            })
+            .expect("clean replacement endpoint should succeed");
+        assert_eq!(
+            loaded.translate_endpoint,
+            "https://translate.internal.test/translate"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir =
+            std::env::temp_dir().join(format!("nimble-prefs-priv-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let sentinel = temp_dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let prefs_path = temp_dir.join("preferences.json");
+        let stale_tmp = prefs_path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let prefs = UserPreferences {
+            appearance: AppearanceMode::Light,
+            ..Default::default()
+        };
+        prefs.save_to_path(&prefs_path).expect("save preferences");
+
+        let mode = fs::symlink_metadata(&prefs_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            UserPreferences::load_from_path(&prefs_path).appearance,
+            AppearanceMode::Light
+        );
+
+        let symlink_dest = temp_dir.join("symlink-preferences.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(prefs.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

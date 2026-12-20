@@ -1,3 +1,24 @@
+export type ExtensionPermission =
+  | "bookmarks.storage"
+  | "tabs.readWeb"
+  | "tabs.openWeb"
+  | "files.importExport"
+  | "network.favicons"
+  | "network.remoteBackgrounds"
+  | "ui.appearance"
+  | "ui.shortcuts";
+
+export const EXTENSION_PERMISSION_LABELS: Record<ExtensionPermission, string> = {
+  "bookmarks.storage": "Store bookmarks and local themes in Nimble profile",
+  "tabs.readWeb": "Read titles and URLs of open web tabs (excludes internal pages)",
+  "tabs.openWeb": "Open http(s) bookmarks in browser tabs",
+  "files.importExport": "Import and export bookmark JSON files you select",
+  "network.favicons": "Fetch website icons directly from bookmarked origins",
+  "network.remoteBackgrounds": "Download HTTPS background images you import",
+  "ui.appearance": "Read Nimble dark/light appearance mode",
+  "ui.shortcuts": "Register keyboard shortcuts for this extension",
+};
+
 export interface ExtensionCommandDef {
   id: string;
   label: string;
@@ -18,6 +39,8 @@ export interface BuiltInExtensionManifest {
   description: string;
   iconUrl: string;
   shortcutHint?: string;
+  permissions: readonly ExtensionPermission[];
+  blockedInternalSchemes: readonly string[];
   overlay: ExtensionOverlaySpec;
   commands: ExtensionCommandDef[];
 }

@@ -66,22 +66,57 @@ export function loadFontPanelFonts(): Promise<void> {
   return loadGoogleFontParams(FONT_PANEL_CSS);
 }
 
+const ALLOWED_GOOGLE_FONT_ORIGIN = "https://fonts.googleapis.com";
+const MAX_FONT_URL_LEN = 512;
+const MAX_FONT_FAMILY_LEN = 64;
+
+/**
+ * Validates that a custom font stylesheet URL points strictly to Google Fonts' HTTPS CSS2 API
+ * with no embedded userinfo, non-standard port, fragment, or arbitrary third-party host.
+ */
+export function isAllowedGoogleFontStylesheetUrl(rawUrl: string): boolean {
+  if (!rawUrl || rawUrl.length > MAX_FONT_URL_LEN) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.origin !== ALLOWED_GOOGLE_FONT_ORIGIN) return false;
+    if (parsed.pathname !== "/css2") return false;
+    if (parsed.username || parsed.password || parsed.hash) return false;
+    const family = parsed.searchParams.get("family");
+    return Boolean(family && family.trim().length > 0);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sanitizes a user-supplied custom font family name so it cannot break out of CSS
+ * `font-family: '<name>', sans-serif` declarations or inject arbitrary CSS tokens.
+ */
+export function sanitizeCustomFontFamily(raw: string): string | null {
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (!collapsed || collapsed.length > MAX_FONT_FAMILY_LEN) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9 -]*$/.test(collapsed)) return null;
+  return collapsed;
+}
+
 export function loadFontFromUrl(url: string): void {
-  if (!url || LOADED_FONT_HREFS.has(url)) return;
-  LOADED_FONT_HREFS.add(url);
-  fetch(url, { method: "HEAD" })
+  if (!isAllowedGoogleFontStylesheetUrl(url) || LOADED_FONT_HREFS.has(url)) return;
+  const canonicalUrl = new URL(url.trim()).toString();
+  if (LOADED_FONT_HREFS.has(canonicalUrl)) return;
+  LOADED_FONT_HREFS.add(canonicalUrl);
+  fetch(canonicalUrl, { method: "HEAD" })
     .then((res) => {
       const ct = res.headers.get("content-type") || "";
       if (res.ok && ct.includes("text/css")) {
         const link = document.createElement("link");
         link.rel = "stylesheet";
-        link.href = url;
+        link.href = canonicalUrl;
         document.head.appendChild(link);
       } else {
-        LOADED_FONT_HREFS.delete(url);
+        LOADED_FONT_HREFS.delete(canonicalUrl);
       }
     })
     .catch(() => {
-      LOADED_FONT_HREFS.delete(url);
+      LOADED_FONT_HREFS.delete(canonicalUrl);
     });
 }

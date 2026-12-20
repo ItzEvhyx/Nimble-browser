@@ -131,10 +131,72 @@ fn handle_connection(mut stream: TcpStream, addr: SocketAddr) -> std::io::Result
         return Ok(());
     }
 
+    if req_path.trim_end_matches('/') == "/new-tab.js" {
+        const NEW_TAB_JS: &str = r#"(function () {
+  const count = Number(document.body.dataset.wallpaperCount);
+  const wallpaper = document.getElementById("wallpaper");
+  const picker = document.getElementById("wallpaper-picker");
+  const number = document.getElementById("wallpaper-number");
+  let index = 0;
+  let requestToken = 0;
+
+  function showWallpaper(next) {
+    index = (next + count) % count;
+    const url = "/wallpaper/" + index;
+    number.textContent = (index + 1) + " / " + count;
+    const token = ++requestToken;
+
+    const preloader = new Image();
+    preloader.decoding = "async";
+    preloader.onload = () => {
+      if (token !== requestToken) return;
+      wallpaper.src = url;
+      wallpaper.hidden = false;
+      document.body.dataset.wallpaperOpen = "true";
+    };
+    preloader.onerror = () => {
+      if (token !== requestToken) return;
+      wallpaper.hidden = true;
+      delete document.body.dataset.wallpaperOpen;
+    };
+    preloader.src = url;
+  }
+
+  wallpaper.addEventListener("load", () => {
+    wallpaper.hidden = false;
+    document.body.dataset.wallpaperOpen = "true";
+  });
+  wallpaper.addEventListener("error", () => {
+    wallpaper.hidden = true;
+    delete document.body.dataset.wallpaperOpen;
+  });
+  if (count > 0) {
+    if (!wallpaper.getAttribute("src")) {
+      showWallpaper(index);
+    } else {
+      number.textContent = (index + 1) + " / " + count;
+    }
+    picker.hidden = count < 2;
+    document.getElementById("previous-wallpaper").addEventListener("click", () => showWallpaper(index - 1));
+    document.getElementById("next-wallpaper").addEventListener("click", () => showWallpaper(index + 1));
+  } else {
+    delete document.body.dataset.wallpaperOpen;
+  }
+})();
+"#;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            NEW_TAB_JS.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(NEW_TAB_JS.as_bytes())?;
+        return stream.flush();
+    }
+
     if let Some(index) = parse_wallpaper_index(req_path) {
         if let Some(entry) = bundled_wallpaper_by_index(index) {
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nCache-Control: public, max-age=3600, immutable\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: public, max-age=3600, immutable\r\nConnection: close\r\n\r\n",
                 entry.bytes.len()
             );
             stream.write_all(header.as_bytes())?;
@@ -147,18 +209,25 @@ fn handle_connection(mut stream: TcpStream, addr: SocketAddr) -> std::io::Result
         return stream.flush();
     }
 
-    let body = if req_path.trim_end_matches('/') == "/new-tab" {
-        include_str!("new-tab.html")
-            .replace("__WALLPAPER_COUNT__", &DEFAULT_WALLPAPERS.len().to_string())
+    let is_new_tab = req_path.trim_end_matches('/') == "/new-tab";
+    let (body, csp) = if is_new_tab {
+        (
+            include_str!("new-tab.html")
+                .replace("__WALLPAPER_COUNT__", &DEFAULT_WALLPAPERS.len().to_string()),
+            "default-src 'none'; script-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+        )
     } else {
         let names: Vec<String> = DEFAULT_WALLPAPERS
             .iter()
             .map(|entry| entry.filename.to_string())
             .collect();
-        render_fixture_html(addr, &names)
+        (
+            render_fixture_html(addr, &names),
+            "default-src 'none'; script-src 'self' 'unsafe-inline'; img-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+        )
     };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: {csp}\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );

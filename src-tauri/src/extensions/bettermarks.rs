@@ -8,13 +8,21 @@ use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::extensions::is_safe_asset_id;
+use crate::security::{
+    sanitize_embedded_urls_in_text, sanitize_title_for_persistence, sanitize_url_for_persistence,
+};
 use crate::wallpapers::write_file_atomic;
 
 pub const BETTERMARKS_EXT_ID: &str = "bettermarks";
 const STATE_VERSION: u32 = 1;
 const MAX_BG_BYTES: usize = 15 * 1024 * 1024;
+const MAX_BG_DIMENSION_PX: u32 = 8192;
+const MAX_CATEGORIES: usize = 100;
+const MAX_TOTAL_BOOKMARKS: usize = 5_000;
+const MAX_CUSTOM_FONTS: usize = 50;
 const MAX_CACHED_FAVICONS: usize = 400;
 const LOCAL_ASSET_PREFIX: &str = "local-asset:";
 
@@ -216,10 +224,11 @@ impl BetterMarksStore {
         let backgrounds_dir = root_dir.join("backgrounds");
         let favicons_dir = root_dir.join("favicons");
 
-        let state = fs::read_to_string(&state_path)
+        let mut state = fs::read_to_string(&state_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<BetterMarksState>(&raw).ok())
             .unwrap_or_default();
+        Self::sanitize_state(&mut state);
 
         Self {
             state_path,
@@ -249,13 +258,10 @@ impl BetterMarksStore {
             next.settings.custom_shortcuts = Some(BetterMarksShortcutMap::default());
         }
         Self::dehydrate_state(&mut next);
+        Self::sanitize_state(&mut next);
         let json = serde_json::to_vec_pretty(&next)
             .map_err(|err| format!("failed to serialize BetterMarks state: {err}"))?;
-        if let Some(parent) = self.state_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create BetterMarks directory: {err}"))?;
-        }
-        write_file_atomic(&self.state_path, &json)
+        crate::platform::paths::write_private_file_atomic(&self.state_path, &json)
             .map_err(|err| format!("failed to persist BetterMarks state: {err}"))?;
         self.state = next;
         Ok(())
@@ -269,8 +275,16 @@ impl BetterMarksStore {
         let comma = data_url
             .find(',')
             .ok_or_else(|| "invalid image data URL".to_string())?;
-        let header = &data_url[..comma];
-        if !header.starts_with("data:image/") || !header.contains(";base64") {
+        let header = data_url[..comma].trim().to_ascii_lowercase();
+        let allowed_raster = matches!(
+            header.as_str(),
+            "data:image/png;base64"
+                | "data:image/jpeg;base64"
+                | "data:image/jpg;base64"
+                | "data:image/webp;base64"
+                | "data:image/gif;base64"
+        );
+        if !allowed_raster {
             return Err("unsupported image data URL format".to_string());
         }
         let encoded = &data_url[comma + 1..];
@@ -287,6 +301,16 @@ impl BetterMarksStore {
     ) -> Result<SavedBgAsset, String> {
         if bytes.is_empty() || bytes.len() > MAX_BG_BYTES {
             return Err("background image size is out of bounds".to_string());
+        }
+        let reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|err| format!("invalid background image: {err}"))?;
+        let (width, height) = reader
+            .into_dimensions()
+            .map_err(|err| format!("invalid background image dimensions: {err}"))?;
+        if width == 0 || height == 0 || width > MAX_BG_DIMENSION_PX || height > MAX_BG_DIMENSION_PX
+        {
+            return Err("background image dimensions exceed safe bounds".to_string());
         }
         let decoded = image::load_from_memory(bytes)
             .map_err(|err| format!("invalid background image: {err}"))?;
@@ -423,6 +447,235 @@ impl BetterMarksStore {
             }
         }
     }
+
+    fn sanitize_state(state: &mut BetterMarksState) {
+        state.settings.bg = sanitize_bettermarks_bg_value(&state.settings.bg);
+        if let Some(ref mut bg) = state.settings.favourites_bg {
+            *bg = sanitize_bettermarks_bg_value(bg);
+        }
+        if let Some(ref mut bg) = state.settings.import_bg {
+            *bg = sanitize_bettermarks_bg_value(bg);
+        }
+        if let Some(ref mut bg) = state.settings.modal_bg {
+            *bg = sanitize_bettermarks_bg_value(bg);
+        }
+        // Only retain valid Google Fonts CSS2 custom fonts with safe family names.
+        state.settings.custom_fonts.retain_mut(|font| {
+            let Some(clean_family) = sanitize_bettermarks_font_family(&font.family) else {
+                return false;
+            };
+            let Some(clean_url) = sanitize_google_font_stylesheet_url(&font.url) else {
+                return false;
+            };
+            font.family = clean_family;
+            font.url = clean_url;
+            if font.label.trim().is_empty() {
+                font.label = font.family.clone();
+            } else if font.label.chars().count() > 64 {
+                font.label = font.label.chars().take(64).collect();
+            }
+            true
+        });
+        if state.settings.custom_fonts.len() > MAX_CUSTOM_FONTS {
+            state.settings.custom_fonts.truncate(MAX_CUSTOM_FONTS);
+        }
+
+        if state.categories.len() > MAX_CATEGORIES {
+            state.categories.truncate(MAX_CATEGORIES);
+        }
+        let mut total_bookmarks = 0usize;
+        for cat in &mut state.categories {
+            if let Some(ref mut bg) = cat.bg {
+                *bg = sanitize_bettermarks_bg_value(bg);
+            }
+            let remaining = MAX_TOTAL_BOOKMARKS.saturating_sub(total_bookmarks);
+            if cat.bookmarks.len() > remaining {
+                cat.bookmarks.truncate(remaining);
+            }
+            for bm in &mut cat.bookmarks {
+                bm.url = sanitize_bettermarks_url(&bm.url);
+                bm.name = sanitize_bettermarks_bookmark_name(&bm.name, &bm.url);
+            }
+            total_bookmarks += cat.bookmarks.len();
+        }
+    }
+}
+
+fn sanitize_bettermarks_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return sanitize_url_for_persistence(&parsed).to_string();
+    }
+    if !trimmed.contains(char::is_whitespace)
+        && let Ok(synthetic) = Url::parse(&format!("https://{trimmed}"))
+    {
+        let sanitized = sanitize_url_for_persistence(&synthetic);
+        if sanitized.as_str() != synthetic.as_str() {
+            let stripped = sanitized
+                .as_str()
+                .strip_prefix("https://")
+                .unwrap_or(sanitized.as_str());
+            return if !trimmed.ends_with('/') && stripped.ends_with('/') && !trimmed.contains('/') {
+                stripped.trim_end_matches('/').to_string()
+            } else {
+                stripped.to_string()
+            };
+        }
+    }
+    sanitize_embedded_urls_in_text(trimmed)
+}
+
+fn sanitize_bettermarks_bookmark_name(raw_name: &str, sanitized_url: &str) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed == "New tab" {
+        return raw_name.to_string();
+    }
+    if let Ok(parsed) = Url::parse(sanitized_url) {
+        let max_chars = raw_name.chars().count().max(160);
+        return sanitize_title_for_persistence(raw_name, &parsed, raw_name, max_chars);
+    }
+    sanitize_embedded_urls_in_text(raw_name)
+}
+
+fn sanitize_bettermarks_font_family(raw: &str) -> Option<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.len() > 64 {
+        return None;
+    }
+    let bytes = collapsed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
+    {
+        return None;
+    }
+    Some(collapsed)
+}
+
+fn sanitize_google_font_stylesheet_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let sanitized = sanitize_url_for_persistence(&parsed);
+    if sanitized.scheme() != "https"
+        || !sanitized
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("fonts.googleapis.com"))
+        || sanitized.port().is_some()
+        || sanitized.path() != "/css2"
+        || !sanitized.username().is_empty()
+        || sanitized.password().is_some()
+        || sanitized.fragment().is_some()
+    {
+        return None;
+    }
+    let has_family = sanitized
+        .query_pairs()
+        .any(|(k, v)| k == "family" && !v.trim().is_empty());
+    if !has_family {
+        return None;
+    }
+    Some(sanitized.to_string())
+}
+
+fn sanitize_bettermarks_bg_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(LOCAL_ASSET_PREFIX) {
+        let id = trimmed.trim_start_matches(LOCAL_ASSET_PREFIX);
+        return if is_safe_asset_id(id) {
+            trimmed.to_string()
+        } else {
+            default_bg()
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        // Reject executable `data:image/svg+xml` or non-raster payloads.
+        let allowed_raster = lower.starts_with("data:image/png;base64,")
+            || lower.starts_with("data:image/jpeg;base64,")
+            || lower.starts_with("data:image/jpg;base64,")
+            || lower.starts_with("data:image/webp;base64,")
+            || lower.starts_with("data:image/gif;base64,");
+        if allowed_raster && !trimmed.contains(['\'', '"', '\\', ';', '{', '}', '\r', '\n']) {
+            return trimmed.to_string();
+        }
+        return default_bg();
+    }
+    if trimmed.contains([';', '{', '}', '\\', '\r', '\n']) {
+        return default_bg();
+    }
+    if !lower.contains("http://")
+        && !lower.contains("https://")
+        && !lower.contains("file://")
+        && !lower.contains("blob:")
+    {
+        return raw.to_string();
+    }
+    if let Ok(parsed) = Url::parse(raw.trim())
+        && matches!(parsed.scheme(), "http" | "https" | "file" | "blob")
+    {
+        return sanitize_url_for_persistence(&parsed).to_string();
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    while cursor < raw.len() {
+        let rest_lower = &lower[cursor..];
+        let Some(rel_idx) = rest_lower.find("url(") else {
+            out.push_str(&sanitize_embedded_urls_in_text(&raw[cursor..]));
+            break;
+        };
+        let abs_start = cursor + rel_idx;
+        out.push_str(&sanitize_embedded_urls_in_text(&raw[cursor..abs_start]));
+        let content_start = abs_start + 4;
+        let Some(close_rel) = raw[content_start..].find(')') else {
+            out.push_str(&sanitize_embedded_urls_in_text(&raw[abs_start..]));
+            break;
+        };
+        let close_abs = content_start + close_rel;
+        let inner = &raw[content_start..close_abs];
+        let inner_trimmed = inner.trim();
+        let (quote, unquoted) = if (inner_trimmed.starts_with('\'')
+            && inner_trimmed.ends_with('\'')
+            && inner_trimmed.len() >= 2)
+            || (inner_trimmed.starts_with('"')
+                && inner_trimmed.ends_with('"')
+                && inner_trimmed.len() >= 2)
+        {
+            (
+                Some(&inner_trimmed[..1]),
+                &inner_trimmed[1..inner_trimmed.len() - 1],
+            )
+        } else {
+            (None, inner_trimmed)
+        };
+        if let Ok(parsed) = Url::parse(unquoted.trim())
+            && matches!(parsed.scheme(), "http" | "https" | "file" | "blob")
+        {
+            let sanitized = sanitize_url_for_persistence(&parsed);
+            out.push_str(&raw[abs_start..content_start]);
+            if let Some(q) = quote {
+                out.push_str(q);
+                out.push_str(sanitized.as_str());
+                out.push_str(q);
+            } else {
+                out.push_str(sanitized.as_str());
+            }
+            out.push(')');
+        } else {
+            out.push_str(&raw[abs_start..=close_abs]);
+        }
+        cursor = close_abs + 1;
+    }
+    out
 }
 
 fn favicon_cache_key(domain: &str) -> Option<String> {
@@ -825,5 +1078,299 @@ mod tests {
         assert!(!matches_shortcut_combo(
             "Ctrl+", true, false, false, false, ""
         ));
+    }
+
+    #[test]
+    fn sanitizes_bettermarks_links_titles_and_remote_urls_on_save_while_preserving_safe_urls() {
+        let (dir, mut store) = temp_store("sanitize-urls");
+        let fake_jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmYWtlLWJtIn0.fakeSigValue1234567890";
+
+        let mut next = BetterMarksState::default();
+        next.settings.bg =
+            "url('https://alice:fakeBgPass@cdn.example.test/bg.jpg?access_token=fake_bg_tok&w=1920') center/cover no-repeat"
+                .to_string();
+        next.settings.favourites_bg = Some(
+            "https://alice:fakeFavPass@cdn.example.test/fav.jpg?api_key=fake_fav_key&size=lg"
+                .to_string(),
+        );
+        next.settings.custom_fonts.push(BetterMarksCustomFont {
+            label: "Custom Sans".to_string(),
+            family: "Custom Sans".to_string(),
+            url: "https://bob:fakeFontPass@fonts.googleapis.com/css2?family=Inter:wght@400;700&token=fake_font_tok"
+                .to_string(),
+        });
+        next.categories.push(BetterMarksCategory {
+            id: "cat_sec".to_string(),
+            name: "Links".to_string(),
+            bg: Some(
+                "https://cat:fakeCatPass@cdn.example.test/cat.png?X-Amz-Signature=deadbeef&v=2"
+                    .to_string(),
+            ),
+            bg_asset_id: None,
+            bg_public_id: None,
+            bookmarks: vec![
+                BetterMarksBookmark {
+                    id: "bm_cred".to_string(),
+                    name: "https://alice:fakePass99@docs.example.test/guide?page=2&access_token=fake_tok_123&sort=asc#section-2"
+                        .to_string(),
+                    url: "https://alice:fakePass99@docs.example.test/guide?page=2&access_token=fake_tok_123&sort=asc#section-2"
+                        .to_string(),
+                    pinned: true,
+                },
+                BetterMarksBookmark {
+                    id: "bm_oauth".to_string(),
+                    name: "App Dashboard".to_string(),
+                    url: format!(
+                        "https://app.example.test/oauth/callback?code=fake_code_987&state=fake_st&tab=home#id_token={fake_jwt}"
+                    ),
+                    pinned: false,
+                },
+                BetterMarksBookmark {
+                    id: "bm_file".to_string(),
+                    name: "Local Manual".to_string(),
+                    url: "file:///home/user/docs/guide.html?view=print#chapter-3".to_string(),
+                    pinned: false,
+                },
+                BetterMarksBookmark {
+                    id: "bm_safe".to_string(),
+                    name: "Video Note".to_string(),
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s#comments".to_string(),
+                    pinned: false,
+                },
+                BetterMarksBookmark {
+                    id: "bm_legacy_text".to_string(),
+                    name: "Legacy Note".to_string(),
+                    url: "not-a-standard-url".to_string(),
+                    pinned: false,
+                },
+            ],
+        });
+
+        store.save_state(next).expect("save sanitized state");
+
+        let raw = fs::read_to_string(dir.join("state.json")).expect("read state.json");
+        for secret in [
+            "fakePass99",
+            "fake_tok_123",
+            "fake_code_987",
+            "fake_st",
+            fake_jwt,
+            "fakeBgPass",
+            "fake_bg_tok",
+            "fakeFavPass",
+            "fake_fav_key",
+            "fakeFontPass",
+            "fake_font_tok",
+            "fakeCatPass",
+            "deadbeef",
+        ] {
+            assert!(
+                !raw.contains(secret),
+                "state.json must not contain secret marker `{secret}`"
+            );
+        }
+
+        let reloaded = BetterMarksStore::load_from_dir(dir.clone()).load_hydrated();
+        assert_eq!(reloaded.categories.len(), 1);
+        let bms = &reloaded.categories[0].bookmarks;
+        assert_eq!(bms.len(), 5, "all existing bookmarks must be preserved");
+        assert_eq!(
+            bms[0].url,
+            "https://docs.example.test/guide?page=2&sort=asc#section-2"
+        );
+        assert_eq!(
+            bms[0].name,
+            "https://docs.example.test/guide?page=2&sort=asc#section-2"
+        );
+        assert_eq!(
+            bms[1].url,
+            "https://app.example.test/oauth/callback?tab=home"
+        );
+        assert_eq!(bms[1].name, "App Dashboard");
+        assert_eq!(
+            bms[2].url,
+            "file:///home/user/docs/guide.html?view=print#chapter-3"
+        );
+        assert_eq!(
+            bms[3].url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s#comments"
+        );
+        assert_eq!(bms[4].url, "not-a-standard-url");
+        assert_eq!(
+            reloaded.settings.bg,
+            "url('https://cdn.example.test/bg.jpg?w=1920') center/cover no-repeat"
+        );
+        assert_eq!(
+            reloaded.settings.favourites_bg.as_deref(),
+            Some("https://cdn.example.test/fav.jpg?size=lg")
+        );
+        assert_eq!(
+            reloaded.settings.custom_fonts[0].url,
+            "https://fonts.googleapis.com/css2?family=Inter%3Awght%40400%3B700"
+        );
+        assert_eq!(
+            reloaded.categories[0].bg.as_deref(),
+            Some("https://cdn.example.test/cat.png?v=2")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_legacy_bettermarks_state_scrubs_secrets_without_deleting_bookmarks() {
+        let (dir, _) = temp_store("legacy-load");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("state.json"),
+            r#"{
+              "version": 1,
+              "categories": [
+                {
+                  "id": "cat_legacy",
+                  "name": "Legacy",
+                  "bookmarks": [
+                    {
+                      "id": "bm_1",
+                      "name": "Internal Docs",
+                      "url": "https://user:legacySecret@docs.example.test/start?page=1&api_key=legacy_api_key#intro",
+                      "pinned": true
+                    },
+                    {
+                      "id": "bm_2",
+                      "name": "Local HTML",
+                      "url": "file:///tmp/notes.html#top",
+                      "pinned": false
+                    }
+                  ]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = BetterMarksStore::load_from_dir(dir.clone()).load_hydrated();
+        let bms = &loaded.categories[0].bookmarks;
+        assert_eq!(bms.len(), 2);
+        assert_eq!(bms[0].url, "https://docs.example.test/start?page=1#intro");
+        assert_eq!(bms[0].name, "Internal Docs");
+        assert_eq!(bms[1].url, "file:///tmp/notes.html#top");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_state_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (dir, mut store) = temp_store("priv-state");
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let state_path = dir.join("state.json");
+        let stale_tmp = state_path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let mut next = BetterMarksState::default();
+        next.categories.push(BetterMarksCategory {
+            id: "cat_priv".to_string(),
+            name: "Private".to_string(),
+            bg: None,
+            bg_asset_id: None,
+            bg_public_id: None,
+            bookmarks: vec![BetterMarksBookmark {
+                id: "bm_priv".to_string(),
+                name: "Docs".to_string(),
+                url: "https://example.org/docs".to_string(),
+                pinned: false,
+            }],
+        });
+        store.save_state(next.clone()).expect("save private state");
+
+        let mode = fs::symlink_metadata(&state_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let reloaded = BetterMarksStore::load_from_dir(dir.clone()).load_hydrated();
+        assert_eq!(reloaded.categories.len(), 1);
+        assert_eq!(
+            reloaded.categories[0].bookmarks[0].url,
+            "https://example.org/docs"
+        );
+
+        // Destination symlink refusal for state.json.
+        fs::remove_file(&state_path).unwrap();
+        symlink(&sentinel, &state_path).unwrap();
+        assert!(store.save_state(next).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_svg_backgrounds_arbitrary_font_urls_and_enforces_state_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "nimble-bm-sec-{}-{}",
+            std::process::id(),
+            BG_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = BetterMarksStore::load_from_dir(dir.clone());
+
+        // Reject executable SVG data URL in save_background_data_url.
+        assert!(
+            store
+                .save_background_data_url("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", None)
+                .is_err()
+        );
+
+        // Sanitize custom fonts (strip non-Google-Fonts and CSS breakout names) and SVG/breakout bg.
+        let mut next = BetterMarksState::default();
+        next.settings.bg = "data:image/svg+xml;base64,PHN2Zz4=".to_string();
+        next.settings.modal_bg = Some("#fff; background: url(https://evil.test)".to_string());
+        next.settings.custom_fonts = vec![
+            BetterMarksCustomFont {
+                label: "Good".to_string(),
+                family: "Inter".to_string(),
+                url: "https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap"
+                    .to_string(),
+            },
+            BetterMarksCustomFont {
+                label: "EvilHost".to_string(),
+                family: "Evil".to_string(),
+                url: "https://evil.example/evil.css?family=Evil".to_string(),
+            },
+            BetterMarksCustomFont {
+                label: "EvilBreakout".to_string(),
+                family: "Nunito'; } body { color: red } /*".to_string(),
+                url: "https://fonts.googleapis.com/css2?family=Nunito&display=swap".to_string(),
+            },
+        ];
+        store.save_state(next).expect("save sanitized state");
+        let hydrated = store.load_hydrated();
+        assert_eq!(hydrated.settings.bg, default_bg());
+        assert_eq!(
+            hydrated.settings.modal_bg.as_deref(),
+            Some(default_bg().as_str())
+        );
+        assert_eq!(hydrated.settings.custom_fonts.len(), 1);
+        assert_eq!(hydrated.settings.custom_fonts[0].family, "Inter");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -573,7 +573,7 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
       }
     });
 
-    // Silently check for signed updates once per app session (3s after launch, just like Thocci)
+    // Check for signed updates after this regular window starts.
     if (!state.privateMode && !state.appMode) {
       setTimeout(() => {
         void runUpdateCheck({ silent: true });

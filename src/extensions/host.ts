@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { ShellSnapshot } from "../types";
-import { bindExtensionBridge } from "./bridge";
+import { bindExtensionBridge, isWebTabAccessibleToExtensions } from "./bridge";
 import { CategorizeOverlayController } from "./bettermarks/categorize-overlay";
 import { BETTERMARKS_DEFAULT_SHORTCUTS, BETTERMARKS_EXTENSION_ID } from "./bettermarks/manifest";
 import { getBuiltInExtension, renderExtensionsPopupList } from "./registry";
@@ -24,18 +25,32 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   let activeIframe: HTMLIFrameElement | null = null;
   let closeTimer: number | undefined;
   let noticeTimer: number | undefined;
+  let disabledExtensions = new Set<string>();
   let cachedShortcuts: BetterMarksShortcutMap = { ...BETTERMARKS_DEFAULT_SHORTCUTS };
   let currentAppearance: "dark" | "light" =
     document.documentElement.dataset.appearance === "light" ? "light" : "dark";
 
   const categorizeOverlay = new CategorizeOverlayController();
 
+  function applyDisabledExtensions(ids: string[]): void {
+    disabledExtensions = new Set(ids.map((id) => id.trim().toLowerCase()).filter(Boolean));
+    if (activeExtensionId && disabledExtensions.has(activeExtensionId)) {
+      closeExtension();
+    }
+    if (disabledExtensions.has(BETTERMARKS_EXTENSION_ID) && categorizeOverlay.isOpen()) {
+      categorizeOverlay.close();
+    }
+    refreshExtensionsMenu();
+  }
+
   function refreshExtensionsMenu(): void {
     renderExtensionsPopupList(extensionsListEl, {
       shortcutHints: {
         [BETTERMARKS_EXTENSION_ID]: cachedShortcuts._execute_action,
       },
+      disabledIds: disabledExtensions,
       onLaunch: (extensionId) => {
+        if (disabledExtensions.has(extensionId)) return;
         void (async () => {
           await options.dismissToolbarOverlays();
           openExtension(extensionId);
@@ -43,6 +58,20 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       },
     });
   }
+
+  void invoke<string[]>("ext_get_disabled_extensions")
+    .then((ids) => {
+      applyDisabledExtensions(Array.isArray(ids) ? ids : []);
+    })
+    .catch(() => {
+      refreshExtensionsMenu();
+    });
+
+  void listen<string[]>("nimble://extensions-killswitch-updated", (event) => {
+    if (Array.isArray(event.payload)) {
+      applyDisabledExtensions(event.payload);
+    }
+  }).catch(() => {});
 
   void invoke<BetterMarksShortcutMap>("ext_bettermarks_shortcuts")
     .then((shortcuts) => {
@@ -57,6 +86,9 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     getSnapshot: options.getSnapshot,
     onSnapshot: options.onSnapshot,
     getAppearance: () => currentAppearance,
+    getActiveManifest: () =>
+      activeExtensionId ? (getBuiltInExtension(activeExtensionId) ?? null) : null,
+    isExtensionDisabled: (extId) => disabledExtensions.has(extId),
     onShortcutsUpdated: (next) => {
       if (next) {
         cachedShortcuts = { ...BETTERMARKS_DEFAULT_SHORTCUTS, ...next };
@@ -96,6 +128,13 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   function openExtension(extensionId: string): void {
     const manifest = getBuiltInExtension(extensionId);
     if (!manifest) return;
+    if (disabledExtensions.has(manifest.id)) {
+      showExtensionNotice(
+        `${manifest.name} is temporarily disabled`,
+        "This built-in extension was disabled by a signed Nimble security update.",
+      );
+      return;
+    }
 
     if (categorizeOverlay.isOpen()) {
       categorizeOverlay.close();
@@ -118,6 +157,9 @@ export function createExtensionHost(options: ExtensionHostOptions) {
 
     const iframe = document.createElement("iframe");
     iframe.className = "extension-overlay-iframe";
+    // Block top-level navigation, popups, modals, downloads, and pointer lock inside
+    // built-in extension overlays. Only compile-time-bundled first-party manifests may load here.
+    iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-same-origin");
     const entrySep = manifest.overlay.entryPath.includes("?") ? "&" : "?";
     iframe.src = `${manifest.overlay.entryPath}${entrySep}appearance=${currentAppearance}`;
     iframe.title = manifest.name;
@@ -182,12 +224,15 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     noticeEl.replaceChildren();
   }
 
-  function showRestrictedNotice(): void {
+  function showExtensionNotice(title: string, reason: string): void {
     hideNoticeImmediate();
-    noticeEl.innerHTML = `
-      <p class="extension-notice-title">Can't bookmark this page</p>
-      <p class="extension-notice-reason">Browser internal pages (settings, downloads, history, new tab, etc.) can't be bookmarked by extensions.</p>
-    `;
+    const titleEl = document.createElement("p");
+    titleEl.className = "extension-notice-title";
+    titleEl.textContent = title;
+    const reasonEl = document.createElement("p");
+    reasonEl.className = "extension-notice-reason";
+    reasonEl.textContent = reason;
+    noticeEl.replaceChildren(titleEl, reasonEl);
     noticeEl.hidden = false;
     options.syncInput(true);
     noticeTimer = window.setTimeout(() => {
@@ -199,7 +244,21 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     }, 2600);
   }
 
+  function showRestrictedNotice(): void {
+    showExtensionNotice(
+      "Can't bookmark this page",
+      "Browser internal pages (settings, downloads, history, new tab, etc.) can't be bookmarked by extensions.",
+    );
+  }
+
   async function triggerCategorizeCurrentTab(): Promise<void> {
+    if (disabledExtensions.has(BETTERMARKS_EXTENSION_ID)) {
+      showExtensionNotice(
+        "BetterMarks is temporarily disabled",
+        "This built-in extension was disabled by a signed Nimble security update.",
+      );
+      return;
+    }
     if (activeExtensionId) {
       closeExtension();
     }
@@ -210,7 +269,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     const url = activeTab?.url || snap?.navigation.url || "";
     const title = activeTab?.title || snap?.navigation.title || url;
 
-    if (!url || !/^https?:\/\//i.test(url)) {
+    if (!activeTab || !isWebTabAccessibleToExtensions({ url, pageKind: activeTab.pageKind })) {
       showRestrictedNotice();
       return;
     }
@@ -236,10 +295,17 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   }
 
   async function triggerBookmarkAllTabs(): Promise<void> {
+    if (disabledExtensions.has(BETTERMARKS_EXTENSION_ID)) {
+      showExtensionNotice(
+        "BetterMarks is temporarily disabled",
+        "This built-in extension was disabled by a signed Nimble security update.",
+      );
+      return;
+    }
     const snap = options.getSnapshot();
     if (!snap) return;
 
-    const validTabs = snap.tabs.filter((t) => /^https?:\/\//i.test(t.url));
+    const validTabs = snap.tabs.filter((t) => isWebTabAccessibleToExtensions(t));
     if (validTabs.length === 0) {
       showRestrictedNotice();
       return;
@@ -288,6 +354,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
 
   window.addEventListener("message", (event: MessageEvent) => {
     if (event.origin !== window.location.origin) return;
+    if (!activeIframe?.contentWindow || event.source !== activeIframe.contentWindow) return;
     if (event.data && event.data.type === "bm-close-overlay") {
       closeExtension();
     }

@@ -197,9 +197,13 @@ fn extract_explicit_scheme(input: &str) -> Option<&str> {
             | "data"
             | "file"
             | "blob"
+            | "filesystem"
             | "about"
             | "chrome"
+            | "nimble"
             | "tauri"
+            | "ipc"
+            | "asset"
             | "mailto"
             | "tel"
             | "view-source"
@@ -380,6 +384,168 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+/// Returns `true` when `url` is a public cleartext `http://` URL (excluding loopback,
+/// `.local` / `.localhost`, and RFC1918/link-local LAN addresses used for local development).
+pub fn is_public_cleartext_http_url(url: &Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            !(lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower == "tauri.localhost")
+        }
+        Some(Host::Ipv4(ip)) => {
+            !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified())
+        }
+        Some(Host::Ipv6(ip)) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80)
+        }
+        None => false,
+    }
+}
+
+/// Upgrades a public cleartext `http://` URL on the default port to `https://`.
+/// Returns `None` for non-HTTP URLs, loopback/private LAN hosts, or explicit non-80 ports.
+pub fn upgrade_public_http_to_https(url: &Url) -> Option<Url> {
+    if !is_public_cleartext_http_url(url) {
+        return None;
+    }
+    if url.port().is_some_and(|p| p != 80) {
+        return None;
+    }
+    let mut upgraded = url.clone();
+    upgraded.set_scheme("https").ok()?;
+    let _ = upgraded.set_port(None);
+    Some(upgraded)
+}
+
+fn interstitial_script_csp(script_body: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(script_body.as_bytes());
+    let hash_b64 = base64::engine::general_purpose::STANDARD.encode(digest);
+    format!(
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{hash_b64}'; base-uri 'none'; form-action 'none'; object-src 'none'"
+    )
+}
+
+pub fn render_http_fallback_warning_html(http_url: &str, reason: Option<&str>) -> String {
+    let safe_uri = escape_html(http_url);
+    let detail = reason
+        .map(|r| format!("<p class=\"detail\">{}</p>", escape_html(r)))
+        .unwrap_or_default();
+    const SCRIPT_BODY: &str = r#"(function(){var b=document.getElementById("back-btn");if(b){b.addEventListener("click",function(){history.back();});}})();"#;
+    let csp = interstitial_script_csp(SCRIPT_BODY);
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="{csp}" />
+    <title>Insecure HTTP Connection — Nimble</title>
+    <style>
+      :root {{
+        color-scheme: dark;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }}
+      * {{ box-sizing: border-box; }}
+      html, body {{
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(circle at top, #2c2112 0%, #121318 55%, #0c0e12 100%);
+        color: #f4f5f7;
+        display: grid;
+        place-items: center;
+        padding: 72px 24px 32px;
+      }}
+      .card {{
+        width: 100%;
+        max-width: 560px;
+        border-radius: 20px;
+        background: rgba(24, 24, 29, 0.92);
+        border: 1px solid rgba(251, 191, 36, 0.42);
+        box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
+        padding: 26px 28px;
+      }}
+      .badge {{
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: #fde68a;
+        background: rgba(245, 158, 11, 0.18);
+        border: 1px solid rgba(251, 191, 36, 0.42);
+        border-radius: 999px;
+        padding: 4px 10px;
+        margin-bottom: 14px;
+      }}
+      h1 {{ margin: 0 0 10px; font-size: 22px; line-height: 1.25; }}
+      p {{ margin: 0 0 14px; font-size: 14px; line-height: 1.55; color: #cbd5e1; }}
+      .detail {{ font-size: 13px; color: #fde68a; }}
+      .uri {{
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        word-break: break-all;
+        color: #fcd34d;
+        background: rgba(0, 0, 0, 0.34);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 18px;
+      }}
+      .actions {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+      button, a.fallback {{
+        appearance: none;
+        display: inline-block;
+        text-decoration: none;
+        border-radius: 999px;
+        padding: 9px 16px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        background: rgba(255, 255, 255, 0.1);
+        color: #f6f6f6;
+      }}
+      button.primary {{
+        background: #f6f6f6;
+        color: #111318;
+        border-color: transparent;
+      }}
+    </style>
+  </head>
+  <body>
+    <main class="card" role="alert">
+      <span class="badge">HTTPS-First · Insecure HTTP Warning</span>
+      <h1>This site does not use a secure HTTPS connection</h1>
+      <p>
+        Data sent over unencrypted HTTP (including passwords, cookies, and messages) can be viewed
+        or altered by others on the network.
+      </p>
+      {detail}
+      <div class="uri">{safe_uri}</div>
+      <div class="actions">
+        <button class="primary" type="button" id="back-btn">Go Back</button>
+        <a class="fallback" href="{safe_uri}">Continue to HTTP Site</a>
+      </div>
+    </main>
+    <script id="nimble-interstitial-script">{SCRIPT_BODY}</script>
+  </body>
+</html>"#
+    )
+}
+
 pub fn render_tls_error_html(failing_uri: &str, reasons: &[String]) -> String {
     let safe_uri = escape_html(failing_uri);
     let reason_items = if reasons.is_empty() {
@@ -391,6 +557,8 @@ pub fn render_tls_error_html(failing_uri: &str, reasons: &[String]) -> String {
             .collect::<Vec<_>>()
             .join("")
     };
+    const SCRIPT_BODY: &str = r#"(function(){var b=document.getElementById("back-btn");if(b){b.addEventListener("click",function(){history.back();});}var r=document.getElementById("reload-btn");if(r){r.addEventListener("click",function(){location.reload();});}})();"#;
+    let csp = interstitial_script_csp(SCRIPT_BODY);
 
     format!(
         r#"<!doctype html>
@@ -398,6 +566,7 @@ pub fn render_tls_error_html(failing_uri: &str, reasons: &[String]) -> String {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="{csp}" />
     <title>Certificate Error — Nimble</title>
     <style>
       :root {{
@@ -497,15 +666,16 @@ pub fn render_tls_error_html(failing_uri: &str, reasons: &[String]) -> String {
       <h1>Your connection is not private</h1>
       <p>
         Nimble blocked this page because its TLS certificate could not be verified by the system
-        trust store. Certificate errors are never bypassed automatically.
+        trust store. Certificate errors cannot be bypassed in Nimble.
       </p>
       <div class="uri">{safe_uri}</div>
       <ul>{reason_items}</ul>
       <div class="actions">
-        <button class="primary" type="button" onclick="history.back()">Go Back</button>
-        <button type="button" onclick="location.reload()">Try Again</button>
+        <button class="primary" type="button" id="back-btn">Go Back</button>
+        <button type="button" id="reload-btn">Try Again</button>
       </div>
     </main>
+    <script id="nimble-interstitial-script">{SCRIPT_BODY}</script>
   </body>
 </html>"#
     )
@@ -914,12 +1084,16 @@ pub fn render_load_error_html_with_hosts(
 
     let theme_attr = if dark_theme { "dark" } else { "light" };
 
+    const NAV_ERR_SCRIPT: &str = r#"(function(){var detailsBtn=document.getElementById("details-btn");var detailsBox=document.getElementById("details-box");var backBtn=document.getElementById("back-btn");var reloadBtn=document.getElementById("reload-btn");if(backBtn&&window.history&&window.history.length>1){backBtn.hidden=false;}if(backBtn){backBtn.addEventListener("click",function(){history.back();});}if(reloadBtn){reloadBtn.addEventListener("click",function(){location.reload();});}if(detailsBtn&&detailsBox){detailsBtn.addEventListener("click",function(){var next=detailsBox.hidden;detailsBox.hidden=!next;detailsBtn.textContent=next?"Hide details":"Details";detailsBtn.setAttribute("aria-expanded",String(next));});}})();"#;
+    let nav_err_csp = interstitial_script_csp(NAV_ERR_SCRIPT);
+
     format!(
         r#"<!doctype html>
 <html lang="en" data-theme="{theme_attr}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="{nav_err_csp}" />
     <title>{safe_title}</title>
     <style>
       :root {{
@@ -1094,33 +1268,16 @@ pub fn render_load_error_html_with_hosts(
       <div class="actions">
         <div class="actions-left">
           <button type="button" id="details-btn" aria-expanded="false">Details</button>
-          <button type="button" id="back-btn" onclick="history.back()" hidden>Go back</button>
+          <button type="button" id="back-btn" hidden>Go back</button>
         </div>
-        <button class="primary" type="button" onclick="location.reload()">Reload</button>
+        <button class="primary" type="button" id="reload-btn">Reload</button>
       </div>
       <div class="details-box" id="details-box" hidden>
         <div class="details-uri">{safe_uri}</div>
         <div>{safe_detail}</div>
       </div>
     </main>
-    <script>
-      (function () {{
-        var detailsBtn = document.getElementById("details-btn");
-        var detailsBox = document.getElementById("details-box");
-        var backBtn = document.getElementById("back-btn");
-        if (backBtn && window.history && window.history.length > 1) {{
-          backBtn.hidden = false;
-        }}
-        if (detailsBtn && detailsBox) {{
-          detailsBtn.addEventListener("click", function () {{
-            var next = detailsBox.hidden;
-            detailsBox.hidden = !next;
-            detailsBtn.textContent = next ? "Hide details" : "Details";
-            detailsBtn.setAttribute("aria-expanded", String(next));
-          }});
-        }}
-      }})();
-    </script>
+    <script id="nimble-interstitial-script">{NAV_ERR_SCRIPT}</script>
   </body>
 </html>"#,
         heading = presentation.heading,
@@ -1271,8 +1428,13 @@ mod tests {
             "javascript:alert(1)",
             "file:///etc/passwd",
             "data:text/html,<h1>hi</h1>",
+            "data:image/svg+xml,<svg onload=alert(1)>",
+            "filesystem:https://example.com/temporary/a.txt",
             "ftp://example.com/file.zip",
             "tauri://localhost/index.html",
+            "nimble://settings",
+            "ipc://localhost/invoke",
+            "asset://localhost/secret",
             "about:blank",
             "chrome://settings",
         ] {
@@ -1348,6 +1510,52 @@ mod tests {
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("Your connection is not private"));
         assert!(html.contains("Expired &lt;cert&gt;"));
+        assert!(html.contains("cannot be bypassed"));
+        assert!(!html.to_ascii_lowercase().contains("proceed anyway"));
+
+        // HTTPS-first classification, upgrade, and HTTP fallback warning interstitial
+        assert!(is_public_cleartext_http_url(
+            &Url::parse("http://example.com/login").unwrap()
+        ));
+        assert!(!is_public_cleartext_http_url(
+            &Url::parse("https://example.com/login").unwrap()
+        ));
+        assert!(!is_public_cleartext_http_url(
+            &Url::parse("http://localhost:5173/").unwrap()
+        ));
+        assert!(!is_public_cleartext_http_url(
+            &Url::parse("http://127.0.0.1:8080/").unwrap()
+        ));
+        assert!(!is_public_cleartext_http_url(
+            &Url::parse("http://192.168.1.50/admin").unwrap()
+        ));
+        assert!(!is_public_cleartext_http_url(
+            &Url::parse("http://printer.local/").unwrap()
+        ));
+
+        assert_eq!(
+            upgrade_public_http_to_https(&Url::parse("http://example.com/a?b=1").unwrap())
+                .map(|u| u.to_string()),
+            Some("https://example.com/a?b=1".to_string())
+        );
+        assert_eq!(
+            upgrade_public_http_to_https(&Url::parse("http://example.com:8080/a").unwrap()),
+            None
+        );
+        assert_eq!(
+            upgrade_public_http_to_https(&Url::parse("http://127.0.0.1:3000/").unwrap()),
+            None
+        );
+
+        let warn_html = render_http_fallback_warning_html(
+            "http://example.com/test?a=<script>",
+            Some("HTTPS connection failed: <timeout>"),
+        );
+        assert!(warn_html.contains("HTTPS-First"));
+        assert!(warn_html.contains("Continue to HTTP Site"));
+        assert!(warn_html.contains("&lt;script&gt;"));
+        assert!(warn_html.contains("&lt;timeout&gt;"));
+        assert!(!warn_html.contains("<script>"));
     }
 
     #[test]

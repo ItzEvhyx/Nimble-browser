@@ -12,7 +12,13 @@ import type {
   NimbleExtHostEvent,
 } from "../types";
 import { bgCrop, resetFileInput, saveLocalBackgroundWithCrop } from "./bg-crop";
-import { ensureFontLoaded, loadFontFromUrl, loadFontPanelFonts } from "./fonts";
+import {
+  ensureFontLoaded,
+  isAllowedGoogleFontStylesheetUrl,
+  loadFontFromUrl,
+  loadFontPanelFonts,
+  sanitizeCustomFontFamily,
+} from "./fonts";
 import {
   type BetterMarksAppearance,
   FAVOURITES_ID,
@@ -23,6 +29,8 @@ import {
   extractImageUrlFromCssBg,
   hexToRgb,
   isLightColor,
+  isSafeBetterMarksBackgroundValue,
+  isSafeRasterImageDataUrl,
   isValidHex,
   mergeImportedCategories,
   normalizeHex,
@@ -108,11 +116,39 @@ function deferCustomFonts(): void {
   }
 }
 
+const SAFE_ERROR_NAME_RE = /^(?:[A-Z][A-Za-z]{0,24})?(?:Error|Exception)$/;
+const SAFE_ERROR_CODE_RE = /^(?:E[A-Z]{2,15}|ERR_[A-Z0-9_]{1,20})$/;
+
+function summarizeDiagnosticError(err: unknown): string {
+  if (err === null) return "null_error";
+  if (err === undefined) return "unknown_error";
+  if (typeof err === "string") return "ipc_or_string_error";
+  if (typeof err === "number" && Number.isInteger(err) && Math.abs(err) < 100_000) {
+    return `code=${err}`;
+  }
+  if (typeof err !== "object") return `${typeof err}_error`;
+  const record = err as { name?: unknown; code?: unknown };
+  const parts: string[] = [];
+  if (typeof record.name === "string" && SAFE_ERROR_NAME_RE.test(record.name)) {
+    parts.push(record.name);
+  }
+  if (
+    typeof record.code === "number" &&
+    Number.isInteger(record.code) &&
+    Math.abs(record.code) < 100_000
+  ) {
+    parts.push(`code=${record.code}`);
+  } else if (typeof record.code === "string" && SAFE_ERROR_CODE_RE.test(record.code)) {
+    parts.push(`code=${record.code}`);
+  }
+  return parts.length > 0 ? parts.join(", ") : "object_error";
+}
+
 async function persistState(): Promise<void> {
   try {
     await nimbleExt.bettermarks.saveState(state);
   } catch (err) {
-    console.warn("[BetterMarks] Failed to save state:", err);
+    console.warn(`[BetterMarks] Failed to save state (${summarizeDiagnosticError(err)})`);
   }
 }
 
@@ -136,7 +172,7 @@ async function reloadStateFromHost(): Promise<void> {
     void ensureFontLoaded(state.settings.font);
     deferCustomFonts();
   } catch (err) {
-    console.warn("[BetterMarks] Failed to load state:", err);
+    console.warn(`[BetterMarks] Failed to load state (${summarizeDiagnosticError(err)})`);
     hydrateUI();
   } finally {
     document.body.style.opacity = "1";
@@ -236,6 +272,11 @@ function applyModalTextAdaptation(): void {
 function applySettings(): void {
   const root = document.documentElement;
   const resolved = resolveNimbleTheme(state.settings, browserAppearance);
+  const safeBg = isSafeBetterMarksBackgroundValue(resolved.bg)
+    ? resolved.bg
+    : browserAppearance === "light"
+      ? "#eaeaf0"
+      : "#1f1f23";
   root.style.setProperty("--accent", resolved.accent);
   root.style.setProperty("--accent-fg", resolved.accentFg);
   root.style.setProperty("--font", state.settings.font);
@@ -244,12 +285,12 @@ function applySettings(): void {
   void ensureFontLoaded(state.settings.font);
 
   if (state.settings.bgType === "none" && !resolved.isAdaptive) {
-    document.body.style.background = resolved.bg;
+    document.body.style.background = safeBg;
     document.body.style.backgroundImage = "none";
-    root.style.background = resolved.bg;
+    root.style.background = safeBg;
   } else {
-    document.body.style.background = resolved.bg;
-    root.style.background = resolved.bg;
+    document.body.style.background = safeBg;
+    root.style.background = safeBg;
   }
 
   document.body.classList.toggle("bg-dimmed", state.settings.bgType === "image");
@@ -265,14 +306,18 @@ function applySettings(): void {
 // =============================================
 function restoreCustomFonts(): void {
   (state.settings.customFonts || []).forEach((cf) => {
+    const safeFamily = sanitizeCustomFontFamily(cf.family);
+    if (!safeFamily || !isAllowedGoogleFontStylesheetUrl(cf.url)) return;
     loadFontFromUrl(cf.url);
-    appendFontOption(cf.label, cf.family);
+    appendFontOption(cf.label || safeFamily, safeFamily);
   });
 }
 
 function appendFontOption(label: string, family: string, scrollIntoView = false): void {
+  const safeFamily = sanitizeCustomFontFamily(family);
+  if (!safeFamily) return;
   const fontOptions = document.getElementById("font-options")!;
-  const cssFamily = `'${family}', sans-serif`;
+  const cssFamily = `'${safeFamily}', sans-serif`;
   if (document.querySelector(`.font-opt[data-font="${CSS.escape(cssFamily)}"]`)) return;
   const btn = document.createElement("button");
   btn.className = "font-opt";
@@ -410,11 +455,12 @@ function buildEditBtn(catId: string, nameAllowed: boolean): HTMLButtonElement {
 }
 
 function applyCardBackground(card: HTMLElement, bg: string | null | undefined): void {
-  if (!bg) return;
-  if (bg.startsWith("http") || bg.startsWith("data:")) {
-    card.style.backgroundImage = `url('${bg}')`;
+  if (!bg || !isSafeBetterMarksBackgroundValue(bg)) return;
+  const trimmed = bg.trim();
+  if (isSafeRasterImageDataUrl(trimmed)) {
+    card.style.backgroundImage = `url('${trimmed}')`;
   } else {
-    card.style.background = bg;
+    card.style.background = trimmed;
   }
 }
 
@@ -865,7 +911,7 @@ async function exportBookmarks(): Promise<void> {
   try {
     await nimbleExt.bettermarks.exportJson(filename, json);
   } catch (err) {
-    console.warn("[BetterMarks] Export failed:", err);
+    console.warn(`[BetterMarks] Export failed (${summarizeDiagnosticError(err)})`);
   }
 }
 
@@ -2800,8 +2846,15 @@ function bindEvents(): void {
   function doFontEmbed(): void {
     const raw = fontEmbedInput.value.trim();
     if (!raw) return;
-    const words = raw.split(/\s+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1));
-    const encoded = words.join("+");
+    const safeRaw = sanitizeCustomFontFamily(raw);
+    if (!safeRaw) {
+      fontEmbedStatus.style.color = "#f87171";
+      fontEmbedStatus.textContent =
+        "Font name may only contain letters, numbers, spaces, and hyphens.";
+      return;
+    }
+    const words = safeRaw.split(/\s+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1));
+    const encoded = words.map((w) => encodeURIComponent(w)).join("+");
     const family = words.join(" ");
     const url = `https://fonts.googleapis.com/css2?family=${encoded}:wght@400;700&display=swap`;
     fontEmbedStatus.style.color = "var(--subtext)";

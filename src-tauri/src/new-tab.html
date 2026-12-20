@@ -83,56 +83,6 @@
     <output id="wallpaper-number" aria-live="polite">__INITIAL_WALLPAPER_LABEL__</output>
     <button type="button" id="next-wallpaper" aria-label="Next wallpaper" title="Next wallpaper">›</button>
   </div>
-  <script>
-    const count = Number(document.body.dataset.wallpaperCount);
-    const wallpaper = document.getElementById("wallpaper");
-    const picker = document.getElementById("wallpaper-picker");
-    const number = document.getElementById("wallpaper-number");
-    let index = 0;
-    let requestToken = 0;
-
-    function showWallpaper(next) {
-      index = (next + count) % count;
-      const url = "/wallpaper/" + index;
-      number.textContent = (index + 1) + " / " + count;
-      const token = ++requestToken;
-
-      const preloader = new Image();
-      preloader.decoding = "async";
-      preloader.onload = () => {
-        if (token !== requestToken) return;
-        wallpaper.src = url;
-        wallpaper.hidden = false;
-        document.body.dataset.wallpaperOpen = "true";
-      };
-      preloader.onerror = () => {
-        if (token !== requestToken) return;
-        wallpaper.hidden = true;
-        delete document.body.dataset.wallpaperOpen;
-      };
-      preloader.src = url;
-    }
-
-    wallpaper.addEventListener("load", () => {
-      wallpaper.hidden = false;
-      document.body.dataset.wallpaperOpen = "true";
-    });
-    wallpaper.addEventListener("error", () => {
-      wallpaper.hidden = true;
-      delete document.body.dataset.wallpaperOpen;
-    });
-    if (count > 0) {
-      if (!wallpaper.getAttribute("src")) {
-        showWallpaper(index);
-      } else {
-        number.textContent = (index + 1) + " / " + count;
-      }
-      picker.hidden = count < 2;
-      document.getElementById("previous-wallpaper").addEventListener("click", () => showWallpaper(index - 1));
-      document.getElementById("next-wallpaper").addEventListener("click", () => showWallpaper(index + 1));
-    } else {
-      delete document.body.dataset.wallpaperOpen;
-    }
-  </script>
+  <script src="/new-tab.js" defer></script>
 </body>
 </html>

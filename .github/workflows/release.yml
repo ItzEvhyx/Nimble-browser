@@ -6,16 +6,213 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional version tag label (defaults to Cargo.toml version)"
+        description: "Optional version label for unsigned test builds only (never publishes or uses signing secrets)"
         required: false
+        type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build-release:
-    name: Build Nimble (${{ matrix.target }})
+  supply-chain:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/supply-chain.yml
+
+  release-config-audit:
+    needs: [supply-chain]
+    name: Release Config & Signing Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+
+      - name: Run Phase 0 release config audit
+        run: |
+          node scripts/audit-release-config.mjs
+          node --test tests/releaseConfigAudit.test.ts
+
+      - name: Install locked Node dependencies (for signing tests)
+        run: npm ci --ignore-scripts
+
+      - name: Run release signing, installer, and workflow security tests
+        env:
+          NIMBLE_SKIP_NATIVE_ENGINE_TEST: "1"
+        run: node --test tests/releaseSigning.test.ts tests/installerVerification.test.ts
+
+      - name: Verify release tag matches application version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        run: |
+          node scripts/release-signing.mjs verify-tag --tag "${GITHUB_REF_NAME}"
+
+  build-unsigned-test:
+    name: Unsigned Test Build (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch'
+    needs: [release-config-audit]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform: linux
+            bundles: deb
+            stable_deb: Nimble-Linux-x64.deb
+          - target: aarch64-unknown-linux-gnu
+            rust_targets: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            platform: linux
+            bundles: deb
+            stable_deb: Nimble-Linux-arm64.deb
+          - target: aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+            os: macos-latest
+            platform: macos
+            bundles: app,dmg
+            stable_dmg: Nimble-macOS-AppleSilicon.dmg
+          - target: x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin
+            os: macos-15-intel
+            platform: macos
+            bundles: app,dmg
+            stable_dmg: Nimble-macOS-Intel.dmg
+          - target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            os: macos-latest
+            platform: macos
+            bundles: app,dmg
+            stable_dmg: Nimble-macOS.dmg
+            skip_tarball: true
+          - target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform: windows
+            bundles: nsis,msi
+            stable_exe: Nimble-Setup-x64.exe
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libgstreamer-plugins-bad1.0-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Ensure python3 shim on Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $py = (Get-Command python -ErrorAction Stop).Source
+          $shimDir = Join-Path $env:RUNNER_TEMP "py3shim"
+          New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+          Copy-Item -LiteralPath $py -Destination (Join-Path $shimDir "python3.exe") -Force
+          $shimDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install Node dependencies and run frontend tests
+        run: |
+          npm ci --ignore-scripts
+          npm test
+
+      - name: Audit release config and build unsigned test bundles
+        shell: bash
+        run: |
+          node scripts/audit-release-config.mjs
+          npm run tauri -- build --no-sign --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" -- --locked
+
+      - name: Smoke test the Windows unsigned test window
+        if: matrix.platform == 'windows'
+        run: python scripts/smoke-release-window.py "src-tauri/target/${{ matrix.target }}/release/nimble.exe"
+
+      - name: Smoke test the macOS unsigned test window
+        if: matrix.platform == 'macos' && matrix.skip_tarball != true
+        shell: bash
+        run: |
+          APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Nimble.app"
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist")
+          python3 scripts/smoke-release-window.py "$APP/Contents/MacOS/$EXECUTABLE"
+
+      - name: Package unsigned test artifacts
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dist-test
+          LABEL="$INPUT_TAG"
+          if [[ -z "$LABEL" ]]; then
+            LABEL="v$(node -p 'require("./src-tauri/tauri.conf.json").version')-unsigned-test"
+          fi
+          if [[ ! "$LABEL" =~ ^[A-Za-z0-9._+-]{1,100}$ ]]; then
+            echo "Invalid unsigned test label" >&2
+            exit 1
+          fi
+          echo "UNSIGNED TEST BUILD (${LABEL} / ${{ matrix.target }}) - NOT FOR PRODUCTION DISTRIBUTION" > dist-test/UNSIGNED-TEST-BUILD.txt
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            cp "src-tauri/target/${{ matrix.target }}/release/nimble" dist-test/nimble
+            find "src-tauri/target/${{ matrix.target }}/release/bundle/deb" -maxdepth 1 -name '*.deb' -exec cp {} dist-test/ \;
+          elif [ "${{ matrix.platform }}" = "macos" ]; then
+            find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} dist-test/ \;
+          elif [ "${{ matrix.platform }}" = "windows" ]; then
+            cp "src-tauri/target/${{ matrix.target }}/release/nimble.exe" dist-test/nimble.exe
+            find "src-tauri/target/${{ matrix.target }}/release/bundle" -maxdepth 2 \( -name '*.exe' -o -name '*.msi' \) -exec cp {} dist-test/ \;
+          fi
+          if [ -f scripts/engine-version.py ]; then
+            python3 scripts/engine-version.py --output "dist-test/engine-${{ matrix.target }}.json"
+          fi
+
+      - name: Upload unsigned test artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-test-${{ matrix.target }}
+          path: dist-test/*
+          retention-days: 7
+          if-no-files-found: error
+
+  build-release:
+    name: Build & Sign Nimble (${{ matrix.target }})
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [release-config-audit]
+    environment: release-production
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -63,13 +260,16 @@ jobs:
             stable_exe: Nimble-Setup-x64.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            gnupg \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
@@ -79,53 +279,185 @@ jobs:
             patchelf
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-          cache: npm
+          node-version: "24.24.0"
+          package-manager-cache: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.99.1"
           targets: ${{ matrix.rust_targets }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Ensure python3 shim on Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $py = (Get-Command python -ErrorAction Stop).Source
+          $shimDir = Join-Path $env:RUNNER_TEMP "py3shim"
+          New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+          Copy-Item -LiteralPath $py -Destination (Join-Path $shimDir "python3.exe") -Force
+          $shimDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Install Node dependencies and run frontend tests
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm test
 
-      - name: Determine release version
+      - name: Verify release tag and resolve application version
         id: version
         shell: bash
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            echo "version=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=v$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d '"' -f2)" >> "$GITHUB_OUTPUT"
-          fi
+          node scripts/release-signing.mjs verify-tag --tag "${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Nimble desktop bundles
+      - name: Install Azure Trusted Signing dlib (when Azure signing is configured)
+        if: matrix.platform == 'windows'
+        env:
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_TRUSTED_SIGNING_ENDPOINT)) {
+            Write-Host "Azure Trusted Signing endpoint not set; skipping Microsoft.Trusted.Signing.Client install."
+            exit 0
+          }
+          $outDir = Join-Path $env:RUNNER_TEMP "azure-trusted-signing"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          nuget install Microsoft.Trusted.Signing.Client -OutputDirectory $outDir -NonInteractive
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install Microsoft.Trusted.Signing.Client NuGet package"
+          }
+          $dlib = Get-ChildItem -Path $outDir -Filter "Azure.CodeSigning.Dlib.dll" -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\Azure\.CodeSigning\.Dlib\.dll$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dlib) {
+            throw "Azure.CodeSigning.Dlib.dll (x64) not found after NuGet install"
+          }
+          "AZURE_SIGNING_DLIB=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Preflight Linux signing credentials and tools
+        if: matrix.platform == 'linux'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+          GPG_KEY_FINGERPRINT: ${{ vars.GPG_KEY_FINGERPRINT }}
+        shell: bash
+        run: |
+          missing=()
+          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || missing+=(secrets.TAURI_SIGNING_PRIVATE_KEY)
+          [ -n "${GPG_PRIVATE_KEY:-}" ] || missing+=(secrets.GPG_PRIVATE_KEY)
+          [ -n "${GPG_PUBLIC_KEY:-}" ] || missing+=(vars.GPG_PUBLIC_KEY)
+          [ -n "${GPG_KEY_FINGERPRINT:-}" ] || missing+=(vars.GPG_KEY_FINGERPRINT)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required Linux release signing configuration in release-production environment: ${missing[*]}. See docs/signing.md." >&2
+            exit 1
+          fi
+          command -v gpg >/dev/null 2>&1 || { echo "ERROR: gpg is required for Linux package signing." >&2; exit 1; }
+
+      - name: Preflight macOS signing, notarization credentials and tools
+        if: matrix.platform == 'macos'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          missing=()
+          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || missing+=(secrets.TAURI_SIGNING_PRIVATE_KEY)
+          [ -n "${APPLE_CERTIFICATE:-}" ] || missing+=(secrets.APPLE_CERTIFICATE)
+          [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] || missing+=(secrets.APPLE_CERTIFICATE_PASSWORD)
+          [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || missing+=(secrets.APPLE_SIGNING_IDENTITY)
+          has_api_key=0
+          if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY_BASE64:-}" ]; then
+            has_api_key=1
+          fi
+          has_apple_id=0
+          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            has_apple_id=1
+          fi
+          if [ "$has_api_key" -eq 0 ] && [ "$has_apple_id" -eq 0 ]; then
+            missing+=("notarization credentials (APPLE_API_KEY+APPLE_API_ISSUER+APPLE_API_KEY_BASE64 OR APPLE_ID+APPLE_PASSWORD+APPLE_TEAM_ID)")
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required macOS signing/notarization configuration in release-production environment: ${missing[*]}. See docs/signing.md." >&2
+            exit 1
+          fi
+          for tool in codesign spctl xcrun; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: Required macOS verification tool '$tool' is missing." >&2; exit 1; }
+          done
+
+      - name: Preflight Windows Authenticode and updater signing credentials
+        if: matrix.platform == 'windows'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "Missing required secret TAURI_SIGNING_PRIVATE_KEY in release-production environment. See docs/signing.md."
+          }
+          & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 -Mode preflight
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Nimble desktop bundles (Linux and macOS)
+        if: matrix.platform != 'windows'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
-          # GitHub Actions exports unset secrets as empty strings; Tauri treats
-          # an existing empty APPLE_CERTIFICATE as a certificate to import.
+          set -euo pipefail
+          API_KEY_FILE=""
+          cleanup() {
+            rm -f release-ci.json
+            if [ -n "$API_KEY_FILE" ]; then
+              rm -f "$API_KEY_FILE"
+            fi
+          }
+          trap cleanup EXIT
+
           for var in \
             TAURI_SIGNING_PRIVATE_KEY \
             TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
             APPLE_CERTIFICATE \
             APPLE_CERTIFICATE_PASSWORD \
             APPLE_SIGNING_IDENTITY \
+            APPLE_API_KEY \
+            APPLE_API_ISSUER \
+            APPLE_API_KEY_BASE64 \
             APPLE_ID \
             APPLE_PASSWORD \
             APPLE_TEAM_ID; do
@@ -133,18 +465,76 @@ jobs:
               unset "$var"
             fi
           done
-          EXTRA_ARGS=()
-          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ "${{ matrix.skip_tarball }}" != "true" ] && [ "${{ matrix.platform }}" != "linux" ]; then
-            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > updater-ci.json
-            EXTRA_ARGS+=(--config updater-ci.json)
-          fi
-          npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} "${EXTRA_ARGS[@]}" -- --locked
-          rm -f updater-ci.json
 
-      - uses: actions/setup-python@v5
-        if: matrix.platform != 'linux' && matrix.skip_tarball != true
-        with:
-          python-version: "3.12"
+          if [ "${{ matrix.platform }}" = "macos" ] && [ -n "${APPLE_API_KEY_BASE64:-}" ]; then
+            API_KEY_FILE="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
+            printf '%s' "${APPLE_API_KEY_BASE64}" | base64 --decode > "$API_KEY_FILE"
+            chmod 600 "$API_KEY_FILE"
+            export APPLE_API_KEY_PATH="$API_KEY_FILE"
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+
+          EXTRA_ARGS=()
+          AUDIT_ARGS=()
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            if [ "${{ matrix.skip_tarball }}" != "true" ]; then
+              printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true,"macOS":{"hardenedRuntime":true}}}' > release-ci.json
+            else
+              printf '%s\n' '{"bundle":{"macOS":{"hardenedRuntime":true}}}' > release-ci.json
+            fi
+            EXTRA_ARGS+=(--config release-ci.json)
+            AUDIT_ARGS+=(--extra-config release-ci.json)
+          fi
+
+          node scripts/audit-release-config.mjs "${AUDIT_ARGS[@]}"
+          npm run tauri -- build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" "${EXTRA_ARGS[@]}" -- --locked
+
+      - name: Build and Authenticode-sign Nimble desktop bundles (Windows)
+        if: matrix.platform == 'windows'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $scriptPath = (Resolve-Path "scripts/windows-authenticode.ps1").Path
+          $ciConfig = @{
+            bundle = @{
+              createUpdaterArtifacts = $true
+              windows = @{
+                signCommand = @{
+                  cmd = "pwsh"
+                  args = @(
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-File",
+                    $scriptPath,
+                    "-Mode",
+                    "sign",
+                    "-TargetPath",
+                    "%1"
+                  )
+                }
+              }
+            }
+          }
+          $ciConfigPath = "release-ci.json"
+          try {
+            $ciConfig | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ciConfigPath -Encoding utf8NoBOM
+            node scripts/audit-release-config.mjs --extra-config $ciConfigPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm run tauri -- build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --config $ciConfigPath -- --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $ciConfigPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Smoke test the Windows release window
         if: matrix.platform == 'windows'
@@ -156,15 +546,23 @@ jobs:
         run: |
           APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Nimble.app"
           EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist")
-          python scripts/smoke-release-window.py "$APP/Contents/MacOS/$EXECUTABLE"
+          python3 scripts/smoke-release-window.py "$APP/Contents/MacOS/$EXECUTABLE"
 
-      - name: Package Linux artifacts
+      - name: Package and sign Linux artifacts
         if: matrix.platform == 'linux'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         shell: bash
         run: |
+          set -euo pipefail
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+
           mkdir -p dist-release stage/icons
           cp "src-tauri/target/${{ matrix.target }}/release/nimble" stage/nimble
           chmod +x stage/nimble
@@ -175,226 +573,533 @@ jobs:
           cp src-tauri/icons/icon.png stage/icons/512x512.png
           cp src/assets/brand/nimble-app-icon.svg stage/icons/nimble.svg
           cp packaging/nimble.desktop stage/nimble.desktop
-          ARCHIVE="nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+
+          ARCHIVE="nimble-${{ steps.version.outputs.tag }}-${{ matrix.target }}.tar.gz"
           tar czf "dist-release/${ARCHIVE}" -C stage .
           (cd dist-release && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          find "src-tauri/target/${{ matrix.target }}/release/bundle" -maxdepth 3 \( -name '*.deb' -o -name '*.AppImage' -o -name '*.rpm' \) -exec cp {} dist-release/ \; || true
-          DEB_FILE="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1 || true)"
-          if [ -n "$DEB_FILE" ] && [ -n "${{ matrix.stable_deb }}" ]; then
-            cp "$DEB_FILE" "dist-release/${{ matrix.stable_deb }}"
-            (cd dist-release && sha256sum "${{ matrix.stable_deb }}" > "${{ matrix.stable_deb }}.sha256")
-          fi
-          if [ -n "${{ matrix.stable_elf }}" ]; then
-            cp "src-tauri/target/${{ matrix.target }}/release/nimble" "dist-release/${{ matrix.stable_elf }}"
-          fi
-          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            if [ -n "${{ matrix.stable_elf }}" ] && [ -f "dist-release/${{ matrix.stable_elf }}" ]; then
-              npx tauri signer sign "dist-release/${{ matrix.stable_elf }}"
-            fi
-            if [ -n "${{ matrix.stable_deb }}" ] && [ -f "dist-release/${{ matrix.stable_deb }}" ]; then
-              npx tauri signer sign "dist-release/${{ matrix.stable_deb }}"
-            fi
-          fi
-          cat "dist-release/${ARCHIVE}.sha256"
 
-      - name: Package macOS artifacts
+          DEB_FILE="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1)"
+          if [ -z "$DEB_FILE" ] || [ ! -f "$DEB_FILE" ]; then
+            echo "ERROR: Expected .deb bundle not found for ${{ matrix.target }}" >&2
+            exit 1
+          fi
+          cp "$DEB_FILE" dist-release/
+          cp "$DEB_FILE" "dist-release/${{ matrix.stable_deb }}"
+          (cd dist-release && sha256sum "${{ matrix.stable_deb }}" > "${{ matrix.stable_deb }}.sha256")
+
+          cp "src-tauri/target/${{ matrix.target }}/release/nimble" "dist-release/${{ matrix.stable_elf }}"
+          (cd dist-release && sha256sum "${{ matrix.stable_elf }}" > "${{ matrix.stable_elf }}.sha256")
+
+          # Sign final Linux updater payloads and versioned archive bound to the exact application version
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" "dist-release/${ARCHIVE}"
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" "dist-release/${{ matrix.stable_elf }}"
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" "dist-release/${{ matrix.stable_deb }}"
+
+          # Import release GPG signing key and detach-sign Linux packages and archives
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          gpg_sign() {
+            local target="$1"
+            if [ -n "${GPG_PASSPHRASE:-}" ]; then
+              printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --digest-algo SHA256 --detach-sign --output "${target}.asc" "${target}"
+            else
+              gpg --batch --yes --armor --digest-algo SHA256 --detach-sign --output "${target}.asc" "${target}"
+            fi
+          }
+          gpg_sign "dist-release/${ARCHIVE}"
+          gpg_sign "dist-release/${{ matrix.stable_elf }}"
+          for deb in dist-release/*.deb; do
+            gpg_sign "$deb"
+          done
+
+      - name: Verify Linux production signatures and checksums
+        if: matrix.platform == 'linux'
+        env:
+          GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+          GPG_KEY_FINGERPRINT: ${{ vars.GPG_KEY_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PUBLIC_KEY:-}" ] || [ -z "${GPG_KEY_FINGERPRINT:-}" ]; then
+            echo "ERROR: vars.GPG_PUBLIC_KEY and vars.GPG_KEY_FINGERPRINT are required for release verification." >&2
+            exit 1
+          fi
+          PUB_FILE="$(mktemp)"
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME" "$PUB_FILE"' EXIT
+
+          # Verify Tauri updater and versioned archive signatures against embedded src-tauri/tauri.conf.json public key
+          node scripts/release-signing.mjs verify-minisign \
+            --file "dist-release/nimble-${{ steps.version.outputs.tag }}-${{ matrix.target }}.tar.gz" \
+            --app-version "${{ steps.version.outputs.version }}"
+          node scripts/release-signing.mjs verify-minisign \
+            --file "dist-release/${{ matrix.stable_elf }}" \
+            --app-version "${{ steps.version.outputs.version }}"
+          node scripts/release-signing.mjs verify-minisign \
+            --file "dist-release/${{ matrix.stable_deb }}" \
+            --app-version "${{ steps.version.outputs.version }}"
+
+          # Verify SHA-256 files
+          (cd dist-release && sha256sum -c *.sha256)
+
+          # Verify GPG detached signatures against expected public key & fingerprint
+          printf '%s\n' "${GPG_PUBLIC_KEY}" > "$PUB_FILE"
+          gpg --batch --import "$PUB_FILE"
+          EXPECTED_FPR="$(printf '%s' "${GPG_KEY_FINGERPRINT}" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+          for sig in dist-release/*.asc; do
+            [ -f "$sig" ] || { echo "ERROR: No .asc GPG signatures found in dist-release/" >&2; exit 1; }
+            target="${sig%.asc}"
+            status_out="$(gpg --batch --status-fd 1 --verify "$sig" "$target")"
+            valid_line="$(printf '%s\n' "$status_out" | grep '^\[GNUPG:\] VALIDSIG ' || true)"
+            if [ -z "$valid_line" ]; then
+              echo "ERROR: GPG verification did not produce VALIDSIG for $target" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$valid_line" | tr '[:lower:]' '[:upper:]' | grep -q "$EXPECTED_FPR"; then
+              echo "ERROR: GPG signature for $target did not match expected fingerprint $EXPECTED_FPR" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package, sign, and notarize macOS artifacts
+        if: matrix.platform == 'macos'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEMP_KEYCHAIN=""
+          P12_FILE=""
+          API_KEY_FILE=""
+          cleanup() {
+            if [ -n "$TEMP_KEYCHAIN" ]; then
+              security delete-keychain "$TEMP_KEYCHAIN" >/dev/null 2>&1 || true
+            fi
+            rm -f "${P12_FILE}" "${API_KEY_FILE}"
+          }
+          trap cleanup EXIT
+
+          mkdir -p dist-release
+          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          if [ ! -d "${APP_DIR}/Nimble.app" ]; then
+            echo "ERROR: Expected macOS bundle ${APP_DIR}/Nimble.app not found" >&2
+            exit 1
+          fi
+
+          if [ "${{ matrix.skip_tarball }}" != "true" ]; then
+            ARCHIVE="nimble-${{ steps.version.outputs.tag }}-${{ matrix.target }}.tar.gz"
+            tar czf "dist-release/${ARCHIVE}" -C "${APP_DIR}" Nimble.app
+            (cd dist-release && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+            node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" "dist-release/${ARCHIVE}"
+            if [ ! -f "${APP_DIR}/Nimble.app.tar.gz" ]; then
+              echo "ERROR: Expected Tauri updater archive ${APP_DIR}/Nimble.app.tar.gz not found" >&2
+              exit 1
+            fi
+            cp "${APP_DIR}/Nimble.app.tar.gz" "dist-release/${{ matrix.updater_tar }}"
+            # Re-sign final updater tarball bytes bound explicitly to the application version
+            node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" "dist-release/${{ matrix.updater_tar }}"
+          fi
+
+          DMG_FILE="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)"
+          if [ -z "$DMG_FILE" ] || [ ! -f "$DMG_FILE" ]; then
+            echo "ERROR: Expected .dmg bundle not found for ${{ matrix.target }}" >&2
+            exit 1
+          fi
+
+          # Ensure the DMG itself is signed with Developer ID, notarized, and stapled
+          if ! codesign --verify --strict "$DMG_FILE" >/dev/null 2>&1 || ! xcrun stapler validate "$DMG_FILE" >/dev/null 2>&1; then
+            TEMP_KEYCHAIN="${RUNNER_TEMP}/nimble-dmg-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            P12_FILE="${RUNNER_TEMP}/nimble-apple-cert.p12"
+            printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "$P12_FILE"
+            chmod 600 "$P12_FILE"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$TEMP_KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
+            security import "$P12_FILE" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "$TEMP_KEYCHAIN"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
+            security list-keychains -d user -s "$TEMP_KEYCHAIN" login.keychain-db
+
+            codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "$DMG_FILE"
+
+            if [ -n "${APPLE_API_KEY_BASE64:-}" ]; then
+              API_KEY_FILE="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
+              printf '%s' "${APPLE_API_KEY_BASE64}" | base64 --decode > "$API_KEY_FILE"
+              chmod 600 "$API_KEY_FILE"
+              xcrun notarytool submit "$DMG_FILE" \
+                --key "$API_KEY_FILE" \
+                --key-id "${APPLE_API_KEY}" \
+                --issuer "${APPLE_API_ISSUER}" \
+                --wait
+            else
+              xcrun notarytool submit "$DMG_FILE" \
+                --apple-id "${APPLE_ID}" \
+                --password "${APPLE_PASSWORD}" \
+                --team-id "${APPLE_TEAM_ID}" \
+                --wait
+            fi
+            xcrun stapler staple "$DMG_FILE"
+          fi
+
+          cp "$DMG_FILE" dist-release/
+          cp "$DMG_FILE" "dist-release/${{ matrix.stable_dmg }}"
+          (cd dist-release && shasum -a 256 "${{ matrix.stable_dmg }}" > "${{ matrix.stable_dmg }}.sha256")
+
+      - name: Verify macOS hardened runtime, notarization, and updater signatures
         if: matrix.platform == 'macos'
         shell: bash
         run: |
-          mkdir -p dist-release
-          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
-          if [ "${{ matrix.skip_tarball }}" != "true" ]; then
-            ARCHIVE="nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
-            tar czf "dist-release/${ARCHIVE}" -C "${APP_DIR}" Nimble.app
-            (cd dist-release && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
-            if [ -n "${{ matrix.updater_tar }}" ] && [ -f "${APP_DIR}/Nimble.app.tar.gz" ] && [ -f "${APP_DIR}/Nimble.app.tar.gz.sig" ]; then
-              cp "${APP_DIR}/Nimble.app.tar.gz" "dist-release/${{ matrix.updater_tar }}"
-              cp "${APP_DIR}/Nimble.app.tar.gz.sig" "dist-release/${{ matrix.updater_tar }}.sig"
-            fi
-          fi
-          find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} dist-release/ \; || true
-          DMG_FILE="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1 || true)"
-          if [ -n "$DMG_FILE" ] && [ -n "${{ matrix.stable_dmg }}" ]; then
-            cp "$DMG_FILE" "dist-release/${{ matrix.stable_dmg }}"
-            (cd dist-release && shasum -a 256 "${{ matrix.stable_dmg }}" > "${{ matrix.stable_dmg }}.sha256")
-          fi
+          set -euo pipefail
+          APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Nimble.app"
 
-      - name: Detect configured Windows Authenticode signing
-        id: win_sign
-        if: matrix.platform == 'windows'
-        env:
-          AZURE_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        shell: pwsh
-        run: |
-          $hasAzure = (-not [string]::IsNullOrWhiteSpace($env:AZURE_ENDPOINT)) -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID))
-          $hasPfx = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_BASE64)) -and (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD))
-          "azure=$($hasAzure.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "pfx=$($hasPfx.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Sign Windows binaries with Azure Trusted Signing (when configured)
-        if: matrix.platform == 'windows' && steps.win_sign.outputs.azure == 'true'
-        uses: azure/trusted-signing-action@v0.5.9
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        with:
-          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
-          files-folder: src-tauri/target/${{ matrix.target }}/release
-          files-folder-filter: nimble.exe,*-setup.exe,*.msi
-          files-folder-recurse: true
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      - name: Sign Windows binaries with Authenticode PFX (when configured)
-        if: matrix.platform == 'windows' && steps.win_sign.outputs.pfx == 'true'
-        env:
-          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        shell: pwsh
-        run: |
-          $CertPath = Join-Path $env:RUNNER_TEMP "nimble-codesign.pfx"
-          [IO.File]::WriteAllBytes($CertPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
-          $SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $SignTool) { throw "signtool.exe not found on Windows runner" }
-          $Targets = @("src-tauri/target/${{ matrix.target }}/release/nimble.exe")
-          $Targets += (Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle" -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
-          try {
-            foreach ($File in $Targets) {
-              if (Test-Path $File) {
-                & $SignTool.FullName sign /f $CertPath /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 /d "Nimble Browser" /du "https://github.com/ItzEvhyx/Nimble-browser" $File
-                if ($LASTEXITCODE -ne 0) { throw "signtool failed for $File" }
-              }
-            }
-          } finally {
-            Remove-Item -Path $CertPath -Force -ErrorAction SilentlyContinue
+          # Verify app bundle signature, Developer ID authority, hardened runtime, and entitlements
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          SIGN_INFO="$(codesign -dvv "$APP" 2>&1)"
+          printf '%s\n' "$SIGN_INFO"
+          printf '%s\n' "$SIGN_INFO" | grep -q 'Authority=Developer ID Application:' || {
+            echo "ERROR: Nimble.app is not signed with a Developer ID Application certificate" >&2
+            exit 1
+          }
+          printf '%s\n' "$SIGN_INFO" | grep -Eq 'flags=.*runtime' || {
+            echo "ERROR: Nimble.app does not have Hardened Runtime enabled" >&2
+            exit 1
           }
 
-      - name: Package Windows artifacts
+          ENTITLEMENTS="$(codesign -d --entitlements :- "$APP" 2>/dev/null || true)"
+          for forbidden in \
+            com.apple.security.get-task-allow \
+            com.apple.security.cs.disable-library-validation \
+            com.apple.security.cs.allow-dyld-environment-variables \
+            com.apple.security.cs.disable-executable-page-protection \
+            com.apple.security.cs.allow-unsigned-executable-memory; do
+            if printf '%s' "$ENTITLEMENTS" | grep -q "$forbidden"; then
+              echo "ERROR: Forbidden macOS entitlement detected on Nimble.app: $forbidden" >&2
+              exit 1
+            fi
+          done
+
+          spctl -a -vv -t exec "$APP"
+          xcrun stapler validate "$APP"
+
+          # Verify every shipping DMG is signed, Gatekeeper-accepted, and stapled
+          for dmg in dist-release/*.dmg; do
+            [ -f "$dmg" ] || { echo "ERROR: No .dmg files found in dist-release/" >&2; exit 1; }
+            codesign --verify --strict --verbose=2 "$dmg"
+            spctl -a -vv -t open --context context:primary-signature "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+
+          if [ "${{ matrix.skip_tarball }}" != "true" ]; then
+            node scripts/release-signing.mjs verify-minisign \
+              --file "dist-release/nimble-${{ steps.version.outputs.tag }}-${{ matrix.target }}.tar.gz" \
+              --app-version "${{ steps.version.outputs.version }}"
+            node scripts/release-signing.mjs verify-minisign \
+              --file "dist-release/${{ matrix.updater_tar }}" \
+              --app-version "${{ steps.version.outputs.version }}"
+          fi
+
+          (cd dist-release && shasum -a 256 -c *.sha256)
+
+      - name: Package and sign Windows artifacts
         if: matrix.platform == 'windows'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist-release -Force | Out-Null
           $Bin = "src-tauri/target/${{ matrix.target }}/release/nimble.exe"
-          $Archive = "dist-release/nimble-${{ steps.version.outputs.version }}-${{ matrix.target }}.zip"
+          if (-not (Test-Path -LiteralPath $Bin)) {
+            throw "Expected Windows executable not found: $Bin"
+          }
+          # Ensure standalone nimble.exe in the portable zip archive is Authenticode-signed
+          & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 -Mode sign -TargetPath $Bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $Archive = "dist-release/nimble-${{ steps.version.outputs.tag }}-${{ matrix.target }}.zip"
           Compress-Archive -Path $Bin -DestinationPath $Archive -Force
           $Hash = (Get-FileHash -Path $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$Hash  $(Split-Path -Leaf $Archive)" | Out-File -FilePath "$Archive.sha256" -Encoding ascii
-          Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle" -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue | Copy-Item -Destination dist-release/ -Force
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" $Archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $NsisExe = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($NsisExe -and "${{ matrix.stable_exe }}") {
-            $StableExe = "dist-release/${{ matrix.stable_exe }}"
-            Copy-Item -Path $NsisExe.FullName -Destination $StableExe -Force
-            $ExeHash = (Get-FileHash -Path $StableExe -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$ExeHash  ${{ matrix.stable_exe }}" | Out-File -FilePath "$StableExe.sha256" -Encoding ascii
-            if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-              # Re-sign updater .sig against the final (potentially Authenticode-signed) installer.
-              npx tauri signer sign $StableExe
-            } elseif (Test-Path "$($NsisExe.FullName).sig") {
-              Copy-Item -Path "$($NsisExe.FullName).sig" -Destination "$StableExe.sig" -Force
+          if (-not $NsisExe) {
+            throw "Expected NSIS setup installer not found for ${{ matrix.target }}"
+          }
+          $MsiFiles = @(Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue)
+          if ($MsiFiles.Count -eq 0) {
+            throw "Expected MSI installer not found for ${{ matrix.target }}"
+          }
+
+          Copy-Item -LiteralPath $NsisExe.FullName -Destination dist-release/ -Force
+          foreach ($Msi in $MsiFiles) {
+            Copy-Item -LiteralPath $Msi.FullName -Destination dist-release/ -Force
+          }
+
+          $StableExe = "dist-release/${{ matrix.stable_exe }}"
+          Copy-Item -LiteralPath $NsisExe.FullName -Destination $StableExe -Force
+          $ExeHash = (Get-FileHash -Path $StableExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$ExeHash  ${{ matrix.stable_exe }}" | Out-File -FilePath "$StableExe.sha256" -Encoding ascii
+
+          # Sign the final Authenticode-signed installer bytes for Tauri updater with --app-version
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" $StableExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows Authenticode, updater signature, and checksums
+        if: matrix.platform == 'windows'
+        env:
+          WINDOWS_SIGNING_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_THUMBPRINT }}
+          WINDOWS_SIGNING_SUBJECT: ${{ vars.WINDOWS_SIGNING_SUBJECT }}
+        shell: pwsh
+        run: |
+          $Targets = @("src-tauri/target/${{ matrix.target }}/release/nimble.exe")
+          $Targets += @(Get-ChildItem "dist-release/*" -Include *.exe,*.msi | Select-Object -ExpandProperty FullName)
+          if ($Targets.Count -lt 3) {
+            throw "Expected nimble.exe, NSIS setup .exe, and .msi installers for Authenticode verification"
+          }
+          & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 `
+            -Mode verify `
+            -TargetPath $Targets `
+            -ExpectedThumbprint "$env:WINDOWS_SIGNING_THUMBPRINT" `
+            -ExpectedSubject "$env:WINDOWS_SIGNING_SUBJECT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify Tauri updater and versioned zip archive .sig against embedded src-tauri/tauri.conf.json public key
+          node scripts/release-signing.mjs verify-minisign `
+            --file "dist-release/nimble-${{ steps.version.outputs.tag }}-${{ matrix.target }}.zip" `
+            --app-version "${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/release-signing.mjs verify-minisign `
+            --file "dist-release/${{ matrix.stable_exe }}" `
+            --app-version "${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify .sha256 sidecars
+          foreach ($ShaFile in (Get-ChildItem "dist-release" -Filter "*.sha256")) {
+            $Line = (Get-Content -LiteralPath $ShaFile.FullName -Raw).Trim()
+            $Parts = $Line -split '\s+', 2
+            $Expected = $Parts[0].ToLowerInvariant()
+            $FilePath = Join-Path "dist-release" $Parts[1]
+            $Actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($Actual -ne $Expected) {
+              throw "SHA-256 mismatch for $($Parts[1]): expected $Expected, got $Actual"
             }
           }
-          Get-Content "$Archive.sha256"
 
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+      - name: Capture engine runtime evidence
+        shell: bash
+        run: |
+          python3 scripts/engine-version.py --check --output "dist-release/engine-${{ matrix.target }}.json"
+          test -s "dist-release/engine-${{ matrix.target }}.json"
+
+      - name: Upload signed release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: dist-release/*
+          if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [build-release]
+    name: Publish Signed GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [release-config-audit, build-release]
+    environment: release-production
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          path: artifacts
-          merge-multiple: true
+          node-version: "24.24.0"
+          package-manager-cache: false
 
-      - name: Generate signed latest.json updater manifest
+      - name: Install Node dependencies (for Tauri CLI signer)
+        run: npm ci --ignore-scripts
+
+      - name: Verify release tag matches repository version
+        id: version
         shell: bash
         run: |
+          node scripts/release-signing.mjs verify-tag --tag "${GITHUB_REF_NAME}"
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
-          REPO="${GITHUB_REPOSITORY}"
-          python3 - "$TAG" "$VERSION" "$REPO" <<'PY'
-          import datetime, json, pathlib, sys
-
-          tag, version, repo = sys.argv[1], sys.argv[2], sys.argv[3]
-          art = pathlib.Path("artifacts")
-          base = f"https://github.com/{repo}/releases/download/{tag}"
-
-          mapping = [
-              ("windows-x86_64", "Nimble-Setup-x64.exe"),
-              ("windows-x86_64-nsis", "Nimble-Setup-x64.exe"),
-              ("darwin-aarch64", "Nimble-macOS-AppleSilicon.app.tar.gz"),
-              ("darwin-x86_64", "Nimble-macOS-Intel.app.tar.gz"),
-              ("linux-x86_64", "nimble-linux-x64"),
-              ("linux-aarch64", "nimble-linux-arm64"),
-              ("linux-x86_64-deb", "Nimble-Linux-x64.deb"),
-              ("linux-aarch64-deb", "Nimble-Linux-arm64.deb"),
-          ]
-
-          platforms = {}
-          for key, filename in mapping:
-              bin_path = art / filename
-              sig_path = art / f"{filename}.sig"
-              if bin_path.is_file() and sig_path.is_file():
-                  platforms[key] = {
-                      "signature": sig_path.read_text(encoding="utf-8").strip(),
-                      "url": f"{base}/{filename}",
-                  }
-
-          if platforms:
-              manifest = {
-                  "version": version,
-                  "notes": f"Nimble {tag}",
-                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                  "platforms": platforms,
-              }
-              (art / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-              print(f"Generated latest.json for {version} with targets: {sorted(platforms.keys())}")
-          else:
-              print("No .sig updater artifacts found (TAURI_SIGNING_PRIVATE_KEY not configured); skipping latest.json.")
-          PY
-
-      - name: Detect prerelease status
-        id: meta
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           if [[ "${TAG}" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
-          git tag -l --format='%(contents)' "${TAG}" > release-body.md
-          (cd artifacts && sha256sum *.exe *.msi *.dmg *.deb *.tar.gz *.zip 2>/dev/null > SHA256SUMS.txt || true)
+
+      - name: Preflight publishing signing credentials
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+          GPG_KEY_FINGERPRINT: ${{ vars.GPG_KEY_FINGERPRINT }}
+        shell: bash
+        run: |
+          missing=()
+          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || missing+=(secrets.TAURI_SIGNING_PRIVATE_KEY)
+          [ -n "${GPG_PRIVATE_KEY:-}" ] || missing+=(secrets.GPG_PRIVATE_KEY)
+          [ -n "${GPG_PUBLIC_KEY:-}" ] || missing+=(vars.GPG_PUBLIC_KEY)
+          [ -n "${GPG_KEY_FINGERPRINT:-}" ] || missing+=(vars.GPG_KEY_FINGERPRINT)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required publishing signing configuration in release-production environment: ${missing[*]}. See docs/signing.md." >&2
+            exit 1
+          fi
+          command -v gpg >/dev/null 2>&1 || { echo "ERROR: gpg is required to sign SHA256SUMS.txt." >&2; exit 1; }
+
+      - name: Download all signed target artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate latest.json updater manifest (validating all signed targets)
+        env:
+          MANIFEST_TTL_DAYS: ${{ vars.NIMBLE_MANIFEST_TTL_DAYS }}
+          INITIAL_ROLLOUT: ${{ vars.NIMBLE_INITIAL_ROLLOUT }}
+          RELEASE_PAUSED: ${{ vars.NIMBLE_RELEASE_PAUSED }}
+          MIN_SEQUENCE: ${{ vars.NIMBLE_MIN_SEQUENCE }}
+        shell: bash
+        run: |
+          node scripts/release-signing.mjs build-manifest \
+            --artifacts-dir artifacts \
+            --tag "${{ steps.version.outputs.tag }}" \
+            --version "${{ steps.version.outputs.version }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --sequence "${GITHUB_RUN_NUMBER}" \
+            --min-sequence "${MIN_SEQUENCE:-0}" \
+            --ttl-days "${MANIFEST_TTL_DAYS:-30}" \
+            --rollout "${INITIAL_ROLLOUT:-100}" \
+            --paused "${RELEASE_PAUSED:-false}"
+
+      - name: Generate release dependency SBOM
+        run: python3 scripts/release-sbom.py > artifacts/nimble.cdx.json
+
+      - name: Sign final latest.json bytes and SHA256SUMS.txt
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+
+          # Sign exact final bytes of latest.json bound to the app version
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${{ steps.version.outputs.version }}" artifacts/latest.json
+
+          # Generate SHA256SUMS.txt covering all release artifacts including latest.json and latest.json.sig
+          node scripts/release-signing.mjs generate-checksums --artifacts-dir artifacts
+
+          # GPG detached-sign SHA256SUMS.txt
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --digest-algo SHA256 --detach-sign --output artifacts/SHA256SUMS.txt.asc artifacts/SHA256SUMS.txt
+          else
+            gpg --batch --yes --armor --digest-algo SHA256 --detach-sign --output artifacts/SHA256SUMS.txt.asc artifacts/SHA256SUMS.txt
+          fi
+
+      - name: Verify complete signed release before publication (no secrets)
+        env:
+          GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+          GPG_KEY_FINGERPRINT: ${{ vars.GPG_KEY_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PUBLIC_KEY:-}" ] || [ -z "${GPG_KEY_FINGERPRINT:-}" ]; then
+            echo "ERROR: vars.GPG_PUBLIC_KEY and vars.GPG_KEY_FINGERPRINT are required for release verification." >&2
+            exit 1
+          fi
+          PUB_FILE="$(mktemp)"
+          trap 'rm -f "$PUB_FILE"' EXIT
+          printf '%s\n' "${GPG_PUBLIC_KEY}" > "$PUB_FILE"
+
+          node scripts/release-signing.mjs verify-release \
+            --artifacts-dir artifacts \
+            --tag "${{ steps.version.outputs.tag }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --root . \
+            --gpg-pubkey-file "$PUB_FILE" \
+            --gpg-fingerprint "${GPG_KEY_FINGERPRINT}"
+
+      - name: Verify SBOM coverage and locked inputs
+        run: |
+          python3 scripts/release-sbom.py | cmp - artifacts/nimble.cdx.json
+          grep -E '^[a-f0-9]{64}  nimble\.cdx\.json$' artifacts/SHA256SUMS.txt
+
+      - name: Attest signed artifacts and release metadata
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'artifacts/*'
+          create-storage-record: false
+
+      - name: Attest release dependency SBOM for binaries
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/*.deb
+            artifacts/*.dmg
+            artifacts/*.exe
+            artifacts/*.msi
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/nimble-linux-x64
+            artifacts/nimble-linux-arm64
+          sbom-path: artifacts/nimble.cdx.json
+          create-storage-record: false
+
+      - name: Prepare release notes
+        shell: bash
+        run: |
+          git tag -l --format='%(contents)' "${{ steps.version.outputs.tag }}" > release-body.md
           ls -lhR artifacts/
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          name: "Nimble ${{ github.ref_name }}"
-          prerelease: ${{ steps.meta.outputs.prerelease }}
-          make_latest: ${{ steps.meta.outputs.prerelease == 'false' }}
+          name: "Nimble ${{ steps.version.outputs.tag }}"
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          make_latest: ${{ steps.version.outputs.prerelease == 'false' }}
           body_path: release-body.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
           files: |
             artifacts/*

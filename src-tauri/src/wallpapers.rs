@@ -12,7 +12,7 @@ use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use crate::platform::paths::write_file_atomic;
+pub use crate::platform::paths::{write_file_atomic, write_private_file_atomic};
 
 pub const MAX_CUSTOM_UPLOADS: usize = 5;
 pub const MAX_WALLPAPER_FILE_BYTES: usize = 25 * 1024 * 1024;
@@ -344,10 +344,12 @@ impl WallpaperStore {
         let thumb_existed = thumb_path.exists();
 
         if !file_existed {
-            write_file_atomic(&file_path, &prepared.raw_bytes)
+            write_private_file_atomic(&file_path, &prepared.raw_bytes)
                 .map_err(|err| format!("failed to store wallpaper image: {err}"))?;
         }
-        if !thumb_existed && let Err(err) = write_file_atomic(&thumb_path, &prepared.thumb_bytes) {
+        if !thumb_existed
+            && let Err(err) = write_private_file_atomic(&thumb_path, &prepared.thumb_bytes)
+        {
             if !file_existed {
                 let _ = fs::remove_file(&file_path);
             }
@@ -609,7 +611,7 @@ impl WallpaperStore {
     fn write_manifest_atomic(&self, manifest: &PersistedWallpaperManifest) -> Result<(), String> {
         let payload = serde_json::to_vec_pretty(manifest)
             .map_err(|err| format!("failed to serialize wallpaper manifest: {err}"))?;
-        write_file_atomic(&self.manifest_path(), &payload)
+        write_private_file_atomic(&self.manifest_path(), &payload)
             .map_err(|err| format!("failed to persist wallpaper manifest: {err}"))
     }
 }

@@ -5,6 +5,10 @@ import "./styles.css";
 import { binaryPayloadLength, imageSrcFromBytes } from "./binaryImage";
 import { computeInlineAutocomplete, type InlineAutocompleteMatch } from "./addressAutocomplete";
 import {
+  formatTrustedAddressDisplay,
+  resolveAuthoritativeWebIdentity,
+} from "./addressDisplay";
+import {
   canCommitBrowserLayout,
   computeChromeTopHeight,
   isDockedBrowserLayout,
@@ -15,7 +19,11 @@ import { createInspectorControls } from "./inspectorControls";
 import { createAppLifecycle } from "./appLifecycle";
 import { isBackdropClick } from "./dialog";
 import { createPowerControls } from "./powerControls";
-import { createPrivacyControls } from "./privacyControls";
+import {
+  createPrivacyControls,
+  logDiagnosticError,
+  logDiagnosticWarn,
+} from "./privacyControls";
 import {
   type BrowserShortcutActionId,
   getEffectiveShortcut,
@@ -25,6 +33,7 @@ import {
 } from "./shortcuts";
 import { createQrDialog } from "./qrDialog";
 import { createTabLayout } from "./tabLayout";
+import { createTabHoverPreview } from "./tabHoverPreview";
 import { createTabSearch } from "./tabSearch";
 import { createWallpaperControls } from "./wallpaper";
 import {
@@ -196,6 +205,9 @@ const zoomResetBtn = document.getElementById("btn-zoom-reset") as HTMLButtonElem
 const zoomValueLabel = document.getElementById("zoom-value-label") as HTMLElement;
 const zoomInBtn = document.getElementById("btn-zoom-in") as HTMLButtonElement;
 const fullscreenBtn = document.getElementById("btn-fullscreen") as HTMLButtonElement;
+const fullscreenExitHint = document.getElementById("fullscreen-exit-hint") as HTMLElement | null;
+const fullscreenExitOrigin = document.getElementById("fullscreen-exit-origin") as HTMLElement | null;
+const exitFullscreenBtn = document.getElementById("btn-exit-fullscreen") as HTMLButtonElement | null;
 const menuSavePageBtn = document.getElementById("btn-menu-save-page") as HTMLButtonElement;
 const menuPageQrBtn = document.getElementById("btn-menu-page-qr") as HTMLButtonElement;
 const menuWebappBtn = document.getElementById("btn-menu-webapp") as HTMLButtonElement;
@@ -507,6 +519,17 @@ const inspectorControls = createInspectorControls({
   focusPage: () => { void invoke("focus_content").catch(() => {}); },
 });
 
+const tabHoverPreview = createTabHoverPreview({
+  state: () => latestSnapshot,
+  canShow: () => Boolean(latestSnapshot && !latestSnapshot.fullscreen && !latestSnapshot.appMode
+    && !isTabDragging && !pendingTabSelection && addressSuggestions.hidden
+    && !latestSnapshot.activeOverlay && !latestSnapshot.permissionPrompt
+    && !latestSnapshot.savePasswordPrompt && !latestSnapshot.findInPage.visible
+    && !tabLayout.surface() && !tabSearch.isOpen() && !extensionHost.isOpen()
+    && !appLifecycle.isDefaultBrowserCardOpen() && !document.querySelector("dialog[open]")),
+  onStateChange: syncChromeInput,
+});
+
 // Tab drag & animation state
 let isTabDragging = false;
 let hasRenderedTabs = false;
@@ -643,7 +666,7 @@ function isInternalPage(page: ShellPage): boolean {
   return page.kind !== "web";
 }
 
-function addressDisplayFor(state: ShellSnapshot): string {
+function addressDisplayFor(state: ShellSnapshot, mode: "display" | "edit" = "display"): string {
   switch (state.activePage.kind) {
     case "new-tab":
       return "";
@@ -659,8 +682,11 @@ function addressDisplayFor(state: ShellSnapshot): string {
       return "nimble://legal-terms";
     case "pdf-viewer":
       return formatPdfFileUrl(state.activePage.path) || state.activePage.filename;
-    case "web":
-      return state.navigation.url;
+    case "web": {
+      const identity = resolveAuthoritativeWebIdentity(state);
+      const formatted = formatTrustedAddressDisplay(identity.rawUrl);
+      return mode === "edit" ? formatted.editText : formatted.displayText;
+    }
   }
 }
 
@@ -704,6 +730,7 @@ function syncChromeBelowDataset(): void {
     state.findInPage.visible ||
     !addressSuggestions.hidden ||
     Boolean(tabLayout.surface()) ||
+    tabHoverPreview.isOpen() ||
     tabSearch.isOpen() ||
     extensionHost.isOpen() ||
     appLifecycle.isDefaultBrowserCardOpen();
@@ -717,6 +744,7 @@ function syncChromeBelowDataset(): void {
 
 function syncChromeInput(force = false): void {
   if (!latestSnapshot) return;
+  tabHoverPreview.update();
   syncChromeBelowDataset();
   const rects: LogicalRect[] = [];
   const suggestionsOpen = !addressSuggestions.hidden;
@@ -748,6 +776,7 @@ function syncChromeInput(force = false): void {
       powerControls.savePwPromptEl,
       extensionHost.noticeEl,
       appLifecycle.defaultBrowserCardEl,
+      ...(fullscreenExitHint ? [fullscreenExitHint] : []),
     ]) {
       if (popover.hidden) continue;
       // Prefer untransformed layout bounds so pop-in scale/translate animations
@@ -777,6 +806,8 @@ function syncChromeInput(force = false): void {
   const region = {
     rects,
     suggestionsOpen,
+    hoverPreviewOpen: tabHoverPreview.isOpen(),
+    hoverPreviewTracking: tabHoverPreview.tracking(),
     tabUi: closeConfirmDialog.open
       ? "close-confirm"
       : appLifecycle.isSetupGuideOpen()
@@ -882,6 +913,7 @@ const popupController = new DrawerController({
 });
 
 async function runTabAction(action: TabAction): Promise<void> {
+  tabHoverPreview.close();
   if (action.kind !== "select") {
     render(await invoke<ShellSnapshot>("tab_action", { action }));
     return;
@@ -1333,6 +1365,8 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
         const rect = tabButton.getBoundingClientRect();
         tabLayout.openMenu(tab.id, rect.left, rect.bottom + 4);
       });
+      item.addEventListener("pointerenter", (event) => tabHoverPreview.enter(tab.id, event.currentTarget as HTMLElement, event));
+      item.addEventListener("pointerleave", () => tabHoverPreview.close());
       attachTabDragHandler(item, tab.id);
       tabItems.set(tab.id, item);
       if (shouldAnimate) {
@@ -1368,7 +1402,9 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
     if (refs.select.getAttribute("aria-label") !== nextAriaLabel) {
       refs.select.setAttribute("aria-label", nextAriaLabel);
     }
-    const nextSelectTitle = tab.isUnloaded ? `${tab.title}\n(Sleeping — click to wake)` : tab.title;
+    const nextSelectTitle = (state.preferences.tabHoverPreviews ?? true)
+      ? ""
+      : tab.isUnloaded ? `${tab.title}\n(Sleeping — click to wake)` : tab.title;
     if (refs.select.title !== nextSelectTitle) refs.select.title = nextSelectTitle;
     const nextCloseLabel = `Close ${tab.title}`;
     if (refs.close.getAttribute("aria-label") !== nextCloseLabel) {
@@ -1975,10 +2011,20 @@ function openDownloadDetailsAt(id: number, clientX: number, clientY: number): vo
 
 async function handleOpenDownload(id: number): Promise<void> {
   try {
-    const next = await invoke<ShellSnapshot>("open_download", { id });
+    const item = latestSnapshot?.downloads.find((d) => d.id === id);
+    let confirmDangerous = false;
+    if (item?.isDangerous) {
+      const reason = item.dangerReason || "This file type can run code on your computer.";
+      const proceed = window.confirm(
+        `Warning: "${item.filename}" may be dangerous.\n\n${reason}\n\nOnly open files from sources you trust. Open anyway?`,
+      );
+      if (!proceed) return;
+      confirmDangerous = true;
+    }
+    const next = await invoke<ShellSnapshot>("open_download", { id, confirmDangerous });
     render(next);
   } catch (err) {
-    console.warn("Unable to open download:", err);
+    logDiagnosticWarn("open_download failed", err);
   }
 }
 
@@ -2271,7 +2317,7 @@ function renderDownloadsHistoryPage(items: DownloadRecord[]): void {
               () => {
                 void invoke<ShellSnapshot>("show_download_in_folder", { id: item.id })
                   .then(render)
-                  .catch((err) => console.warn("Show in folder failed:", err));
+                  .catch((err) => logDiagnosticWarn("show_download_in_folder failed", err));
               },
             ),
           );
@@ -3299,7 +3345,7 @@ async function runFindAction(action: FindAction): Promise<void> {
     const next = await invoke<ShellSnapshot>("find_in_page", { action });
     render(next);
   } catch (error) {
-    console.warn("find_in_page failed:", error);
+    logDiagnosticWarn("find_in_page failed", error);
   }
 }
 
@@ -3582,6 +3628,14 @@ function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): 
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-startup]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.prefStartup === prefs.startup));
   }
+  const uiScaleSelect = document.getElementById("pref-ui-scale-select") as HTMLSelectElement;
+  uiScaleSelect.value = String(prefs.uiScalePercent ?? 100);
+  const previewsEnabled = prefs.tabHoverPreviews ?? true;
+  const previewsToggle = document.getElementById("pref-tab-hover-previews") as HTMLButtonElement;
+  const memoryToggle = document.getElementById("pref-tab-hover-preview-memory") as HTMLButtonElement;
+  previewsToggle.setAttribute("aria-checked", String(previewsEnabled));
+  memoryToggle.setAttribute("aria-checked", String(prefs.tabHoverPreviewMemory ?? true));
+  memoryToggle.disabled = !previewsEnabled;
   prefConfirmCloseTabsBtn.setAttribute(
     "aria-checked",
     String(prefs.confirmCloseMultipleTabs ?? true),
@@ -3703,7 +3757,7 @@ async function patchSiteShields(patch: SiteShieldsPatch): Promise<void> {
     const next = await invoke<ShellSnapshot>("update_site_shields", { host, patch });
     render(next);
   } catch (err) {
-    console.warn("update_site_shields failed:", err);
+    logDiagnosticWarn("update_site_shields failed", err);
   }
 }
 
@@ -3713,7 +3767,7 @@ async function patchDefaultShields(patch: SiteShieldsPatch): Promise<void> {
     render(next);
     flashSettingsSaved();
   } catch (err) {
-    console.warn("update_shields_defaults failed:", err);
+    logDiagnosticWarn("update_shields_defaults failed", err);
   }
 }
 
@@ -3732,6 +3786,9 @@ async function patchPreferences(update: {
   downloadBehavior?: DownloadBehavior;
   downloadDir?: string;
   confirmCloseMultipleTabs?: boolean;
+  tabHoverPreviews?: boolean;
+  tabHoverPreviewMemory?: boolean;
+  uiScalePercent?: number;
 }): Promise<boolean> {
   try {
     settingsDlDirError.hidden = true;
@@ -4183,7 +4240,7 @@ async function submitCloseConfirmResponse(confirm: boolean): Promise<void> {
     closeConfirmSubmitting = false;
     closeConfirmCancelBtn.disabled = false;
     closeConfirmOkBtn.disabled = false;
-    console.error(err);
+    logDiagnosticError("respond_close_window_prompt failed", err);
   }
 }
 
@@ -4193,7 +4250,8 @@ function render(state: ShellSnapshot): void {
   if (latestSnapshot && state !== latestSnapshot && state.revision <= latestSnapshot.revision) return;
   const previous = latestSnapshot;
   const changedTab = latestSnapshot !== null && latestSnapshot.activeTab !== state.activeTab;
-  const tabGeometryChanged = !latestSnapshot || state.preferences.verticalTabs !== latestSnapshot.preferences.verticalTabs
+  const uiScaleChanged = previous?.preferences.uiScalePercent !== state.preferences.uiScalePercent;
+  const tabGeometryChanged = !latestSnapshot || uiScaleChanged || state.preferences.verticalTabs !== latestSnapshot.preferences.verticalTabs
     || state.tabs.length !== latestSnapshot.tabs.length
     || state.tabs.some((tab, index) => latestSnapshot?.tabs[index]?.id !== tab.id || latestSnapshot.tabs[index].pinned !== tab.pinned);
   const changedWorkspace = latestSnapshot !== null
@@ -4213,6 +4271,15 @@ function render(state: ShellSnapshot): void {
   }
   if (state.sidebarOpen || latestSnapshot?.sidebarOpen) renderWorkspaces(state);
   latestSnapshot = state;
+  if (changedTab || changedWorkspace || tabGeometryChanged || state.fullscreen
+    || previous?.viewport.width !== state.viewport.width || previous?.viewport.height !== state.viewport.height
+    || previous?.preferences.tabHoverPreviews !== state.preferences.tabHoverPreviews
+    || previous?.preferences.tabHoverPreviewMemory !== state.preferences.tabHoverPreviewMemory) {
+    tabHoverPreview.close();
+  } else if (tabHoverPreview.update()) {
+    // Reconcile native layering when navigation or overlays invalidate a visible card.
+    syncChromeInput();
+  }
   const nav = state.navigation;
   if (changedTab || changedWorkspace) {
     closeAddressSuggestions();
@@ -4540,10 +4607,10 @@ function render(state: ShellSnapshot): void {
     renderQuickSettingsMenu(state);
   }
   const findVisibilityChanged = renderFindBar(state.findInPage);
-  const promptVisibilityChanged =
-    privacyControls.renderPermissionPrompt(state.permissionPrompt ?? null) ||
-    powerControls.renderSavePasswordPrompt(state.savePasswordPrompt ?? null) ||
-    renderCloseConfirmDialog(state.closeWindowPrompt ?? null);
+  const permissionChanged = privacyControls.renderPermissionPrompt(state.permissionPrompt ?? null);
+  const passwordChanged = powerControls.renderSavePasswordPrompt(state.savePasswordPrompt ?? null);
+  const closeChanged = renderCloseConfirmDialog(state.closeWindowPrompt ?? null);
+  const promptVisibilityChanged = permissionChanged || passwordChanged || closeChanged;
   if (state.activePopup === "downloads") {
     renderRecentDownloadsPopup(state.downloads);
   } else {
@@ -4593,20 +4660,34 @@ function render(state: ShellSnapshot): void {
     reloadBtn.setAttribute("aria-keyshortcuts", "Control+R");
   }
 
+  const authoritativeWeb = nextInternal ? null : resolveAuthoritativeWebIdentity(state);
+  const effectiveSecurity = nextInternal ? "neutral" : (authoritativeWeb?.security ?? nav.security);
+  const trustedAddress = authoritativeWeb
+    ? formatTrustedAddressDisplay(authoritativeWeb.rawUrl)
+    : null;
+
   omniboxPill.dataset.security = inlineInputError
     ? "input-error"
-    : nextInternal
-      ? "neutral"
-      : nav.security;
+    : effectiveSecurity;
   omniboxPill.dataset.loading = String(isLoading);
 
-  const address = addressDisplayFor(state);
+  const address = addressDisplayFor(state, "display");
   if ((changedTab || changedWorkspace || !isEditingAddress) && addressInput.value !== address) {
     addressInput.value = address;
+    addressInput.scrollLeft = 0;
+  }
+  addressInput.title = trustedAddress?.originDisplay || address;
+
+  if (fullscreenExitHint) {
+    const showFsHint = Boolean(state.fullscreen) && !nextInternal;
+    fullscreenExitHint.hidden = !showFsHint;
+    if (showFsHint && fullscreenExitOrigin) {
+      fullscreenExitOrigin.textContent = trustedAddress?.originDisplay || address || "Full screen";
+    }
   }
 
   renderConnectionBadge(
-    nextInternal ? "neutral" : nav.security,
+    effectiveSecurity,
     nextInternal ? null : nav.errorSummary,
     inlineInputError,
   );
@@ -4629,13 +4710,17 @@ function render(state: ShellSnapshot): void {
   }
   tabLayout.render(state, changedWorkspace);
   tabSearch.render(state, changedWorkspace);
-  if (tabGeometryChanged && !isTabDragging) syncChromeInput();
+  if (tabGeometryChanged && !isTabDragging) syncChromeInput(uiScaleChanged);
+  if (uiScaleChanged) requestAnimationFrame(() => {
+    alignBackdrop();
+    syncChromeInput(true);
+  });
 }
 
 function focusAndSelectAddress(): void {
   closeAddressSuggestions();
   if (latestSnapshot && !isEditingAddress) {
-    addressInput.value = addressDisplayFor(latestSnapshot);
+    addressInput.value = addressDisplayFor(latestSnapshot, "edit");
   }
   addressInput.focus();
   addressInput.select();
@@ -4657,7 +4742,14 @@ async function init(): Promise<void> {
   mountIcons();
   useAddressIconFallback(addressLeadingIcon);
   newTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
-  tabStrip.addEventListener("scroll", () => syncChromeInput(), { passive: true });
+  tabStrip.addEventListener("scroll", () => {
+    tabHoverPreview.close();
+    syncChromeInput();
+  }, { passive: true });
+  document.addEventListener("pointerdown", () => tabHoverPreview.close(), true);
+  document.addEventListener("keydown", () => tabHoverPreview.close(), true);
+  document.addEventListener("contextmenu", () => tabHoverPreview.close(), true);
+  window.addEventListener("blur", () => tabHoverPreview.close());
   newWorkspaceBtn.addEventListener("click", () => setCreatingWorkspace(true));
   newWorkspaceInput.addEventListener("input", () => {
     newWorkspaceIconPreview.innerHTML = workspaceIconSvg(
@@ -4707,7 +4799,9 @@ async function init(): Promise<void> {
       if (!latestSnapshot) return;
       if (latestSnapshot.toolsVisible || latestSnapshot.activeOverlay !== null) {
         resetAddressEditing(latestSnapshot);
-        void invoke<ShellSnapshot>("dismiss_tools_outside").then(render).catch(console.error);
+        void invoke<ShellSnapshot>("dismiss_tools_outside")
+          .then(render)
+          .catch((err) => logDiagnosticError("dismiss_tools_outside failed", err));
       } else {
         void runTabAction({ kind: "focus-address" });
       }
@@ -5092,7 +5186,7 @@ async function init(): Promise<void> {
               void invoke("focus_content").catch(() => {});
             }
           })
-          .catch(console.error);
+          .catch((err) => logDiagnosticError("dismiss_tools_outside failed", err));
       } else if (isEditingAddress) {
         resetAddressEditing(latestSnapshot);
       }
@@ -5181,6 +5275,10 @@ async function init(): Promise<void> {
       }
     },
   );
+
+  await currentWebview.listen<number>("shell:tab-hover-dismiss", (event) => {
+    tabHoverPreview.dismissNative(event.payload);
+  });
 
   await currentWebview.listen("shell:tab-drag-ended", () => {
     for (const item of tabItems.values()) {
@@ -5348,7 +5446,9 @@ async function init(): Promise<void> {
 
   // Quick Settings dropdown actions (M3)
   menuPrivateBtn.addEventListener("click", () => {
-    void invoke("window_action", { action: "new-private" }).catch(console.error);
+    void invoke("window_action", { action: "new-private" }).catch((err) =>
+      logDiagnosticError("window_action(new-private) failed", err),
+    );
   });
 
   privateCookieSwitch.addEventListener("click", async () => {
@@ -5438,14 +5538,16 @@ async function init(): Promise<void> {
     void invoke<ShellSnapshot>("open_page_qr_dialog").then(render).catch((err) => showShellToast(String(err)));
   });
   fullscreenBtn.addEventListener("click", () => {
-    void invoke("window_action", { action: "toggle-fullscreen" }).catch(console.error);
+    void invoke("window_action", { action: "toggle-fullscreen" }).catch((err) =>
+      logDiagnosticError("window_action(toggle-fullscreen) failed", err),
+    );
   });
   reloadEndedTabBtn.addEventListener("click", async () => {
     try {
       const next = await invoke<ShellSnapshot>("reload_or_stop");
       render(next);
     } catch (err) {
-      console.error(err);
+      logDiagnosticError("reload_or_stop failed", err);
     }
   });
   menuSavePageBtn.addEventListener("click", () => {
@@ -5667,6 +5769,26 @@ async function init(): Promise<void> {
   });
 
   // Settings page controls
+  const uiScaleSelect = document.getElementById("pref-ui-scale-select") as HTMLSelectElement;
+  uiScaleSelect.addEventListener("change", async () => {
+    const percent = Number(uiScaleSelect.value);
+    uiScaleSelect.disabled = true;
+    try {
+      const saved = await patchPreferences({ uiScalePercent: percent });
+      if (!saved && latestSnapshot) uiScaleSelect.value = String(latestSnapshot.preferences.uiScalePercent ?? 100);
+    } finally {
+      uiScaleSelect.disabled = false;
+    }
+  });
+  for (const [id, key] of [
+    ["pref-tab-hover-previews", "tabHoverPreviews"],
+    ["pref-tab-hover-preview-memory", "tabHoverPreviewMemory"],
+  ] as const) {
+    const button = document.getElementById(id)!;
+    button.addEventListener("click", () => {
+      void patchPreferences({ [key]: button.getAttribute("aria-checked") !== "true" });
+    });
+  }
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-appearance]")) {
     btn.addEventListener("click", () => {
       const value = btn.dataset.prefAppearance as AppearanceMode;
@@ -5813,8 +5935,20 @@ async function init(): Promise<void> {
     isEditingAddress = true;
     omniboxPill.classList.add("is-focused");
     pageQrBtn.hidden = true;
-    if (latestSnapshot) privacyControls.renderSiteInfoTrigger(latestSnapshot);
+    if (latestSnapshot) {
+      addressInput.value = addressDisplayFor(latestSnapshot, "edit");
+      privacyControls.renderSiteInfoTrigger(latestSnapshot);
+    }
     addressInput.select();
+  });
+
+  exitFullscreenBtn?.addEventListener("click", async () => {
+    try {
+      const next = await invoke<ShellSnapshot>("window_action", { action: "toggle-fullscreen" });
+      render(next);
+    } catch (err) {
+      logDiagnosticWarn("exit fullscreen failed", err);
+    }
   });
 
   addressInput.addEventListener("input", (event) => {
@@ -5862,7 +5996,7 @@ async function init(): Promise<void> {
       !event.ctrlKey &&
       !event.metaKey &&
       !event.shiftKey &&
-      (event.key === "ArrowRight" || event.key === "End") &&
+      (event.key === "ArrowRight" || event.key === "End" || event.key === "Tab") &&
       hasActiveInlineAutocomplete()
     ) {
       event.preventDefault();
@@ -5906,7 +6040,8 @@ async function init(): Promise<void> {
     inlineInputError = null;
     omniboxPill.classList.remove("is-focused");
     if (latestSnapshot) {
-      addressInput.value = addressDisplayFor(latestSnapshot);
+      addressInput.value = addressDisplayFor(latestSnapshot, "display");
+      addressInput.scrollLeft = 0;
       render(latestSnapshot);
     }
   });
@@ -5992,7 +6127,9 @@ async function init(): Promise<void> {
     ) {
       event.preventDefault();
       if (event.repeat) return;
-      void invoke("window_action", { action: "toggle-fullscreen" }).catch(console.error);
+      void invoke("window_action", { action: "toggle-fullscreen" }).catch((err) =>
+        logDiagnosticError("window_action(toggle-fullscreen) failed", err),
+      );
       return;
     }
     if (matchesAction("save-page-as")) {
@@ -6058,7 +6195,9 @@ async function init(): Promise<void> {
     if (latestSnapshot?.activePage.kind === "web" && navBackShortcut) {
       event.preventDefault();
       if (event.repeat) return;
-      void invoke<ShellSnapshot>("navigate_back").then(render).catch(console.error);
+      void invoke<ShellSnapshot>("navigate_back")
+        .then(render)
+        .catch((err) => logDiagnosticError("navigate_back failed", err));
       return;
     }
 
@@ -6075,13 +6214,17 @@ async function init(): Promise<void> {
     if (latestSnapshot?.activePage.kind === "web" && navForwardShortcut) {
       event.preventDefault();
       if (event.repeat) return;
-      void invoke<ShellSnapshot>("navigate_forward").then(render).catch(console.error);
+      void invoke<ShellSnapshot>("navigate_forward")
+        .then(render)
+        .catch((err) => logDiagnosticError("navigate_forward failed", err));
       return;
     }
 
     if (matchesAction("new-private-window")) {
       event.preventDefault();
-      void invoke("window_action", { action: "new-private" }).catch(console.error);
+      void invoke("window_action", { action: "new-private" }).catch((err) =>
+        logDiagnosticError("window_action(new-private) failed", err),
+      );
       return;
     }
 
@@ -6125,7 +6268,9 @@ async function init(): Promise<void> {
         event.key === "F5")
     ) {
       event.preventDefault();
-      void invoke<ShellSnapshot>("reload_tab", { bypassCache: true }).then(render).catch(console.error);
+      void invoke<ShellSnapshot>("reload_tab", { bypassCache: true })
+        .then(render)
+        .catch((err) => logDiagnosticError("reload_tab(bypassCache) failed", err));
       return;
     }
 
@@ -6139,7 +6284,9 @@ async function init(): Promise<void> {
         event.key === "F5")
     ) {
       event.preventDefault();
-      void invoke<ShellSnapshot>("reload_tab", { bypassCache: false }).then(render).catch(console.error);
+      void invoke<ShellSnapshot>("reload_tab", { bypassCache: false })
+        .then(render)
+        .catch((err) => logDiagnosticError("reload_tab failed", err));
       return;
     }
 

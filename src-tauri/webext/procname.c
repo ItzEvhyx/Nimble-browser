@@ -2,9 +2,11 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <unistd.h>
 #include <webkit2/webkit-web-extension.h>
 #include <JavaScriptCore/JSBase.h>
 #ifdef NIMBLE_HAS_GST_WEBRTC
@@ -217,6 +219,47 @@ static gboolean nimble_on_send_request(
     return FALSE;
 }
 
+static volatile int nimble_live_web_pages = 0;
+
+static void nimble_on_page_finalized(gpointer data, GObject *where_the_object_was) {
+    (void)data;
+    (void)where_the_object_was;
+    int prev = __atomic_fetch_sub(&nimble_live_web_pages, 1, __ATOMIC_RELAXED);
+    if (prev <= 1) {
+        __atomic_store_n(&nimble_live_web_pages, 0, __ATOMIC_RELAXED);
+    }
+}
+
+static guint64 nimble_read_proc_kb_field(const char *path, const char *prefix) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return 0;
+    }
+    char line[256];
+    size_t plen = strlen(prefix);
+    guint64 kb = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, prefix, plen) == 0) {
+            unsigned long long val = 0;
+            if (sscanf(line + plen, "%llu", &val) == 1) {
+                kb = (guint64)val;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return kb;
+}
+
+static guint64 nimble_self_memory_bytes(void) {
+    guint64 pss_kb = nimble_read_proc_kb_field("/proc/self/smaps_rollup", "Pss:");
+    if (pss_kb > 0) {
+        return pss_kb * 1024ULL;
+    }
+    guint64 rss_kb = nimble_read_proc_kb_field("/proc/self/status", "VmRSS:");
+    return rss_kb * 1024ULL;
+}
+
 // This library is also preloaded by non-WebKit helpers, so resolve WebKit
 // entry points only when running as a web extension.
 static gboolean nimble_on_idle_trim(WebKitWebPage *page, WebKitUserMessage *message,
@@ -225,7 +268,28 @@ static gboolean nimble_on_idle_trim(WebKitWebPage *page, WebKitUserMessage *mess
     const char *(*get_name)(WebKitUserMessage *) =
         dlsym(RTLD_DEFAULT, "webkit_user_message_get_name");
     const char *name = get_name ? get_name(message) : NULL;
-    if (!name || strcmp(name, "nimble-idle-trim") != 0)
+    if (!name)
+        return FALSE;
+
+    if (strcmp(name, "nimble-tab-mem") == 0) {
+        WebKitUserMessage *(*make_reply)(const char *, GVariant *) =
+            dlsym(RTLD_DEFAULT, "webkit_user_message_new");
+        void (*reply)(WebKitUserMessage *, WebKitUserMessage *) =
+            dlsym(RTLD_DEFAULT, "webkit_user_message_send_reply");
+        GVariant *(*variant_new)(const gchar *, ...) =
+            dlsym(RTLD_DEFAULT, "g_variant_new");
+        if (make_reply && reply && variant_new) {
+            guint64 pid = (guint64)getpid();
+            guint64 mem_bytes = nimble_self_memory_bytes();
+            int count = __atomic_load_n(&nimble_live_web_pages, __ATOMIC_RELAXED);
+            guint32 pages = count > 0 ? (guint32)count : 1U;
+            GVariant *params = variant_new("(ttu)", pid, mem_bytes, pages);
+            reply(message, make_reply("nimble-tab-mem-reply", params));
+        }
+        return TRUE;
+    }
+
+    if (strcmp(name, "nimble-idle-trim") != 0)
         return FALSE;
 
     WebKitFrame *(*main_frame)(WebKitWebPage *) =
@@ -257,6 +321,15 @@ static void nimble_on_page_created(
 {
     (void)extension;
     (void)user_data;
+
+    if (page) {
+        __atomic_fetch_add(&nimble_live_web_pages, 1, __ATOMIC_RELAXED);
+        void (*weak_ref)(GObject *, GWeakNotify, gpointer) =
+            dlsym(RTLD_DEFAULT, "g_object_weak_ref");
+        if (weak_ref) {
+            weak_ref((GObject *)page, nimble_on_page_finalized, NULL);
+        }
+    }
 
     if (page && fn_signal_connect_data) {
         fn_signal_connect_data(page, "user-message-received", G_CALLBACK(nimble_on_idle_trim),
@@ -354,12 +427,25 @@ static int nimble_hex_val(char c) {
     return -1;
 }
 
+#define NIMBLE_MAX_ICE_TOKEN_LEN 512
+#define NIMBLE_MAX_CANDIDATE_LEN 4096
+
+static int nimble_is_allowed_ice_cred_char(char c) {
+    return (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') ||
+           c == '+' || c == '/' || c == '=' || c == '_' || c == '-';
+}
+
 static char *nimble_decode_nbl1_token(const char *in) {
     if (!in || strncmp(in, "NBL1/", 5) != 0) {
         return NULL;
     }
     const char *p = in + 5;
-    size_t len = strlen(p);
+    size_t len = strnlen(p, NIMBLE_MAX_ICE_TOKEN_LEN + 1);
+    if (len == 0 || len > NIMBLE_MAX_ICE_TOKEN_LEN) {
+        return NULL;
+    }
     char *out = (char *)malloc(len + 1);
     if (!out) {
         return NULL;
@@ -371,12 +457,16 @@ static char *nimble_decode_nbl1_token(const char *in) {
             int lo = nimble_hex_val(p[2]);
             if (hi >= 0 && lo >= 0) {
                 char decoded = (char)((hi << 4) | lo);
-                if (decoded != '\0') {
+                if (nimble_is_allowed_ice_cred_char(decoded)) {
                     out[w++] = decoded;
                     p += 3;
                     continue;
                 }
             }
+        }
+        if (!nimble_is_allowed_ice_cred_char(*p)) {
+            free(out);
+            return NULL;
         }
         out[w++] = *p++;
     }
@@ -386,6 +476,10 @@ static char *nimble_decode_nbl1_token(const char *in) {
 
 static char *nimble_decode_candidate_ufrag(const char *candidate) {
     if (!candidate) {
+        return NULL;
+    }
+    size_t cand_len = strnlen(candidate, NIMBLE_MAX_CANDIDATE_LEN + 1);
+    if (cand_len == 0 || cand_len > NIMBLE_MAX_CANDIDATE_LEN) {
         return NULL;
     }
     const char *marker = strstr(candidate, " ufrag NBL1/");
@@ -398,6 +492,9 @@ static char *nimble_decode_candidate_ufrag(const char *candidate) {
         tok_end++;
     }
     size_t tok_len = (size_t)(tok_end - tok_start);
+    if (tok_len == 0 || tok_len > NIMBLE_MAX_ICE_TOKEN_LEN + 5) {
+        return NULL;
+    }
     char *tok = (char *)malloc(tok_len + 1);
     if (!tok) {
         return NULL;

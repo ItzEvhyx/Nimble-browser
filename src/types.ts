@@ -77,10 +77,13 @@ export interface UserPreferences {
   searchProvider: SearchProvider;
   appearance: AppearanceMode;
   browserLayout?: BrowserLayout;
+  uiScalePercent?: number;
   startup: StartupPreference;
   downloadBehavior: DownloadBehavior;
   downloadDir: string | null;
   verticalTabs: boolean;
+  tabHoverPreviews?: boolean;
+  tabHoverPreviewMemory?: boolean;
   tabSleepMinutes?: number;
   sleepExclusions?: string[];
   defaultFontFamily?: string;
@@ -229,6 +232,7 @@ export type SitePermissionKind =
   | "microphone"
   | "location"
   | "notifications"
+  | "clipboard-read"
   | "autoplay"
   | "popups";
 
@@ -239,6 +243,7 @@ export interface SitePermissions {
   microphone: PermissionState;
   location: PermissionState;
   notifications: PermissionState;
+  clipboardRead: PermissionState;
   autoplay: PermissionState;
   popups: PermissionState;
   updatedAtMs: number;
@@ -435,6 +440,8 @@ export interface DownloadRecord {
   speedBytesPerSec: number;
   etaSeconds: number | null;
   fileExists: boolean;
+  isDangerous?: boolean;
+  dangerReason?: string | null;
 }
 
 export interface WorkspaceSummary {
@@ -465,6 +472,16 @@ export interface BrowserTab {
   muted: boolean;
   siteMuted: boolean;
   committedUrl: string | null;
+}
+
+export interface TabHoverPreviewData {
+  tabId: number;
+  thumbnailDataUrl: string | null;
+  memoryBytes: number | null;
+  memorySharedTabs: number;
+  memoryIsEstimated: boolean;
+  isSleeping: boolean;
+  isPlayingAudio: boolean;
 }
 
 export interface ClosedTabSummary {

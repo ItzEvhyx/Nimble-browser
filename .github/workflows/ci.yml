@@ -6,8 +6,12 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions: {}
+
 jobs:
   check-and-test:
+    permissions:
+      contents: read
     name: Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -16,7 +20,9 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -29,33 +35,55 @@ jobs:
             libgstreamer-plugins-bad1.0-dev \
             librsvg2-dev \
             libssl-dev \
+            xvfb xauth \
             patchelf
 
+      - name: Engine currency and Phase 11 verification tests
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: "24.24.0"
           cache: npm
+
+      - name: Release config security audit
+        run: node scripts/audit-release-config.mjs
 
       - name: Install Node dependencies, build frontend, and run JS tests
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run build
           npm test
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.99.1"
           components: rustfmt, clippy
 
       - name: Format check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
-      - name: Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+      - name: Rust unit and offline service contract tests
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --test phase11_service_and_ipc_contracts
+
+      - name: Run Linux profile, cookie, shields, and private-mode integration tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          xvfb-run -a cargo test --manifest-path src-tauri/Cargo.toml --locked \
+            --test phase7_profile_and_diagnostics \
+            --test webkit_cookie_protection \
+            --test webkit_shields_and_persistence \
+            --test webkit_private_mode_disk_diff \
+            --test webkit_internal_pages_and_ipc \
+            -- --test-threads=1 --nocapture
 
       - name: Validate Windows installer syntax (PowerShell 5.1)
         if: matrix.os == 'windows-latest'

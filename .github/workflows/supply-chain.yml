@@ -1,0 +1,36 @@
+name: Supply chain
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  audit:
+    name: Secrets and dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - name: Validate workflows and locked dependency inventory
+        run: |
+          python3 -m unittest discover -s tests -p 'test_supply_chain.py'
+          python3 scripts/release-sbom.py > "$RUNNER_TEMP/nimble.cdx.json"
+      - name: Check history, source snapshot, npm and Cargo
+        run: bash scripts/check-supply-chain.sh

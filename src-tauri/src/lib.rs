@@ -8,11 +8,13 @@
 
 #[cfg(target_os = "linux")]
 mod backdrop;
+pub mod diagnostics;
 mod downloads;
 mod extensions;
-mod fixture;
+pub mod fixture;
 mod history;
 mod inspector;
+pub mod ipc_validation;
 mod layout;
 pub mod navigation;
 pub mod passwords;
@@ -20,9 +22,22 @@ mod pinned_projects;
 pub mod platform;
 pub mod preferences;
 mod private;
+pub mod profile_security;
+#[cfg(target_os = "linux")]
+pub use private::create_ephemeral_pdf_cache_dir;
+
+/// Builds the exact ephemeral `WebContext` used by Nimble Private windows on Linux
+/// (exposed for live private-mode disk-persistence integration tests).
+#[cfg(target_os = "linux")]
+pub fn build_private_ephemeral_context(block_third_party_cookies: bool) -> webkit2gtk::WebContext {
+    private::create_context(block_third_party_cookies)
+}
+#[cfg(test)]
+mod phase11_parser_tests;
 mod qr;
 mod quick_sites;
-mod security;
+pub mod sandbox;
+pub mod security;
 mod session;
 pub mod shields;
 pub mod site_permissions;
@@ -33,6 +48,7 @@ pub mod system_integration;
 mod tab_actions;
 mod tab_drag;
 mod tab_layout;
+pub mod tab_preview;
 pub mod task_manager;
 pub mod uninstall;
 mod updater;
@@ -82,13 +98,16 @@ use crate::layout::{
     ActiveOverlay, INITIAL_WINDOW_HEIGHT, INITIAL_WINDOW_WIDTH, LogicalRect, MIN_WINDOW_HEIGHT,
     MIN_WINDOW_WIDTH, ViewportMetrics, compute_content_rect, compute_find_bar_rect_with_top,
     compute_panel_input_rect, compute_popup_rect, compute_sidebar_rect, compute_toolbar_input_rect,
-    compute_topbar_rect_for_layout, physical_to_logical, toggle_overlay as compute_toggled_overlay,
+    compute_topbar_rect_for_layout, toggle_overlay as compute_toggled_overlay,
 };
 use crate::navigation::{
-    ConnectionSecurity, SearchProvider, classify_url_security, parse_address_bar_input,
+    ConnectionSecurity, SearchProvider, classify_url_security, is_public_cleartext_http_url,
+    parse_address_bar_input,
 };
 #[cfg(target_os = "linux")]
-use crate::navigation::{render_load_error_html_with_hosts, render_tls_error_html};
+use crate::navigation::{
+    render_http_fallback_warning_html, render_load_error_html_with_hosts, render_tls_error_html,
+};
 use crate::passwords::{PasswordVault, PendingSavePasswordPrompt, SavedLoginSummary};
 use crate::pinned_projects::{PinnedProject, PinnedProjectStore};
 use crate::preferences::{
@@ -104,8 +123,9 @@ pub use crate::security::{
     window_label_for_shell,
 };
 use crate::security::{
-    PopupWindowHints, is_allowed_content_navigation, is_allowed_content_subresource_url,
-    is_allowed_external_app_uri, is_allowed_local_file_url, is_allowed_shell_navigation,
+    PopupWindowHints, SlidingWindowRateLimiter, is_allowed_content_navigation,
+    is_allowed_content_subresource_url, is_allowed_external_app_uri, is_allowed_local_file_url,
+    is_allowed_popup_url, is_allowed_shell_navigation, is_allowed_top_level_web_navigation,
     is_browser_viewable_local_file_path, is_http_or_https_url, is_local_plain_text_or_code_path,
     should_open_as_popup_window,
 };
@@ -457,6 +477,9 @@ struct WebProcessBucket {
 }
 
 #[cfg(target_os = "linux")]
+pub const NIMBLE_INTERNAL_WORLD: &str = "nimble.internal";
+
+#[cfg(target_os = "linux")]
 thread_local! {
     static ACTIVE_DOWNLOADS: RefCell<HashMap<(Option<u64>, u64), webkit2gtk::Download>> =
         RefCell::new(HashMap::new());
@@ -470,16 +493,20 @@ thread_local! {
         RefCell::new(HashMap::new());
     static PENDING_INLINE_PDF_PREVIEWS: RefCell<HashMap<usize, (String, u64, String)>> =
         RefCell::new(HashMap::new());
+    static APPROVED_HTTP_FALLBACK_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static WARNED_HTTP_FALLBACK_VIEWS: RefCell<HashMap<usize, String>> =
+        RefCell::new(HashMap::new());
     static INSPECTOR_HOOKED_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static INSPECTOR_DETACHING_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static INSPECTOR_FORCE_DETACH_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static INSPECTOR_VIEW_HOOKED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     static BYPASS_RELOAD_ON_COMMIT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static CONTEXT_MENU_CSS: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
-    // Bounded WebProcess pool per profile (`None` = regular, `Some(id)` = private session).
-    // Each bucket holds WeakRefs to content WebViews sharing one WebKitWebProcess via
-    // `related_view`, preventing unbounded per-tab GPU/Mesa/JSC process duplication while
-    // keeping regular, private, and shell contexts strictly isolated.
+    // Per-profile registry of independent content WebViews (`None` = regular,
+    // `Some(id)` = private session) used solely for idle memory trimming.
+    // Independent tabs are created with `.web_context(&context)` — never
+    // `.related_view(...)` — so WebKitGTK's multi-process isolation and PSON
+    // keep unrelated sites out of each other's renderer processes.
     static WEB_PROCESS_POOL: RefCell<HashMap<Option<u64>, Vec<WebProcessBucket>>> =
         RefCell::new(HashMap::new());
 }
@@ -781,6 +808,8 @@ struct ShellInner {
     chrome_rects: Vec<LogicalRect>,
     tab_drop_slots: Vec<TabDropSlot>,
     suggestions_open: bool,
+    hover_preview_open: bool,
+    hover_preview_tracking: Option<HoverPreviewTracking>,
     sync_with_workspace: bool,
     wallpaper_state: WallpaperWindowState,
     qr_dialog_requested: Option<QrDialogState>,
@@ -854,7 +883,7 @@ impl BrowserState {
             let mut next = self.preferences.clone();
             update(&mut next);
             if let Some(path) = persist_to {
-                next.save_to_path(path)?;
+                save_private_store(path, |p| next.save_to_path(p))?;
             }
             self.preferences = next;
         }
@@ -897,7 +926,7 @@ impl BrowserState {
         }
         let result = edit(&mut self.downloads);
         if let Some(path) = persist_to {
-            let _ = self.downloads.save_to_path(path);
+            let _ = save_private_store(path, |p| self.downloads.save_to_path(p));
         }
         Some(result)
     }
@@ -918,19 +947,23 @@ impl BrowserState {
         profile: Option<u64>,
         persist_to: Option<&Path>,
         edit: impl FnOnce(&mut SitePermissionsStore) -> T,
-    ) -> Option<T> {
+    ) -> Result<T, String> {
         if let Some(id) = profile {
             let session = self
                 .private_session
                 .as_mut()
-                .filter(|session| session.id == id)?;
-            return Some(edit(&mut session.site_permissions));
+                .filter(|session| session.id == id)
+                .ok_or("private session has ended")?;
+            return Ok(edit(&mut session.site_permissions));
         }
-        let result = edit(&mut self.site_permissions);
+        // Commit before exposing a new grant or reporting a successful reset.
+        let mut next = self.site_permissions.clone();
+        let result = edit(&mut next);
         if let Some(path) = persist_to {
-            let _ = self.site_permissions.save_to_path(path);
+            save_private_store(path, |p| next.save_to_path(p))?;
         }
-        Some(result)
+        self.site_permissions = next;
+        Ok(result)
     }
 
     fn can_access_document(&self, win: &str, path: &Path) -> bool {
@@ -1318,6 +1351,116 @@ impl ShellSnapshot {
 const PROCNAME_WEBEXT_SO: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/libnimble_procname.so"));
 
+fn save_private_store<E>(path: &Path, write: impl FnOnce(&Path) -> Result<(), E>) -> Result<(), E> {
+    write(path)?;
+    platform::paths::set_private_file_permissions(path);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const PROCNAME_WEBEXT_FILENAME: &str = "libnimble_procname.so";
+
+/// Prepares a private `0700` WebKitGTK web-extension directory containing EXCLUSIVELY the
+/// exact embedded `libnimble_procname.so` bytes.
+///
+/// Security guarantees:
+/// - Refuses directories that are symlinks or not owner-only (`0700` owned by current UID).
+/// - Purges any unexpected/foreign files, symlinks, or extra `.so` libraries from the
+///   directory so WebKitGTK's `set_web_extensions_directory` cannot `dlopen` unauthorized
+///   sideloaded native extensions.
+/// - Fails closed (`None`) if any foreign entry cannot be removed, if `libnimble_procname.so`
+///   is a symlink or hard link, or if the final on-disk bytes do not match `expected_so_bytes`.
+#[cfg(target_os = "linux")]
+pub fn prepare_verified_webext_dir(dir: &Path, expected_so_bytes: &[u8]) -> Option<PathBuf> {
+    let dir_meta = fs::symlink_metadata(dir).ok()?;
+    if platform::paths::is_symlink_or_reparse_point(&dir_meta) || !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    if !platform::paths::is_dir_already_private_and_usable(dir).ok()? {
+        return None;
+    }
+
+    // Purge any foreign/sideloaded files, symlinks, or subdirectories before WebKitGTK scans dir.
+    let entries = fs::read_dir(dir).ok()?;
+    for entry_res in entries {
+        let entry = entry_res.ok()?;
+        let name = entry.file_name();
+        if name.to_str() == Some(PROCNAME_WEBEXT_FILENAME) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).ok()?;
+        let remove_res = if meta.file_type().is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if remove_res.is_err() {
+            // Fail closed rather than letting WebKitGTK scan a directory with a foreign entry.
+            return None;
+        }
+    }
+
+    let so_path = dir.join(PROCNAME_WEBEXT_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&so_path)
+        && (platform::paths::is_symlink_or_reparse_point(&meta)
+            || platform::paths::is_hard_linked_file(&so_path, &meta)
+            || !meta.file_type().is_file())
+    {
+        return None;
+    }
+    let up_to_date = fs::read(&so_path)
+        .map(|existing| existing == expected_so_bytes)
+        .unwrap_or(false);
+    if !up_to_date {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let unique_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(
+            ".{PROCNAME_WEBEXT_FILENAME}.tmp-{}-{unique_ns}",
+            std::process::id()
+        ));
+        let write_ok = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(expected_so_bytes)?;
+                f.sync_all()
+            })
+            .is_ok();
+        if write_ok {
+            let _ = platform::paths::set_private_executable_file_permissions_checked(&tmp);
+            if fs::rename(&tmp, &so_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return None;
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+    } else {
+        platform::paths::set_private_executable_file_permissions_checked(&so_path).ok()?;
+    }
+
+    // Re-verify exact embedded bytes and single-link regular file after write/rename.
+    let final_meta = fs::symlink_metadata(&so_path).ok()?;
+    if platform::paths::is_symlink_or_reparse_point(&final_meta)
+        || platform::paths::is_hard_linked_file(&so_path, &final_meta)
+        || !final_meta.file_type().is_file()
+    {
+        return None;
+    }
+    let verified = fs::read(&so_path)
+        .map(|actual| actual == expected_so_bytes)
+        .unwrap_or(false);
+    verified.then_some(so_path)
+}
+
 #[cfg(target_os = "linux")]
 pub fn ensure_procname_webext_so() -> Option<PathBuf> {
     #[cfg(nimble_webext_embedded)]
@@ -1325,19 +1468,8 @@ pub fn ensure_procname_webext_so() -> Option<PathBuf> {
         let base = env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-        let dir = base.join("com.nimble.browser").join("web-extensions");
-        fs::create_dir_all(&dir).ok()?;
-        let so_path = dir.join("libnimble_procname.so");
-        let up_to_date = fs::read(&so_path)
-            .map(|existing| existing == PROCNAME_WEBEXT_SO)
-            .unwrap_or(false);
-        if !up_to_date {
-            let tmp = dir.join(format!("libnimble_procname.so.tmp.{}", std::process::id()));
-            if fs::write(&tmp, PROCNAME_WEBEXT_SO).is_ok() {
-                let _ = fs::rename(&tmp, &so_path);
-            }
-        }
-        so_path.is_file().then_some(so_path)
+        let dir = profile_security::ensure_private_webext_dir(&base).ok()?;
+        prepare_verified_webext_dir(&dir, PROCNAME_WEBEXT_SO)
     }
     #[cfg(not(nimble_webext_embedded))]
     {
@@ -1362,12 +1494,13 @@ pub(crate) fn attach_procname_web_extension(context: &webkit2gtk::WebContext) {
 }
 
 fn chrome_surface_bounds(snapshot: &ShellSnapshot) -> LogicalRect {
-    chrome_surface_bounds_with_suggestions(snapshot, false)
+    chrome_surface_bounds_with_flags(snapshot, false, false)
 }
 
-fn chrome_surface_bounds_with_suggestions(
+fn chrome_surface_bounds_with_flags(
     snapshot: &ShellSnapshot,
     suggestions_open: bool,
+    hover_preview_open: bool,
 ) -> LogicalRect {
     // On Linux, the transparent shell overlay spans the full viewport with Cairo
     // `input_shape_combine_region` pass-through so `.canvas-rim` renders the same 22px
@@ -1375,11 +1508,11 @@ fn chrome_surface_bounds_with_suggestions(
     // the topbar WebView on Web <-> New Tab or toolbar transitions).
     // On Windows and macOS, delegate to `platform::webview::non_linux_chrome_bounds` so
     // `shell-topbar` sits cleanly below active content during normal browsing and rises
-    // above content (compact strip on Windows for toolbar/find, full viewport for overlays
-    // and macOS translucent layers) with zero click/press conflicts.
+    // above content (compact strip on Windows for toolbar/find/hover-preview, full viewport
+    // for overlays and macOS translucent layers) with zero click/press conflicts.
     #[cfg(target_os = "linux")]
     {
-        let _ = suggestions_open;
+        let _ = (suggestions_open, hover_preview_open);
         LogicalRect {
             x: 0.0,
             y: 0.0,
@@ -1392,6 +1525,7 @@ fn chrome_surface_bounds_with_suggestions(
         platform::webview::non_linux_chrome_bounds(
             snapshot,
             suggestions_open,
+            hover_preview_open,
             cfg!(target_os = "windows"),
         )
     }
@@ -1466,6 +1600,7 @@ fn resolve_windows_chrome_scale(window: &tauri::Window) -> f64 {
 #[derive(Default)]
 struct NonLinuxLayerCache {
     topbar_bounds: Option<LogicalRect>,
+    chrome_scale: Option<f64>,
     mode: Option<platform::webview::NonLinuxChromeMode>,
     visible_bounds: HashMap<u64, LogicalRect>,
     visible_order: Vec<u64>,
@@ -1541,11 +1676,11 @@ fn apply_non_linux_content_corners(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (scaled_rect, chrome_scale, window_scale);
+        let _ = (scaled_rect, window_scale);
         platform::webview::macos::apply_content_corner_clip(
             view,
             label,
-            mask.radius_logical,
+            mask.radius_logical * chrome_scale,
             mask.round_top_left,
             mask.round_top_right,
         );
@@ -1558,7 +1693,7 @@ fn apply_non_linux_content_corners(
 #[cfg(not(target_os = "linux"))]
 fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     let state = app.state::<ShellState>();
-    let (snapshot, suggestions_open, chrome_scale) = {
+    let (snapshot, suggestions_open, hover_preview_open, chrome_scale) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let Some(inner) = browser.windows.get(win) else {
             return;
@@ -1566,6 +1701,7 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
         (
             inner.snapshot.clone(),
             inner.suggestions_open,
+            inner.hover_preview_open,
             inner.chrome_scale,
         )
     };
@@ -1579,12 +1715,14 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
     let mode = platform::webview::compute_non_linux_chrome_mode(
         &snapshot,
         suggestions_open,
+        hover_preview_open,
         cfg!(target_os = "windows"),
     );
     let chrome_rect = platform::webview::scale_rect_for_window(
         platform::webview::non_linux_chrome_bounds(
             &snapshot,
             suggestions_open,
+            hover_preview_open,
             cfg!(target_os = "windows"),
         ),
         chrome_scale,
@@ -1606,12 +1744,14 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
         visible_web.iter().map(|(id, _)| *id).collect()
     };
 
-    let (topbar_changed, mode_or_order_changed, prev_visible_bounds) = {
+    let (topbar_changed, scale_changed, mode_or_order_changed, prev_visible_bounds) = {
         let mut caches = non_linux_layer_caches()
             .lock()
             .expect("layer cache lock poisoned");
         let entry = caches.entry(win.to_string()).or_default();
         let topbar_changed = entry.topbar_bounds != Some(chrome_rect);
+        let scale_changed = entry.chrome_scale != Some(chrome_scale);
+        entry.chrome_scale = Some(chrome_scale);
         let mode_or_order_changed =
             entry.mode != Some(mode) || entry.visible_order != next_visible_order;
         let prev_visible = entry.visible_bounds.clone();
@@ -1627,9 +1767,17 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
                 );
             }
         }
-        (topbar_changed, mode_or_order_changed, prev_visible)
+        (
+            topbar_changed,
+            scale_changed,
+            mode_or_order_changed,
+            prev_visible,
+        )
     };
 
+    if scale_changed && let Some(topbar) = app.get_webview(&topbar_label) {
+        let _ = topbar.set_zoom(chrome_scale);
+    }
     if topbar_changed {
         let _ = apply_webview_bounds(app, &topbar_label, chrome_rect);
     }
@@ -1655,7 +1803,7 @@ fn sync_non_linux_layers(app: &AppHandle, win: &str) {
                 if bounds_changed {
                     let _ = apply_webview_bounds(app, &label, scaled);
                 }
-                if bounds_changed || mode_or_order_changed || newly_shown {
+                if bounds_changed || scale_changed || mode_or_order_changed || newly_shown {
                     apply_non_linux_content_corners(
                         &view,
                         &label,
@@ -2818,6 +2966,11 @@ fn enforce_chrome_z_order(win: &str) {
 
 #[cfg(target_os = "linux")]
 fn sync_content_host(app: &AppHandle, win: &str, show_content: bool, viewport: ViewportMetrics) {
+    let scale = app
+        .state::<ShellState>()
+        .snapshot_for(win)
+        .map_or(1.0, |s| s.preferences.ui_scale());
+    let viewport = platform::webview::scale_viewport(viewport, scale);
     let vw = viewport.width.round().max(1.0) as i32;
     let vh = viewport.height.round().max(1.0) as i32;
     let win_label = win.to_string();
@@ -2850,6 +3003,46 @@ fn sync_content_host(
 ) {
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct HoverPreviewTracking {
+    token: u64,
+    anchor: LogicalRect,
+}
+
+/// The web-content widget is a native sibling of the shell, which means a Wayland
+/// input-region crossing can bypass the shell DOM's pointerleave event entirely.
+#[cfg(target_os = "linux")]
+fn dismiss_tab_hover_from_native(app: &AppHandle, win: &str, shell_position: Option<(f64, f64)>) {
+    let state = app.state::<ShellState>();
+    let token = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.windows.get_mut(win).and_then(|inner| {
+            let tracking = inner.hover_preview_tracking?;
+            // Shape changes can synthesize a GTK leave event at the same position.
+            // Keep the hover when the pointer is still within the tab's actual bounds.
+            if shell_position.is_some_and(|(x, y)| {
+                let rect = tracking.anchor;
+                let x = x / inner.chrome_scale;
+                let y = y / inner.chrome_scale;
+                x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+            }) {
+                return None;
+            }
+            inner
+                .hover_preview_tracking
+                .take()
+                .map(|tracking| tracking.token)
+        })
+    };
+    if let Some(token) = token {
+        let _ = app.emit_to(
+            topbar_label_for_window(win),
+            "shell:tab-hover-dismiss",
+            token,
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn init_linux_shell_layers(
     app: &AppHandle,
@@ -2872,6 +3065,17 @@ fn init_linux_shell_layers(
         };
 
         let topbar_wv = platform.inner();
+        {
+            let app_h = app_for_realize.clone();
+            let w = win_label.clone();
+            topbar_wv.add_events(gdk::EventMask::LEAVE_NOTIFY_MASK);
+            topbar_wv.connect_leave_notify_event(move |_, event| {
+                if event.detail() != gdk::NotifyType::Inferior {
+                    dismiss_tab_hover_from_native(&app_h, &w, Some(event.position()));
+                }
+                glib::Propagation::Proceed
+            });
+        }
 
         // Keep the trusted shell renderer lean while matching the content WebViews' GPU
         // compositing path so GTK3 never mixes CPU Cairo overlay paints over GPU DMABUF frames.
@@ -2891,15 +3095,23 @@ fn init_linux_shell_layers(
             settings.set_javascript_can_access_clipboard(true);
         }
 
-        // Permanently lock the trusted shell chrome at 1.0x zoom & 1.0x magnification so
-        // touchpad pinch-zoom (`GtkGestureZoom`) or Ctrl+scroll can never scale the toolbar/tabs.
+        // Lock the trusted shell chrome to its configured UI scale so page zoom and
+        // touchpad gestures cannot accidentally resize the toolbar and tabs.
         {
             use glib::object::ObjectExt;
 
-            topbar_wv.set_zoom_level(1.0);
-            topbar_wv.connect_zoom_level_notify(|view| {
-                if (view.zoom_level() - 1.0).abs() > 0.001 {
-                    view.set_zoom_level(1.0);
+            let desired_scale = |app: &AppHandle, win: &str| {
+                app.state::<ShellState>()
+                    .snapshot_for(win)
+                    .map_or(1.0, |s| s.preferences.ui_scale())
+            };
+            topbar_wv.set_zoom_level(desired_scale(&app_for_realize, &win_label));
+            let app_zoom = app_for_realize.clone();
+            let win_zoom = win_label.clone();
+            topbar_wv.connect_zoom_level_notify(move |view| {
+                let scale = desired_scale(&app_zoom, &win_zoom);
+                if (view.zoom_level() - scale).abs() > 0.001 {
+                    view.set_zoom_level(scale);
                 }
             });
             if topbar_wv.find_property("magnification").is_some() {
@@ -2953,6 +3165,10 @@ fn init_linux_shell_layers(
                                             None
                                         };
                                     let (x, y) = pinch.position();
+                                    let scale = shell_state
+                                        .snapshot_for(&win_for_scroll)
+                                        .map_or(1.0, |s| s.preferences.ui_scale());
+                                    let (x, y) = (x / scale, y / scale);
                                     emit_pdf_zoom_event(
                                         &app_for_scroll,
                                         &win_for_scroll,
@@ -2976,6 +3192,10 @@ fn init_linux_shell_layers(
                     let shell_state = app_for_scroll.state::<ShellState>();
                     if window_has_active_pdf(&shell_state, &win_for_scroll) {
                         let (x, y) = scroll.position();
+                        let scale = shell_state
+                            .snapshot_for(&win_for_scroll)
+                            .map_or(1.0, |s| s.preferences.ui_scale());
+                        let (x, y) = (x / scale, y / scale);
                         match scroll.direction() {
                             gdk::ScrollDirection::Up => {
                                 emit_pdf_zoom_event(
@@ -3385,8 +3605,13 @@ fn run_on_gtk_main_now(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
 
 #[cfg(target_os = "linux")]
 fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot, focus: bool) {
-    let visible = snapshot.visible_web_tabs();
-    let viewport = snapshot.viewport;
+    let scale = snapshot.preferences.ui_scale();
+    let visible = snapshot
+        .visible_web_tabs()
+        .into_iter()
+        .map(|(id, rect)| (id, platform::webview::scale_rect_for_window(rect, scale)))
+        .collect::<Vec<_>>();
+    let viewport = platform::webview::scale_viewport(snapshot.viewport, scale);
     let active = snapshot.active_tab;
     let inspector = snapshot.inspector.clone();
     let win = win.to_string();
@@ -3395,12 +3620,22 @@ fn sync_linux_content_views(app: &AppHandle, win: &str, snapshot: &ShellSnapshot
         use webkit2gtk::WebViewExt;
 
         let responsive_target = inspector.as_ref().and_then(|insp| {
-            insp.responsive
-                .map(|size| (insp.tab_id, insp.stage_rect, size))
+            insp.responsive.map(|size| {
+                (
+                    insp.tab_id,
+                    platform::webview::scale_rect_for_window(insp.stage_rect, scale),
+                    size,
+                )
+            })
         });
-        let dock_target = inspector
-            .as_ref()
-            .and_then(|insp| insp.dock_rect.map(|rect| (insp.tab_id, rect)));
+        let dock_target = inspector.as_ref().and_then(|insp| {
+            insp.dock_rect.map(|rect| {
+                (
+                    insp.tab_id,
+                    platform::webview::scale_rect_for_window(rect, scale),
+                )
+            })
+        });
         let width = viewport.width.round().max(1.0) as i32;
         let height = viewport.height.round().max(1.0) as i32;
 
@@ -4017,7 +4252,10 @@ fn apply_all_bounds(app: &AppHandle, win: &str, snapshot: &ShellSnapshot) {
 }
 
 fn apply_chrome_bounds(app: &AppHandle, win: &str, snapshot: &ShellSnapshot) {
-    let chrome_surface = chrome_surface_bounds(snapshot);
+    let chrome_surface = platform::webview::scale_rect_for_window(
+        chrome_surface_bounds(snapshot),
+        snapshot.preferences.ui_scale(),
+    );
     let topbar_label = topbar_label_for_window(win);
     let _ = apply_webview_bounds(app, &topbar_label, chrome_surface);
     sync_chrome_input_from_state(app, win);
@@ -4035,6 +4273,9 @@ fn update_shell_viewport_and_fullscreen(
         let Some(inner) = browser.windows.get_mut(win) else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        let metrics =
+            metrics.map(|m| platform::webview::scale_viewport(m, 1.0 / inner.chrome_scale));
         let viewport_changed = metrics.is_some_and(|m| inner.snapshot.viewport != m);
         let fs_changed = fullscreen.is_some_and(|fs| inner.snapshot.fullscreen != fs);
         if !viewport_changed && !fs_changed {
@@ -4081,11 +4322,16 @@ fn update_shell_viewport(app: &AppHandle, win: &str, metrics: ViewportMetrics) {
 
 #[cfg(target_os = "linux")]
 fn ensure_linux_content_bounds_synced(app: &AppHandle, win: &str, snapshot: &ShellSnapshot) {
-    let visible = snapshot.visible_web_tabs();
+    let scale = snapshot.preferences.ui_scale();
+    let visible = snapshot
+        .visible_web_tabs()
+        .into_iter()
+        .map(|(id, rect)| (id, platform::webview::scale_rect_for_window(rect, scale)))
+        .collect::<Vec<_>>();
     if visible.is_empty() {
         return;
     }
-    let viewport = snapshot.viewport;
+    let viewport = platform::webview::scale_viewport(snapshot.viewport, scale);
     let needs_sync = CONTENT_LAYERS.with(|cell| {
         use gtk::prelude::WidgetExt;
         let Ok(layers) = cell.try_borrow() else {
@@ -4221,6 +4467,7 @@ fn observe_linux_window_allocation(app: &AppHandle, win: &str, window: &tauri::W
 
 #[derive(Default)]
 struct SurfaceSyncPlan {
+    chrome_scale_changed: bool,
     chrome_bounds_changed: bool,
     content_bounds_changed: bool,
     input_region_changed: bool,
@@ -4243,6 +4490,19 @@ fn recompute_layout_and_visibility(
     site_permissions: &SitePermissionsStore,
     home_url: &str,
 ) -> SurfaceSyncPlan {
+    let previous_ui_scale = inner.snapshot.preferences.ui_scale();
+    let next_ui_scale = preferences.ui_scale();
+    let chrome_scale_changed = previous_ui_scale != next_ui_scale;
+    if chrome_scale_changed {
+        let ratio = next_ui_scale / previous_ui_scale;
+        inner.chrome_scale *= ratio;
+        inner.snapshot.viewport =
+            platform::webview::scale_viewport(inner.snapshot.viewport, 1.0 / ratio);
+        inner.chrome_rects.clear();
+        inner.tab_drop_slots.clear();
+        inner.hover_preview_tracking = None;
+        inner.hover_preview_open = false;
+    }
     let active_overlay = inner.snapshot.active_overlay;
     let sidebar_open = active_overlay == Some(ActiveOverlay::Sidebar);
     let active_popup = active_overlay.filter(|o| o.is_toolbar_popup());
@@ -4625,10 +4885,11 @@ fn recompute_layout_and_visibility(
         || content_bounds_changed;
 
     SurfaceSyncPlan {
-        chrome_bounds_changed,
+        chrome_scale_changed,
+        chrome_bounds_changed: chrome_bounds_changed || chrome_scale_changed,
         content_bounds_changed,
-        input_region_changed,
-        backdrop_relevant_changed,
+        input_region_changed: input_region_changed || chrome_scale_changed,
+        backdrop_relevant_changed: backdrop_relevant_changed || chrome_scale_changed,
         close_inspector_tab,
         detach_inspector_tab,
     }
@@ -4655,6 +4916,9 @@ fn recompute_window_in_browser(
         ..
     } = browser;
     let inner = windows.get_mut(win)?;
+    if let Some(private) = private_session.as_mut() {
+        private.preferences.ui_scale_percent = preferences.ui_scale_percent;
+    }
     let (downloads, preferences, wallpapers, site_permissions) =
         if let Some(id) = inner.private_session_id {
             let private = private_session
@@ -4708,15 +4972,28 @@ fn execute_surface_plan(
     }
     #[cfg(target_os = "linux")]
     {
+        if plan.chrome_scale_changed {
+            let scale = snapshot.preferences.ui_scale();
+            let win_label = win.to_owned();
+            run_on_gtk_main_now(app, move || {
+                use webkit2gtk::WebViewExt;
+                let topbar = CONTENT_LAYERS.with(|layers| {
+                    layers
+                        .borrow()
+                        .get(&win_label)
+                        .map(|layer| layer.topbar.clone())
+                });
+                if let Some(topbar) = topbar {
+                    topbar.set_zoom_level(scale);
+                }
+            });
+        }
         if plan.content_bounds_changed || plan.input_region_changed {
             sync_linux_content_views(app, win, snapshot, false);
         }
         if plan.chrome_bounds_changed {
-            let chrome_surface = chrome_surface_bounds(snapshot);
-            let topbar_label = topbar_label_for_window(win);
-            let _ = apply_webview_bounds(app, &topbar_label, chrome_surface);
-        }
-        if plan.input_region_changed {
+            apply_chrome_bounds(app, win, snapshot);
+        } else if plan.input_region_changed {
             sync_chrome_input_from_state(app, win);
         }
         if plan.backdrop_relevant_changed {
@@ -4958,8 +5235,35 @@ fn attach_webkit_downloads(
             });
             if let Some((pdf_win, pdf_tab_id, _pdf_url)) = inline_pdf_target {
                 let state = app_for_decide.state::<ShellState>();
-                let cache_dir = state.profile_dir.join("pdf-cache");
-                let _ = fs::create_dir_all(&cache_dir);
+                let cache_dir = match profile {
+                    Some(session_id) => {
+                        let dir = state
+                            .browser
+                            .lock()
+                            .expect("shell state lock poisoned")
+                            .private_session
+                            .as_mut()
+                            .filter(|session| session.id == session_id)
+                            .and_then(|session| session.pdf_cache_dir().ok());
+                        let Some(dir) = dir else {
+                            dl.cancel();
+                            return true;
+                        };
+                        dir
+                    }
+                    None => {
+                        match profile_security::ensure_private_child_dir(
+                            &state.profile_dir,
+                            "pdf-cache",
+                        ) {
+                            Ok(dir) => dir,
+                            Err(_) => {
+                                dl.cancel();
+                                return true;
+                            }
+                        }
+                    }
+                };
                 let safe_name = sanitize_pdf_cache_filename(suggested_filename, &source_url);
                 let cache_path =
                     cache_dir.join(format!("preview-{}-{safe_name}", downloads::now_epoch_ms()));
@@ -5005,17 +5309,23 @@ fn attach_webkit_downloads(
                 )
             };
 
+            let safe_suggested = downloads::sanitize_download_filename(suggested_filename);
+            let is_dangerous_download =
+                downloads::classify_download_danger(&safe_suggested).is_some();
+            let source_url_for_finish = source_url.clone();
+
             let (destination_str, download_id) = if dl_behavior == DownloadBehavior::AutoSave
+                && !is_dangerous_download
                 && let Some(dir) = preferred_dir.clone()
             {
                 let mut browser = state.browser.lock().expect("shell state lock poisoned");
                 let active_destinations = browser.active_download_destinations();
                 let path =
-                    unique_download_path_excluding(&dir, suggested_filename, &active_destinations);
+                    unique_download_path_excluding(&dir, &safe_suggested, &active_destinations);
                 let display_name = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or(suggested_filename)
+                    .unwrap_or(&safe_suggested)
                     .to_string();
                 let destination_str = path.to_string_lossy().to_string();
                 let id =
@@ -5041,7 +5351,7 @@ fn attach_webkit_downloads(
                     .map(|dir| {
                         unique_download_path_excluding(
                             dir,
-                            suggested_filename,
+                            &safe_suggested,
                             &initial_active_destinations,
                         )
                     })
@@ -5050,10 +5360,15 @@ fn attach_webkit_downloads(
                             .and_then(|name| name.to_str())
                             .map(str::to_string)
                     })
-                    .unwrap_or_else(|| suggested_filename.to_string());
+                    .unwrap_or_else(|| safe_suggested.clone());
 
+                let dialog_title = if is_dangerous_download {
+                    "Warning: Potentially Dangerous File — Save — Nimble"
+                } else {
+                    "Save File — Nimble"
+                };
                 let chooser = gtk::FileChooserNative::new(
-                    Some("Save File — Nimble"),
+                    Some(dialog_title),
                     parent_win.as_ref(),
                     gtk::FileChooserAction::Save,
                     Some("Save"),
@@ -5201,10 +5516,16 @@ fn attach_webkit_downloads(
             {
                 let app_h = app_for_decide.clone();
                 let win_h = target_win;
+                let dest_for_finish = PathBuf::from(&destination_str);
                 dl.connect_finished(move |_d| {
                     ACTIVE_DOWNLOADS.with(|map| {
                         map.borrow_mut().remove(&(profile, download_id));
                     });
+                    downloads::apply_download_os_safety_markers(
+                        &dest_for_finish,
+                        Some(&source_url_for_finish),
+                        None,
+                    );
                     let state = app_h.state::<ShellState>();
                     sync_shared_mutation_and_broadcast(&app_h, &state, &win_h, |browser| {
                         let completed = browser
@@ -5224,10 +5545,10 @@ fn attach_webkit_downloads(
     });
 }
 
-/// Returns the target maximum number of shared content `WebKitWebProcess` buckets per
-/// profile on Linux, scaled to host RAM so Nimble avoids spawning a fresh Mesa/EGL/Skia/JSC
-/// process for every tab while preserving multi-core responsiveness and fault isolation.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// Historical RAM-tier sizing curve retained for memory-pressure unit tests;
+/// independent tabs no longer share WebProcesses via `related_view` so WebKitGTK's
+/// native multi-process isolation and PSON remain intact across unrelated sites.
+#[cfg(test)]
 fn linux_web_process_pool_limit(total_ram_mib: u64) -> usize {
     if total_ram_mib >= 24 * 1024 {
         4
@@ -5273,42 +5594,12 @@ fn prune_profile_pool_buckets(buckets: &mut Vec<WebProcessBucket>) {
     buckets.retain(|bucket| !bucket.views.is_empty());
 }
 
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 fn renderer_load(tabs: usize, busy: bool) -> (usize, bool) {
     // Count loading or audible work as one extra tab. Break ties in favor of
     // the quiet renderer without moving existing pages or growing the pool.
     (tabs + usize::from(busy), busy)
-}
-
-#[cfg(target_os = "linux")]
-fn acquire_pooled_anchor_view(profile: Option<u64>) -> Option<(usize, webkit2gtk::WebView)> {
-    use webkit2gtk::WebViewExt;
-    let limit = linux_web_process_pool_limit(host_total_ram_mib());
-    WEB_PROCESS_POOL.with(|cell| {
-        let mut pool = cell.borrow_mut();
-        let buckets = pool.entry(profile).or_default();
-        prune_profile_pool_buckets(buckets);
-        if buckets.len() < limit {
-            return None;
-        }
-        buckets
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, bucket)| {
-                let busy = bucket
-                    .views
-                    .iter()
-                    .filter_map(|w| w.upgrade())
-                    .any(|view| view.is_playing_audio() || view.is_loading());
-                renderer_load(bucket.views.len(), busy)
-            })
-            .and_then(|(idx, b)| {
-                b.views
-                    .iter()
-                    .find_map(|w| w.upgrade())
-                    .map(|anchor| (idx, anchor))
-            })
-    })
 }
 
 #[cfg(target_os = "linux")]
@@ -5461,9 +5752,11 @@ fn configure_content_web_context(app: &AppHandle, wv: &webkit2gtk::WebView) {
 
     // Enable WebKitGTK's persistent favicon database so tabs receive native site favicons.
     let state = app.state::<ShellState>();
-    let favicons_dir = state.profile_dir.join("favicons");
-    let _ = fs::create_dir_all(&favicons_dir);
-    ctx.set_favicon_database_directory(Some(&favicons_dir.to_string_lossy()));
+    if let Ok(favicons_dir) =
+        profile_security::ensure_private_child_dir(&state.profile_dir, "favicons")
+    {
+        ctx.set_favicon_database_directory(Some(&favicons_dir.to_string_lossy()));
+    }
 
     // Enable shared persistent login session & cross-site OAuth login awareness
     // (e.g. "Continue with Facebook" / Google / GitHub across tabs and popups).
@@ -5683,12 +5976,21 @@ fn encode_fetched_icon_bytes(bytes: &[u8]) -> Option<(String, u32)> {
     Some((data_url, quality_px))
 }
 
+fn is_page_icon_candidate(page: &Url, candidate: &str) -> bool {
+    Url::parse(candidate).is_ok_and(|icon| {
+        is_http_or_https_url(&icon)
+            && icon.origin() == page.origin()
+            && icon.username().is_empty()
+            && icon.password().is_none()
+    })
+}
+
 fn fetch_icon_url_bytes(url: &str) -> Option<Vec<u8>> {
     let parsed = Url::parse(url).ok()?;
     if !is_http_or_https_url(&parsed) {
         return None;
     }
-    let bytes = platform::http_get_bytes(parsed.as_str(), 524_288, 6).ok()?;
+    let bytes = platform::http_get_icon(parsed.as_str()).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -5706,11 +6008,12 @@ fn fetch_high_res_site_icon_data_url(
     origin: &str,
     page_url: &str,
     dom_candidates: &[String],
+    allow_cache: bool,
 ) -> Option<String> {
     const FAVICON_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
     const FAVICON_CACHE_MAX_ENTRIES: usize = 128;
 
-    let cache_key = if dom_candidates.is_empty() && !origin.is_empty() {
+    let cache_key = if allow_cache && dom_candidates.is_empty() && !origin.is_empty() {
         Some(origin.to_string())
     } else {
         None
@@ -5724,44 +6027,29 @@ fn fetch_high_res_site_icon_data_url(
     }
 
     let mut candidates: Vec<String> = Vec::new();
-    for c in dom_candidates {
-        if !candidates.contains(c) {
-            candidates.push(c.clone());
-        }
-    }
     if let Ok(parsed) = Url::parse(page_url).or_else(|_| Url::parse(origin))
         && let Some(host) = parsed.host_str()
     {
+        for c in dom_candidates {
+            if is_page_icon_candidate(&parsed, c) && !candidates.contains(c) {
+                candidates.push(c.clone());
+            }
+        }
         let root = if let Some(port) = parsed.port() {
             format!("{}://{}:{port}", parsed.scheme(), host)
         } else {
             format!("{}://{}", parsed.scheme(), host)
         };
-        let touch = format!("{root}/apple-touch-icon.png");
-        if !candidates.contains(&touch) {
-            candidates.push(touch);
-        }
-        let touch_pre = format!("{root}/apple-touch-icon-precomposed.png");
-        if !candidates.contains(&touch_pre) {
-            candidates.push(touch_pre);
-        }
-        if !crate::navigation::is_loopback_url(&parsed) {
-            if let Ok(mut gstatic_v2) = Url::parse("https://t3.gstatic.com/faviconV2") {
-                gstatic_v2
-                    .query_pairs_mut()
-                    .append_pair("client", "SOCIAL")
-                    .append_pair("type", "FAVICON")
-                    .append_pair("fallback_opts", "TYPE,SIZE,URL")
-                    .append_pair("url", &root)
-                    .append_pair("size", "128");
-                let v2_url = gstatic_v2.to_string();
-                if !candidates.contains(&v2_url) {
-                    candidates.push(v2_url);
-                }
-            }
-            let s2 = format!("https://www.google.com/s2/favicons?domain={host}&sz=128");
-            if !candidates.contains(&s2) {
-                candidates.push(s2);
+        // First-party icon locations only: never forward visited hostnames to third-party
+        // favicon proxies (such as Google S2 or gstatic).
+        for path in [
+            "/apple-touch-icon.png",
+            "/apple-touch-icon-precomposed.png",
+            "/favicon.ico",
+        ] {
+            let candidate = format!("{root}{path}");
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
             }
         }
     }
@@ -5834,7 +6122,7 @@ fn schedule_quick_site_icon_upgrades(app: AppHandle, targets: Vec<(String, Strin
     std::thread::spawn(move || {
         for (origin, page_url, dom_candidates) in to_fetch {
             let Some(data_url) =
-                fetch_high_res_site_icon_data_url(&origin, &page_url, &dom_candidates)
+                fetch_high_res_site_icon_data_url(&origin, &page_url, &dom_candidates, true)
             else {
                 continue;
             };
@@ -5858,7 +6146,7 @@ fn schedule_quick_site_icon_upgrades(app: AppHandle, targets: Vec<(String, Strin
                 }
             }
             if let Some(store) = quick_sites_to_save {
-                let _ = store.save_to_path(&state.quick_sites_path);
+                let _ = save_private_store(&state.quick_sites_path, |p| store.save_to_path(p));
             }
             for (win_label, snap) in snapshots_to_emit {
                 emit_shell_state(&app, &win_label, &snap);
@@ -5946,7 +6234,6 @@ fn nimble_spell_and_a11y_user_script(
       ".__nimble-spell-mirror .__nimble-bad {{ color: transparent !important; text-decoration: none !important; background-image: url(\"" + waveSvg + "\"); background-repeat: repeat-x; background-position: 0 100%; background-size: 6px 3px; padding-bottom: 1px; }}";
     (document.head || document.documentElement).appendChild(st);
   }}
-  ensureSpellStyle();
 
   function clearVisualSpellHighlights() {{
     try {{
@@ -6107,6 +6394,7 @@ fn nimble_spell_and_a11y_user_script(
   function applyHighlightsToEditable(el, badWords) {{
     clearVisualSpellHighlights();
     if (!window.__nimbleSpellEnabled || !el || !badWords || !badWords.length) return;
+    ensureSpellStyle();
     var badSet = new Set(badWords);
     if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {{
       renderInputMirror(el, badSet);
@@ -6318,10 +6606,11 @@ fn nimble_spell_and_a11y_user_script(
   }}, true);
 }})();"#,
     );
-    webkit2gtk::UserScript::new(
+    webkit2gtk::UserScript::for_world(
         &source,
         webkit2gtk::UserContentInjectedFrames::TopFrame,
         webkit2gtk::UserScriptInjectionTime::End,
+        NIMBLE_INTERNAL_WORLD,
         &[],
         &[],
     )
@@ -6342,7 +6631,7 @@ fn attach_spellcheck_handler_to_manager(
         &prefs.default_font_family,
     ));
 
-    if !manager.register_script_message_handler("nimbleSpell") {
+    if !manager.register_script_message_handler_in_world("nimbleSpell", NIMBLE_INTERNAL_WORLD) {
         return;
     }
 
@@ -6353,24 +6642,11 @@ fn attach_spellcheck_handler_to_manager(
             return;
         };
         let raw = val.to_string();
-        #[derive(Deserialize)]
-        #[serde(tag = "kind", rename_all = "kebab-case")]
-        enum SpellMsg {
-            Context {
-                word: String,
-                editable: bool,
-                selection: String,
-            },
-            Check {
-                seq: u64,
-                words: Vec<String>,
-            },
-        }
-        let Ok(msg) = serde_json::from_str::<SpellMsg>(&raw) else {
+        let Some(msg) = ipc_validation::parse_hostile_spell_ipc(&raw) else {
             return;
         };
         match msg {
-            SpellMsg::Context {
+            ipc_validation::ValidatedSpellMsg::Context {
                 word,
                 editable,
                 selection,
@@ -6386,7 +6662,7 @@ fn attach_spellcheck_handler_to_manager(
                     );
                 });
             }
-            SpellMsg::Check { seq, words } => {
+            ipc_validation::ValidatedSpellMsg::Check { seq, words } => {
                 let bad = spellcheck::find_misspelled(&words);
                 let bad_json = serde_json::to_string(&bad).unwrap_or_else(|_| "[]".to_string());
                 let js = format!(
@@ -6398,7 +6674,13 @@ fn attach_spellcheck_handler_to_manager(
                         .get(&win_spell)
                         .and_then(|layer| layer.content_views.get(&tab_id))
                     {
-                        wv.evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
+                        wv.evaluate_javascript(
+                            &js,
+                            Some(NIMBLE_INTERNAL_WORLD),
+                            None,
+                            None::<&gio::Cancellable>,
+                            |_| {},
+                        );
                     }
                 });
                 let _ = &app_spell;
@@ -6466,7 +6748,13 @@ fn apply_preferences_to_webview(wv: &webkit2gtk::WebView, prefs: &UserPreference
     let live_js = format!(
         "if (window.__nimbleApplyFontFamily) window.__nimbleApplyFontFamily({font_json});\nif (window.__nimbleSetSpellcheck) window.__nimbleSetSpellcheck({spell_js});"
     );
-    wv.evaluate_javascript(&live_js, None, None, None::<&gio::Cancellable>, |_| {});
+    wv.evaluate_javascript(
+        &live_js,
+        Some(NIMBLE_INTERNAL_WORLD),
+        None,
+        None::<&gio::Cancellable>,
+        |_| {},
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -6488,7 +6776,7 @@ fn apply_preferences_to_open_webviews(app: &AppHandle, prefs: &UserPreferences) 
 const LINUX_CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 #[cfg(target_os = "linux")]
-const LINUX_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const LINUX_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
 
 #[cfg(target_os = "linux")]
 const MACOS_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
@@ -6520,11 +6808,37 @@ fn is_meeting_platform_host(host: &str) -> bool {
         || host_matches_domain(&h, "gather.town")
 }
 
-/// Returns `true` for background/embedded auth, widget, or CDN iframes whose navigation policy
-/// callback must never overwrite the parent tab's top-level User-Agent or Shields configuration.
+/// Returns `true` for specific Linux MSE/WebM media apps that disable chat/video playback
+/// under `Safari on Linux` and specifically require a Linux Chrome User-Agent.
+///
+/// Keeping Chrome-UA spoofing scoped strictly to these media apps instead of the entire web
+/// preserves an honest WebKit/JavaScriptCore identity across CAPTCHA and bot-verification
+/// providers (Cloudflare Turnstile / Managed Challenge, reCAPTCHA, hCaptcha, DataDome, AWS WAF),
+/// which otherwise flag Chrome-UA-on-WebKit mismatches and force infinite reload loops.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_chrome_media_compat_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    host_matches_domain(&h, "facebook.com")
+        || host_matches_domain(&h, "messenger.com")
+        || host_matches_domain(&h, "telegram.org")
+        || host_matches_domain(&h, "vimeo.com")
+}
+
+/// Returns `true` for background/embedded auth, widget, CAPTCHA, or CDN iframes whose
+/// navigation policy callback must never overwrite the parent tab's top-level User-Agent,
+/// Shields configuration, or WebsitePolicies.
 #[cfg(target_os = "linux")]
 fn is_embedded_helper_iframe_url(raw_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("about:srcdoc")
+        || trimmed.to_ascii_lowercase().starts_with("blob:")
+        || shields::is_captcha_or_challenge_url(trimmed)
+    {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
     let Some(host) = parsed.host_str() else {
@@ -6552,50 +6866,35 @@ fn is_embedded_helper_iframe_url(raw_url: &str) -> bool {
 
 /// Returns the Linux WebKitGTK User-Agent for `raw_url`.
 ///
-/// Modern web apps (Facebook/Messenger E2EE chat videos & calling, Telegram Web K/A WebM/AV1,
-/// Vimeo MSE, etc.) disable MSE/WebM/video playback or reject the unsupported `Safari on Linux`
-/// combination when they see `Version/18.0 Safari/605.1.15`, whereas they enable full MSE/media
-/// support under a standard Linux Chrome User-Agent. Use the WebKit identity for sign-in,
-/// YouTube's web player, and WebRTC meeting platforms (Google Meet, Microsoft Teams, Zoom Web,
-/// Jitsi, Webex, Whereby, Gather) so they select their WebKit-compatible media/WebRTC paths.
+/// Defaults to an engine-honest Linux WebKit/Safari identity (`LINUX_SAFARI_USER_AGENT`) that
+/// matches WebKitGTK's JavaScriptCore runtime, `navigator.vendor` (`Apple Computer, Inc.`),
+/// `navigator.platform` (`Linux x86_64`), WebGL signature, and absence of `Sec-CH-UA` headers
+/// so CAPTCHA / anti-bot challenges (Cloudflare Turnstile, reCAPTCHA, hCaptcha, etc.), YouTube,
+/// and sign-in providers verify cleanly without reload loops. Targeted overrides apply `MACOS_SAFARI_USER_AGENT`
+/// for WebRTC meeting platforms and `LINUX_CHROME_USER_AGENT` only for MSE/WebM media apps
+/// (Facebook, Messenger, Telegram Web, Vimeo) that reject `Safari on Linux`.
 #[cfg(target_os = "linux")]
 fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
-        return LINUX_CHROME_USER_AGENT;
+        return LINUX_SAFARI_USER_AGENT;
     };
     if !matches!(parsed.scheme(), "http" | "https") {
-        return LINUX_CHROME_USER_AGENT;
+        return LINUX_SAFARI_USER_AGENT;
     }
     let Some(host) = parsed.host_str() else {
-        return LINUX_CHROME_USER_AGENT;
+        return LINUX_SAFARI_USER_AGENT;
     };
     let host_lower = host.to_ascii_lowercase();
-    let path_lower = parsed.path().to_ascii_lowercase();
 
     if is_meeting_platform_host(&host_lower) {
         return MACOS_SAFARI_USER_AGENT;
     }
 
-    let is_google_auth =
-        host_lower == "accounts.google.com" || host_lower == "accounts.youtube.com";
-    let is_embedded_google_widget = path_lower.starts_with("/gsi/")
-        || path_lower.contains("/rotatecookiespage")
-        || path_lower.contains("/iframe");
-    if is_youtube_player_host(&host_lower)
-        || (is_google_auth && !is_embedded_google_widget)
-        || host_lower == "appleid.apple.com"
-        || host_lower == "idmsa.apple.com"
-        || host_lower == "icloud.com"
-        || host_lower.ends_with(".icloud.com")
-    {
-        return LINUX_SAFARI_USER_AGENT;
+    if is_chrome_media_compat_host(&host_lower) {
+        return LINUX_CHROME_USER_AGENT;
     }
-    LINUX_CHROME_USER_AGENT
-}
 
-#[cfg(target_os = "linux")]
-fn is_youtube_player_host(host: &str) -> bool {
-    matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com")
+    LINUX_SAFARI_USER_AGENT
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -7356,17 +7655,23 @@ fn apply_content_webview_settings(settings: &webkit2gtk::Settings) {
     settings.set_enable_site_specific_quirks(true);
     // Enable Web Inspector in both dev and personal release builds for local development workflows.
     settings.set_enable_developer_extras(true);
-    settings.set_javascript_can_access_clipboard(true);
+    // Remote content must go through WebKit's permission and gesture checks.
+    settings.set_javascript_can_access_clipboard(false);
+    // Explicitly enforce same-origin isolation for local file:// documents so local HTML
+    // cannot read arbitrary filesystem paths or cross-origin web data via XHR/fetch.
+    settings.set_allow_file_access_from_file_urls(false);
+    settings.set_allow_universal_access_from_file_urls(false);
     // Required so async OAuth flows (e.g. `await fetch()` -> `window.open()` for Facebook/Google login)
-    // are not silently dropped after the initial click gesture expires.
+    // are not silently dropped after the initial click gesture expires; rate-limited and gated in
+    // `connect_create` to prevent popup abuse.
     settings.set_javascript_can_open_windows_automatically(true);
     settings.set_allow_modal_dialogs(true);
 
-    // Default to a standard Linux Chrome User-Agent so sites like Facebook/Messenger chat,
-    // Telegram Web, and Vimeo do not reject the synthetic `Safari on Linux` combination or
-    // disable MSE/WebM/video playback (`sync_webview_user_agent_for_url` switches to WebKit
-    // Safari UA for YouTube and Google Accounts / Apple ID sign-in pages).
-    settings.set_user_agent(Some(LINUX_CHROME_USER_AGENT));
+    // Default to an engine-honest Linux WebKit/Safari User-Agent so sites and CAPTCHA / bot
+    // verifiers (Cloudflare Turnstile, reCAPTCHA, hCaptcha, etc.) observe a consistent WebKit
+    // identity (`sync_webview_user_agent_for_url` applies targeted overrides for meeting
+    // platforms and MSE/WebM media apps like Facebook/Messenger, Telegram Web, and Vimeo).
+    settings.set_user_agent(Some(LINUX_SAFARI_USER_AGENT));
 }
 
 #[cfg(target_os = "linux")]
@@ -7449,7 +7754,7 @@ fn record_tab_shields_block(app: &AppHandle, win: &str, id: u64, domain: &str) {
 
 #[cfg(target_os = "linux")]
 fn nimble_auth_user_script() -> webkit2gtk::UserScript {
-    webkit2gtk::UserScript::new(
+    webkit2gtk::UserScript::for_world(
         r#"(function() {
   if (window.__nimbleAuthHooked) return;
   window.__nimbleAuthHooked = true;
@@ -7587,14 +7892,15 @@ fn nimble_auth_user_script() -> webkit2gtk::UserScript {
 })();"#,
         webkit2gtk::UserContentInjectedFrames::TopFrame,
         webkit2gtk::UserScriptInjectionTime::End,
-        &[],
+        NIMBLE_INTERNAL_WORLD,
+        &["https://*/*", "http://*/*"],
         &[],
     )
 }
 
 #[cfg(target_os = "linux")]
 fn nimble_zoom_user_script() -> webkit2gtk::UserScript {
-    webkit2gtk::UserScript::new(
+    webkit2gtk::UserScript::for_world(
         r#"(function() {
   if (window.__nimbleZoomBridgeInstalled) return;
   window.__nimbleZoomBridgeInstalled = true;
@@ -7664,6 +7970,7 @@ fn nimble_zoom_user_script() -> webkit2gtk::UserScript {
 })();"#,
         webkit2gtk::UserContentInjectedFrames::AllFrames,
         webkit2gtk::UserScriptInjectionTime::End,
+        NIMBLE_INTERNAL_WORLD,
         &[],
         &[],
     )
@@ -7673,13 +7980,14 @@ fn nimble_zoom_user_script() -> webkit2gtk::UserScript {
 fn attach_zoom_handler_to_manager(
     app: &AppHandle,
     win: &str,
+    tab_id: Option<u64>,
     manager: &webkit2gtk::UserContentManager,
 ) {
     use webkit2gtk::UserContentManagerExt;
 
     manager.add_script(&nimble_zoom_user_script());
     manager.add_script(&wheel::script());
-    if !manager.register_script_message_handler("nimbleZoom") {
+    if !manager.register_script_message_handler_in_world("nimbleZoom", NIMBLE_INTERNAL_WORLD) {
         return;
     }
 
@@ -7689,21 +7997,33 @@ fn attach_zoom_handler_to_manager(
         let Some(val) = js_result.js_value() else {
             return;
         };
-        let action = match val.to_string().trim() {
-            "in" => ZoomAction::In,
-            "out" => ZoomAction::Out,
-            "reset" => ZoomAction::Reset,
+        let state = app_zoom.state::<ShellState>();
+        let is_active = match tab_id {
+            Some(tid) => {
+                let browser = state.browser.lock().expect("shell state lock poisoned");
+                browser
+                    .windows
+                    .get(&win_zoom)
+                    .is_some_and(|inner| inner.snapshot.active_tab == tid)
+            }
+            None => true,
+        };
+        let raw = val.to_string();
+        let action = match ipc_validation::parse_hostile_zoom_ipc(&raw, is_active) {
+            Some("in") => ZoomAction::In,
+            Some("out") => ZoomAction::Out,
+            Some("reset") => ZoomAction::Reset,
             _ => return,
         };
-        let state = app_zoom.state::<ShellState>();
         let _ = apply_tab_zoom(&app_zoom, &state, &win_zoom, action);
     });
 }
 
 #[cfg(target_os = "linux")]
 const NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE: &str = r#"(function() {
-  if (window.__nimbleWebRtcCompatInstalled) return;
-  window.__nimbleWebRtcCompatInstalled = true;
+  var mark = Symbol.for("nimble.webrtc.compat");
+  if (window[mark]) return;
+  window[mark] = true;
 
   var ssrcCounter = 100100100;
   function nextSsrc() {
@@ -8032,19 +8352,50 @@ const NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE: &str = r#"(function() {
 })();"#;
 
 #[cfg(target_os = "linux")]
+const NIMBLE_WEBRTC_COMPAT_ALLOW_LIST: &[&str] = &[
+    "https://meet.google.com/*",
+    "https://teams.microsoft.com/*",
+    "https://*.teams.microsoft.com/*",
+    "https://teams.live.com/*",
+    "https://*.teams.live.com/*",
+    "https://teams.cloud.microsoft/*",
+    "https://*.teams.cloud.microsoft/*",
+    "https://zoom.us/*",
+    "https://*.zoom.us/*",
+    "https://meet.jit.si/*",
+    "https://8x8.vc/*",
+    "https://*.8x8.vc/*",
+    "https://webex.com/*",
+    "https://*.webex.com/*",
+    "https://whereby.com/*",
+    "https://*.whereby.com/*",
+    "https://gather.town/*",
+    "https://*.gather.town/*",
+    "https://discord.com/*",
+    "https://*.discord.com/*",
+    "https://messenger.com/*",
+    "https://*.messenger.com/*",
+    "https://facebook.com/*",
+    "https://*.facebook.com/*",
+    "https://web.whatsapp.com/*",
+    "https://telegram.org/*",
+    "https://*.telegram.org/*",
+];
+
+#[cfg(target_os = "linux")]
 fn nimble_webrtc_compat_user_script() -> webkit2gtk::UserScript {
     webkit2gtk::UserScript::new(
         NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE,
         webkit2gtk::UserContentInjectedFrames::AllFrames,
         webkit2gtk::UserScriptInjectionTime::Start,
-        &[],
+        NIMBLE_WEBRTC_COMPAT_ALLOW_LIST,
         &[],
     )
 }
 
 #[cfg(target_os = "linux")]
 fn nimble_file_drop_bridge_user_script() -> webkit2gtk::UserScript {
-    webkit2gtk::UserScript::new(
+    webkit2gtk::UserScript::for_world(
         r#"(function() {
   if (window.__nimbleFileDropBridgeInstalled) return;
   window.__nimbleFileDropBridgeInstalled = true;
@@ -8121,6 +8472,7 @@ fn nimble_file_drop_bridge_user_script() -> webkit2gtk::UserScript {
 })();"#,
         webkit2gtk::UserContentInjectedFrames::TopFrame,
         webkit2gtk::UserScriptInjectionTime::Start,
+        NIMBLE_INTERNAL_WORLD,
         &[],
         &[],
     )
@@ -8149,11 +8501,13 @@ fn create_tab_user_content_manager(
     };
 
     attach_spellcheck_handler_to_manager(app, win, id, &manager, &prefs);
-    attach_zoom_handler_to_manager(app, win, &manager);
+    attach_zoom_handler_to_manager(app, win, Some(id), &manager);
     manager.add_script(&nimble_file_drop_bridge_user_script());
     manager.add_script(&nimble_webrtc_compat_user_script());
 
-    if !is_private_win && manager.register_script_message_handler("nimbleAuth") {
+    if !is_private_win
+        && manager.register_script_message_handler_in_world("nimbleAuth", NIMBLE_INTERNAL_WORLD)
+    {
         let auth_script = nimble_auth_user_script();
         manager.add_script(&auth_script);
 
@@ -8164,64 +8518,57 @@ fn create_tab_user_content_manager(
                 return;
             };
             let raw = val.to_string();
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct CapturedCred {
-                #[serde(default)]
-                username: String,
-                #[serde(default)]
-                email: String,
-                password: String,
-                #[serde(default)]
-                url: String,
-                #[serde(default)]
-                site_name: String,
-            }
-            let Ok(cred) = serde_json::from_str::<CapturedCred>(&raw) else {
-                return;
-            };
             let state = app_auth.state::<ShellState>();
             let prompt_opt: Option<PendingSavePasswordPrompt> = {
                 let browser = state.browser.lock().expect("shell state lock poisoned");
                 if browser.profile_for(&win_auth).ok().flatten().is_some() {
                     None
                 } else {
-                    let page_url = if !cred.url.trim().is_empty() {
-                        cred.url.clone()
-                    } else {
-                        browser
-                            .windows
-                            .get(&win_auth)
-                            .filter(|inner| inner.snapshot.active_tab == id)
-                            .map(|inner| inner.snapshot.navigation.url.clone())
-                            .unwrap_or_default()
-                    };
-                    if let Some(origin) = site_origin(&page_url)
-                        && !browser.passwords.is_never_save(&origin)
+                    let (is_active_tab, committed_url) = browser
+                        .windows
+                        .get(&win_auth)
+                        .map(|inner| {
+                            let active = inner.snapshot.active_tab == id;
+                            let url = if active {
+                                inner.snapshot.navigation.url.clone()
+                            } else {
+                                inner
+                                    .background_navigation
+                                    .get(&id)
+                                    .map(|n| n.url.clone())
+                                    .unwrap_or_default()
+                            };
+                            (active, url)
+                        })
+                        .unwrap_or((false, String::new()));
+
+                    if let Some(captured) =
+                        ipc_validation::parse_hostile_auth_ipc(&raw, &committed_url, is_active_tab)
+                        && !browser.passwords.is_never_save(&captured.origin)
                         && !browser.passwords.has_exact_credential(
-                            &origin,
-                            &cred.username,
-                            &cred.email,
-                            &cred.password,
+                            &captured.origin,
+                            &captured.username,
+                            &captured.email,
+                            &captured.password,
                         )
                     {
                         let is_update = browser.passwords.has_username_for_origin(
-                            &origin,
-                            &cred.username,
-                            &cred.email,
+                            &captured.origin,
+                            &captured.username,
+                            &captured.email,
                         );
                         let site_name = passwords::format_site_name(
-                            &origin,
-                            (!cred.site_name.trim().is_empty()).then_some(cred.site_name.as_str()),
+                            &captured.origin,
+                            captured.site_name.as_deref(),
                         );
                         Some(PendingSavePasswordPrompt {
                             tab_id: id,
                             site_name,
-                            url: page_url,
-                            origin,
-                            username: cred.username,
-                            email: cred.email,
-                            password: cred.password,
+                            url: captured.url,
+                            origin: captured.origin,
+                            username: captured.username,
+                            email: captured.email,
+                            password: captured.password,
                             is_update,
                         })
                     } else {
@@ -8239,14 +8586,19 @@ fn create_tab_user_content_manager(
         });
     }
 
-    if manager.register_script_message_handler("nimbleShields") {
+    if manager.register_script_message_handler_in_world("nimbleShields", NIMBLE_INTERNAL_WORLD) {
         let app_h = app.clone();
         let win_label = win.to_string();
         manager.connect_script_message_received(Some("nimbleShields"), move |_mgr, js_result| {
-            if let Some(val) = js_result.js_value() {
-                let raw = val.to_string();
-                let clean = raw.trim();
-                if let Some(url) = clean.strip_prefix("url:") {
+            let Some(val) = js_result.js_value() else {
+                return;
+            };
+            let raw = val.to_string();
+            let Some(msg) = ipc_validation::parse_hostile_shields_ipc(&raw) else {
+                return;
+            };
+            match msg {
+                ipc_validation::ValidatedShieldsMsg::Url(url) => {
                     let state = app_h.state::<ShellState>();
                     let level = {
                         let browser = state.browser.lock().expect("shell state lock poisoned");
@@ -8273,15 +8625,12 @@ fn create_tab_user_content_manager(
                             shields::BlockingLevel::Off
                         }
                     };
-                    if let Some(domain) = shields::linux::match_blocked_resource(url, level) {
+                    if let Some(domain) = shields::linux::match_blocked_resource(&url, level) {
                         record_tab_shields_block(&app_h, &win_label, id, &domain);
                     }
-                } else if let Some(domain) = clean.strip_prefix("domain:") {
-                    if !domain.is_empty() && domain.len() <= 128 {
-                        record_tab_shields_block(&app_h, &win_label, id, domain);
-                    }
-                } else if !clean.is_empty() && clean.len() <= 128 {
-                    record_tab_shields_block(&app_h, &win_label, id, clean);
+                }
+                ipc_validation::ValidatedShieldsMsg::Domain(domain) => {
+                    record_tab_shields_block(&app_h, &win_label, id, &domain);
                 }
             }
         });
@@ -8367,19 +8716,47 @@ pub(crate) enum SitePermissionOutcome {
     Prompt(PendingPermissionPrompt),
 }
 
+fn permission_origin_is_active(snapshot: &ShellSnapshot, tab_id: u64, origin: &str) -> bool {
+    matches!(snapshot.active_page, ShellPage::Web)
+        && snapshot.active_tab == tab_id
+        && snapshot
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id && !tab.is_unloaded)
+            .and_then(|tab| tab.committed_url.as_deref())
+            .and_then(site_permissions::normalize_permission_origin)
+            .as_deref()
+            == Some(origin)
+}
+
+fn permission_prompt_is_current(
+    snapshot: &ShellSnapshot,
+    prompt: &PendingPermissionPrompt,
+) -> bool {
+    snapshot.permission_prompt.as_ref() == Some(prompt)
+        && snapshot.active_overlay.is_none()
+        && snapshot.active_popup.is_none()
+        && snapshot.close_window_prompt.is_none()
+        && snapshot.qr_dialog.is_none()
+        && snapshot.save_password_prompt.is_none()
+        && permission_origin_is_active(snapshot, prompt.tab_id, &prompt.host)
+}
+
 fn site_permissions_for_window_url(
     state: &ShellState,
     win: &str,
     raw_url: &str,
 ) -> (Option<String>, SitePermissions) {
-    let host = host_from_url(raw_url);
+    let origin = site_permissions::normalize_permission_origin(raw_url);
     let browser = state.browser.lock().expect("shell state lock poisoned");
-    let profile = browser.profile_for(win).ok().flatten();
+    let Ok(profile) = browser.profile_for(win) else {
+        return (None, SitePermissions::default());
+    };
     let perms = browser
         .site_permissions_for(profile)
-        .map(|store| store.for_host(host.as_deref()))
+        .map(|store| store.for_origin(origin.as_deref()))
         .unwrap_or_default();
-    (host, perms)
+    (origin, perms)
 }
 
 fn record_requested_site_permissions(
@@ -8417,6 +8794,17 @@ pub(crate) fn decide_site_permission_request(
     let Some(host) = host_opt else {
         return SitePermissionOutcome::Deny;
     };
+    if requested.is_empty()
+        || !state
+            .browser
+            .lock()
+            .expect("shell state lock poisoned")
+            .windows
+            .get(win)
+            .is_some_and(|inner| permission_origin_is_active(&inner.snapshot, tab_id, &host))
+    {
+        return SitePermissionOutcome::Deny;
+    }
     record_requested_site_permissions(&state, win, &host, &requested);
     if requested
         .iter()
@@ -8629,10 +9017,24 @@ fn attach_webkit_policy_and_new_window(
         wv.connect_permission_request(move |view, request| {
             let current_url = view.uri().map(|u| u.to_string()).unwrap_or_default();
             let state = app_for_perm.state::<ShellState>();
-            let (_, perms) = site_permissions_for_window_url(&state, &win_for_perm, &current_url);
-
-            if request.type_().name() == "WebKitClipboardPermissionRequest" {
-                request.allow();
+            let Some(tab_id) = tab_id_for_webview(&win_for_perm, view) else {
+                request.deny();
+                return true;
+            };
+            let (origin, perms) =
+                site_permissions_for_window_url(&state, &win_for_perm, &current_url);
+            if !origin.is_some_and(|origin| {
+                state
+                    .browser
+                    .lock()
+                    .expect("shell state lock poisoned")
+                    .windows
+                    .get(&win_for_perm)
+                    .is_some_and(|inner| {
+                        permission_origin_is_active(&inner.snapshot, tab_id, &origin)
+                    })
+            }) {
+                request.deny();
                 return true;
             }
 
@@ -8642,10 +9044,23 @@ fn attach_webkit_policy_and_new_window(
                 return true;
             }
 
-            // Allow Storage Access API requests (used by Microsoft Teams, Google Workspace, and
-            // embedded OAuth/meeting frames) since ITP is disabled for normal sessions.
+            // No consent UI exists for cross-site storage exceptions.
             if request.is::<WebsiteDataAccessPermissionRequest>() {
-                request.allow();
+                request.deny();
+                return true;
+            }
+
+            // Pointer lock safeguard: deny silent pointer lock unless the window is already
+            // in visible fullscreen (where Nimble's persistent exit hint is shown) and active.
+            if request.is::<webkit2gtk::PointerLockPermissionRequest>() {
+                let allow_lock = state.snapshot_for(&win_for_perm).is_some_and(|snap| {
+                    snap.fullscreen && matches!(snap.active_page, ShellPage::Web)
+                });
+                if allow_lock {
+                    request.allow();
+                } else {
+                    request.deny();
+                }
                 return true;
             }
 
@@ -8660,38 +9075,38 @@ fn attach_webkit_policy_and_new_window(
                 return true;
             }
 
-            let requested: Vec<SitePermissionKind> =
-                if let Some(media_req) = request.dynamic_cast_ref::<UserMediaPermissionRequest>() {
-                    let is_display = user_media_request_is_for_display_device(media_req);
-                    let mut kinds = Vec::new();
-                    if media_req.is_for_video_device() && !is_display {
-                        kinds.push(SitePermissionKind::Camera);
-                    }
-                    if media_req.is_for_audio_device() {
-                        kinds.push(SitePermissionKind::Microphone);
-                    }
-                    // Screen sharing (`getDisplayMedia`) delegates directly to the OS
-                    // xdg-desktop-portal picker rather than reusing Camera permission.
-                    if is_display && kinds.is_empty() {
-                        request.allow();
-                        return true;
-                    }
-                    if kinds.is_empty() {
-                        kinds.push(SitePermissionKind::Camera);
-                        kinds.push(SitePermissionKind::Microphone);
-                    }
-                    kinds
-                } else if request.is::<GeolocationPermissionRequest>() {
-                    vec![SitePermissionKind::Location]
-                } else if request.is::<NotificationPermissionRequest>() {
-                    vec![SitePermissionKind::Notifications]
-                } else {
-                    return false;
-                };
+            let requested: Vec<SitePermissionKind> = if request.type_().name()
+                == "WebKitClipboardPermissionRequest"
+            {
+                vec![SitePermissionKind::ClipboardRead]
+            } else if let Some(media_req) = request.dynamic_cast_ref::<UserMediaPermissionRequest>()
+            {
+                let is_display = user_media_request_is_for_display_device(media_req);
+                let mut kinds = Vec::new();
+                if media_req.is_for_video_device() && !is_display {
+                    kinds.push(SitePermissionKind::Camera);
+                }
+                if media_req.is_for_audio_device() {
+                    kinds.push(SitePermissionKind::Microphone);
+                }
+                // Screen sharing (`getDisplayMedia`) delegates directly to the OS
+                // xdg-desktop-portal picker rather than reusing Camera permission.
+                if is_display && kinds.is_empty() {
+                    request.allow();
+                    return true;
+                }
+                kinds
+            } else if request.is::<GeolocationPermissionRequest>() {
+                vec![SitePermissionKind::Location]
+            } else if request.is::<NotificationPermissionRequest>() {
+                vec![SitePermissionKind::Notifications]
+            } else {
+                // Fail closed for any unknown WebKit permission request so no
+                // unsupported capability (MIDI/USB/Bluetooth/etc.) is silently granted.
+                request.deny();
+                return true;
+            };
 
-            let tab_id = tab_id_for_webview(&win_for_perm, view)
-                .or_else(|| state.snapshot_for(&win_for_perm).map(|s| s.active_tab))
-                .unwrap_or(0);
             match decide_site_permission_request(
                 &app_for_perm,
                 &win_for_perm,
@@ -8724,6 +9139,23 @@ fn attach_webkit_policy_and_new_window(
                 }
             }
             true
+        });
+    }
+
+    // Sync webpage-initiated HTML5 DOM fullscreen with Nimble's fullscreen state so the
+    // trusted persistent exit hint (`Press Esc or F11 to exit full screen`) always renders.
+    {
+        let app_enter = app.clone();
+        let win_enter = win.to_string();
+        wv.connect_enter_fullscreen(move |_| {
+            update_shell_viewport_and_fullscreen(&app_enter, &win_enter, None, Some(true));
+            false
+        });
+        let app_leave = app.clone();
+        let win_leave = win.to_string();
+        wv.connect_leave_fullscreen(move |_| {
+            update_shell_viewport_and_fullscreen(&app_leave, &win_leave, None, Some(false));
+            false
         });
     }
 
@@ -8895,13 +9327,16 @@ fn attach_webkit_policy_and_new_window(
         {
             // Hand off external desktop/app protocol URIs (`codex://`, `antigravity://`,
             // `cursor://`, `vscode://`, `claude-cli://`, `figma://`, `notion://`, `mailto:`,
-            // `tel:`, etc.) to the OS handler on clicks, form submits, or OAuth redirects.
-            if matches!(
+            // `tel:`, etc.) to the OS handler ONLY on explicit user intent (link click,
+            // form submit, user gesture, or active OAuth callback redirect) with rate limiting.
+            let has_external_intent = matches!(
                 action.navigation_type(),
-                webkit2gtk::NavigationType::LinkClicked
-                    | webkit2gtk::NavigationType::FormSubmitted
-                    | webkit2gtk::NavigationType::Other
-            ) && let Ok(parsed) = Url::parse(uri.as_str())
+                webkit2gtk::NavigationType::LinkClicked | webkit2gtk::NavigationType::FormSubmitted
+            ) || action.is_user_gesture()
+                || (action.navigation_type() == webkit2gtk::NavigationType::Other
+                    && action.is_redirect());
+            if has_external_intent
+                && let Ok(parsed) = Url::parse(uri.as_str())
                 && is_allowed_external_app_uri(&parsed)
             {
                 let _ = handoff_external_app_uri(parsed.as_str());
@@ -8962,14 +9397,27 @@ fn attach_webkit_policy_and_new_window(
                     return true;
                 }
                 permitted
-            } else {
+            } else if action.frame_name().is_some() {
                 is_allowed_content_subresource_url(uri.as_str())
+            } else {
+                is_allowed_top_level_web_navigation(uri.as_str())
             };
             if enforce_navigation_scheme && !allowed_nav {
                 decision.ignore();
                 return true;
             }
             let current_url = view.uri().map(|u| u.to_string());
+            {
+                let state = app_for_policy.state::<ShellState>();
+                if security::is_web_navigation_to_internal_fixture(
+                    uri.as_str(),
+                    current_url.as_deref(),
+                    &state.home_url,
+                ) {
+                    decision.ignore();
+                    return true;
+                }
+            }
             if !uri.starts_with("file://")
                 && let Some(ref cur) = current_url
                 && !cur.is_empty()
@@ -8994,9 +9442,11 @@ fn attach_webkit_policy_and_new_window(
                     }
                 }
             }
-            // Keep per-site Shields filters and User-Agent synchronized before top-level documents
-            // load, without letting background/helper iframes clobber a meeting tab's Safari UA.
-            let is_embedded_iframe = is_embedded_helper_iframe_url(uri.as_str())
+            // Keep per-site Shields filters, User-Agent, and WebsitePolicies synchronized before
+            // top-level documents load, without letting background/helper/CAPTCHA iframes clobber
+            // the parent tab's User-Agent, Shields overrides, or main-frame policies.
+            let is_embedded_iframe = action.frame_name().is_some()
+                || is_embedded_helper_iframe_url(uri.as_str())
                 || (action.navigation_type() == webkit2gtk::NavigationType::Other
                     && !action.is_user_gesture()
                     && !action.is_redirect()
@@ -9014,12 +9464,62 @@ fn attach_webkit_policy_and_new_window(
             if !is_embedded_iframe {
                 sync_webview_shields_for_url(&app_for_policy, view, uri.as_str());
                 sync_webview_user_agent_for_url(view, uri.as_str());
+
+                // HTTPS-first fallback warning: when HTTPS upgrade is enabled for a public
+                // cleartext `http://` site, warn clearly before falling back to HTTP unless
+                // the user explicitly clicked "Continue to HTTP Site" for this host.
+                if let Ok(parsed_http) = Url::parse(uri.as_str())
+                    && is_public_cleartext_http_url(&parsed_http)
+                    && let Some(http_host) = parsed_http.host_str().map(|h| h.to_ascii_lowercase())
+                {
+                    use glib::object::ObjectType;
+                    let view_ptr = view.as_ptr() as usize;
+                    let https_first_on = {
+                        let state = app_for_policy.state::<ShellState>();
+                        let (_, _, site_cfg) = shields_config_for_url(&state, uri.as_str());
+                        site_cfg.enabled && site_cfg.https_upgrade
+                    };
+                    if https_first_on {
+                        let already_approved = APPROVED_HTTP_FALLBACK_HOSTS
+                            .with(|set| set.borrow().contains(&http_host));
+                        if !already_approved {
+                            let explicit_continue = action.navigation_type()
+                                == webkit2gtk::NavigationType::LinkClicked
+                                && action.is_user_gesture()
+                                && WARNED_HTTP_FALLBACK_VIEWS.with(|map| {
+                                    map.borrow()
+                                        .get(&view_ptr)
+                                        .is_some_and(|warned| warned == &http_host)
+                                });
+                            if explicit_continue {
+                                APPROVED_HTTP_FALLBACK_HOSTS.with(|set| {
+                                    set.borrow_mut().insert(http_host.clone());
+                                });
+                                WARNED_HTTP_FALLBACK_VIEWS.with(|map| {
+                                    map.borrow_mut().remove(&view_ptr);
+                                });
+                            } else {
+                                WARNED_HTTP_FALLBACK_VIEWS.with(|map| {
+                                    map.borrow_mut().insert(view_ptr, http_host.clone());
+                                });
+                                let warn_html = render_http_fallback_warning_html(
+                                    uri.as_str(),
+                                    Some(
+                                        "HTTPS-First mode paused this unencrypted HTTP connection.",
+                                    ),
+                                );
+                                decision.ignore();
+                                view.load_alternate_html(&warn_html, uri.as_str(), None);
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
 
-            // Apply per-site Autoplay policy natively via WebKitWebsitePolicies.
-            // Allow audio playback on meeting platforms and sites with granted camera/mic so
-            // remote participant audio tracks are never muted or rejected by autoplay gating.
-            if uri.starts_with("http://") || uri.starts_with("https://") {
+            // Apply per-site Autoplay policy natively via WebKitWebsitePolicies on top-level
+            // HTTP(S) navigations only (never overwrite main-frame policies from subframe loads).
+            if !is_embedded_iframe && (uri.starts_with("http://") || uri.starts_with("https://")) {
                 let state = app_for_policy.state::<ShellState>();
                 let (host_opt, perms) =
                     site_permissions_for_window_url(&state, &win_for_policy, uri.as_str());
@@ -9146,7 +9646,8 @@ fn attach_webkit_policy_and_new_window(
         let is_link_click = action.navigation_type() == webkit2gtk::NavigationType::LinkClicked;
         let is_user_gesture = action.is_user_gesture();
 
-        if let Ok(parsed) = Url::parse(&initial_url)
+        if (is_user_gesture || is_link_click)
+            && let Ok(parsed) = Url::parse(&initial_url)
             && is_allowed_external_app_uri(&parsed)
         {
             let _ = handoff_external_app_uri(parsed.as_str());
@@ -9160,10 +9661,20 @@ fn attach_webkit_policy_and_new_window(
                 .as_deref()
                 .is_some_and(|u| u.starts_with("file://"))
         } else {
-            is_allowed_content_subresource_url(&initial_url)
+            is_allowed_popup_url(&initial_url)
         };
         if !allowed_popup {
             return None;
+        }
+        {
+            let state = app_for_create.state::<ShellState>();
+            if security::is_web_navigation_to_internal_fixture(
+                &initial_url,
+                opener_url.as_deref(),
+                &state.home_url,
+            ) {
+                return None;
+            }
         }
 
         let (opener_config, popups_perm) = {
@@ -9175,6 +9686,28 @@ fn attach_webkit_policy_and_new_window(
         };
         if popups_perm == PermissionState::Block && !is_link_click {
             return None;
+        }
+        if popups_perm != PermissionState::Allow && !is_link_click {
+            let opener_key = opener_url
+                .as_deref()
+                .and_then(host_from_url)
+                .unwrap_or_else(|| format!("tab-{win_for_create}"));
+            if !allow_popup_by_rate_limit(&opener_key) {
+                return None;
+            }
+            if !is_user_gesture {
+                let same_origin = opener_url
+                    .as_deref()
+                    .and_then(|u| Url::parse(u).ok())
+                    .zip(Url::parse(&initial_url).ok())
+                    .is_some_and(|(a, b)| a.origin() == b.origin());
+                let is_blank_or_oauth = initial_url.trim().is_empty()
+                    || initial_url.eq_ignore_ascii_case("about:blank")
+                    || shields::is_oauth_or_identity_url(&initial_url);
+                if !same_origin && !is_blank_or_oauth {
+                    return None;
+                }
+            }
         }
         if popups_perm != PermissionState::Allow
             && let Some(blocked_domain) = shields::linux::evaluate_popup_request(
@@ -9200,7 +9733,7 @@ fn attach_webkit_policy_and_new_window(
                 &config,
             );
         }
-        attach_zoom_handler_to_manager(&app_for_create, &win_for_create, &child_ucm);
+        attach_zoom_handler_to_manager(&app_for_create, &win_for_create, None, &child_ucm);
         {
             use webkit2gtk::UserContentManagerExt;
             child_ucm.add_script(&nimble_file_drop_bridge_user_script());
@@ -9229,22 +9762,36 @@ fn attach_webkit_policy_and_new_window(
                         decision.dynamic_cast_ref::<NavigationPolicyDecision>()
                     && let Some(nav_action) = nav_decision.navigation_action()
                     && let Some(uri) = nav_action.request().and_then(|r| r.uri())
-                    && let Some(blocked_domain) = shields::linux::evaluate_child_popup_navigation(
+                {
+                    let state = app_for_child_nav.state::<ShellState>();
+                    let cur = view.uri().map(|u| u.to_string());
+                    let origin_for_check = cur.as_deref().or(opener_url_for_nav.as_deref());
+                    if !is_allowed_top_level_web_navigation(uri.as_str())
+                        || security::is_web_navigation_to_internal_fixture(
+                            uri.as_str(),
+                            origin_for_check,
+                            &state.home_url,
+                        )
+                    {
+                        decision.ignore();
+                        return true;
+                    }
+                    if let Some(blocked_domain) = shields::linux::evaluate_child_popup_navigation(
                         uri.as_str(),
                         opener_url_for_nav.as_deref(),
                         is_link_click,
                         &opener_cfg_for_nav,
-                    )
-                {
-                    blocked_flag.set(true);
-                    decision.ignore();
-                    view.stop_loading();
-                    record_active_tab_shields_block(
-                        &app_for_child_nav,
-                        &win_for_child_nav,
-                        &blocked_domain,
-                    );
-                    return true;
+                    ) {
+                        blocked_flag.set(true);
+                        decision.ignore();
+                        view.stop_loading();
+                        record_active_tab_shields_block(
+                            &app_for_child_nav,
+                            &win_for_child_nav,
+                            &blocked_domain,
+                        );
+                        return true;
+                    }
                 }
                 false
             });
@@ -9290,7 +9837,10 @@ fn attach_webkit_policy_and_new_window(
             else {
                 return;
             };
-            let viewport = snapshot.viewport;
+            let viewport = platform::webview::scale_viewport(
+                snapshot.viewport,
+                snapshot.preferences.ui_scale(),
+            );
             let hints = PopupWindowHints {
                 width: geom.as_ref().map_or(0, |g| g.width()),
                 height: geom.as_ref().map_or(0, |g| g.height()),
@@ -9319,21 +9869,48 @@ fn attach_webkit_policy_and_new_window(
     });
 }
 
-#[cfg(target_os = "linux")]
+fn strip_ui_spoof_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| {
+            let code = ch as u32;
+            let ctrl = code < 0x20 || (0x7f..=0x9f).contains(&code);
+            let bidi = matches!(
+                code,
+                0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF
+            );
+            !ctrl && !bidi
+        })
+        .collect()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn format_popup_origin(uri: &str) -> String {
-    if let Ok(parsed) = Url::parse(uri)
+    let cleaned = strip_ui_spoof_chars(uri);
+    let trimmed = cleaned.trim();
+    if let Ok(parsed) = Url::parse(trimmed)
         && let Some(host) = parsed.host_str()
     {
+        // `url::Url::host_str()` normalizes IDNs to ASCII punycode (`xn--...`) and
+        // never includes `@` userinfo.
         let scheme = parsed.scheme();
-        if let Some(port) = parsed.port() {
-            return format!("{scheme}://{host}:{port}");
+        let origin = if let Some(port) = parsed.port() {
+            format!("{scheme}://{host}:{port}")
+        } else {
+            format!("{scheme}://{host}")
+        };
+        if is_public_cleartext_http_url(&parsed) {
+            return format!("Not secure · {origin}");
         }
-        return format!("{scheme}://{host}");
+        return origin;
     }
-    if uri.is_empty() || uri == "about:blank" {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
         "Connecting…".to_string()
     } else {
-        uri.to_string()
+        let mut out: String = trimmed.chars().take(120).collect();
+        if trimmed.chars().count() > 120 {
+            out.push('…');
+        }
+        out
     }
 }
 
@@ -9424,10 +10001,20 @@ fn open_related_popup_window(
                 && !title.trim().is_empty()
                 && let Some(window) = win_ref.upgrade()
             {
-                window.set_title(&private_window_title(
-                    format!("{} — Nimble", title.trim()),
-                    private,
-                ));
+                let safe_title: String = strip_ui_spoof_chars(title.trim())
+                    .chars()
+                    .take(80)
+                    .collect();
+                let origin = view
+                    .uri()
+                    .map(|u| format_popup_origin(u.as_str()))
+                    .unwrap_or_default();
+                let decorated = if origin.is_empty() || origin == "Connecting…" {
+                    format!("{safe_title} — Nimble")
+                } else {
+                    format!("{safe_title} ({origin}) — Nimble")
+                };
+                window.set_title(&private_window_title(decorated, private));
             }
         });
     }
@@ -9455,6 +10042,7 @@ fn open_related_popup_window(
 
 #[cfg(target_os = "linux")]
 fn place_native_content_view(
+    app: &AppHandle,
     win: &str,
     id: u64,
     view: &webkit2gtk::WebView,
@@ -9462,6 +10050,11 @@ fn place_native_content_view(
 ) -> Result<(), String> {
     use gtk::prelude::{FixedExt, WidgetExt};
 
+    let scale = app
+        .state::<ShellState>()
+        .snapshot_for(win)
+        .map_or(1.0, |s| s.preferences.ui_scale());
+    let bounds = platform::webview::scale_rect_for_window(bounds, scale);
     let x = bounds.x.round() as i32;
     let y = bounds.y.round() as i32;
     let w = bounds.width.round().max(1.0) as i32;
@@ -9535,7 +10128,7 @@ fn open_related_tab(app: &AppHandle, win: &str, child_wv: &webkit2gtk::WebView, 
         return;
     };
 
-    if place_native_content_view(win, tab_id, child_wv, bounds).is_err() {
+    if place_native_content_view(app, win, tab_id, child_wv, bounds).is_err() {
         return;
     }
 
@@ -10322,7 +10915,7 @@ fn attach_webkit_interactions(app: &AppHandle, win: &str, tab_id: u64, wv: &webk
                                 );
                                 view_sp.evaluate_javascript(
                                     &js,
-                                    None,
+                                    Some(NIMBLE_INTERNAL_WORLD),
                                     None,
                                     None::<&gio::Cancellable>,
                                     |_| {},
@@ -10515,7 +11108,7 @@ fn attach_webkit_content_signals_on_view(
     id: u64,
     attach_policy_and_popup: bool,
 ) {
-    use gtk::prelude::WidgetExt;
+    use gtk::prelude::{WidgetExt, WidgetExtManual};
     use webkit2gtk::{LoadEvent, NetworkError, WebContextExt, WebViewExt};
 
     #[derive(Default)]
@@ -10547,11 +11140,32 @@ fn attach_webkit_content_signals_on_view(
     attach_webkit_interactions(&app_handle, &win_label, id, wv);
     tab_drag::linux::attach_content_dnd(&app_handle, &win_label, wv);
 
+    // Entering a native content pane must dismiss a pending or visible tab preview.
+    // The motion fallback covers compositors that omit a crossing event for shaped input.
+    wv.add_events(gdk::EventMask::ENTER_NOTIFY_MASK | gdk::EventMask::POINTER_MOTION_MASK);
+    {
+        let app_h = app_handle.clone();
+        let w = win_label.clone();
+        wv.connect_enter_notify_event(move |_, _| {
+            dismiss_tab_hover_from_native(&app_h, &w, None);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let app_h = app_handle.clone();
+        let w = win_label.clone();
+        wv.connect_motion_notify_event(move |_, _| {
+            dismiss_tab_hover_from_native(&app_h, &w, None);
+            glib::Propagation::Proceed
+        });
+    }
+
     // Outside click on website dismisses browser controls and any open overlay cleanly.
     {
         let app_h = app_handle.clone();
         let w = win_label.clone();
         wv.connect_button_press_event(move |_view, _event| {
+            dismiss_tab_hover_from_native(&app_h, &w, None);
             select_clicked_split_pane(&app_h, &w, id);
             let should_dismiss = {
                 let state = app_h.state::<ShellState>();
@@ -10633,7 +11247,7 @@ fn attach_webkit_content_signals_on_view(
                 return true;
             }
 
-            let detail = error.message().to_string();
+            let detail = diagnostics::redact_diagnostic_text(error.message());
             {
                 let mut t = track.borrow_mut();
                 t.active = Some((
@@ -10713,6 +11327,7 @@ fn attach_webkit_content_signals_on_view(
             let active_err = track.borrow().active.clone();
             let matching_err = active_err.filter(|(err_uri, _, _)| err_uri == &uri);
             if event == LoadEvent::Committed && matching_err.is_none() {
+                tab_preview::invalidate_if_url_changed(id, &uri);
                 record_committed_url(&app_h, &w, id, &uri, view);
                 {
                     let state = app_h.state::<ShellState>();
@@ -10736,6 +11351,7 @@ fn attach_webkit_content_signals_on_view(
                 });
             }
 
+            let loaded_without_error = matching_err.is_none();
             update_tab_navigation(&app_h, &w, id, |navigation| {
                 if !uri.is_empty() {
                     navigation.url = uri.clone();
@@ -10791,6 +11407,42 @@ fn attach_webkit_content_signals_on_view(
                     _ => {}
                 }
             });
+
+            if event == LoadEvent::Finished
+                && loaded_without_error
+                && (uri.starts_with("http://") || uri.starts_with("https://"))
+            {
+                let view_thumb = view.clone();
+                let uri_thumb = uri.clone();
+                let app_thumb = app_h.clone();
+                let win_thumb = w.clone();
+                glib::timeout_add_local_once(Duration::from_millis(650), move || {
+                    let still_open = {
+                        let state = app_thumb.state::<ShellState>();
+                        let browser = state.browser.lock().expect("shell state lock poisoned");
+                        browser.windows.get(&win_thumb).is_some_and(|inner| {
+                            inner.snapshot.preferences.tab_hover_previews
+                                && inner
+                                    .snapshot
+                                    .tabs
+                                    .iter()
+                                    .any(|tab| tab.id == id && !tab.is_unloaded)
+                        })
+                    };
+                    if !still_open || view_thumb.is_loading() {
+                        return;
+                    }
+                    let current = view_thumb.uri().map(|u| u.to_string()).unwrap_or_default();
+                    if current == uri_thumb {
+                        tab_preview::linux::capture_webview_thumbnail(
+                            &view_thumb,
+                            id,
+                            uri_thumb,
+                            None,
+                        );
+                    }
+                });
+            }
 
             if event == LoadEvent::Finished
                 && (uri.starts_with("http://") || uri.starts_with("https://"))
@@ -11167,21 +11819,14 @@ fn create_content_with_session(
                 )
             };
             let ucm = create_tab_user_content_manager(&handle, &win, id, url.as_str());
-            let view = if let Some((slot_idx, anchor)) = acquire_pooled_anchor_view(private_id) {
-                let v = webkit2gtk::WebView::builder()
-                    .related_view(&anchor)
-                    .user_content_manager(&ucm)
-                    .build();
-                register_pooled_view(private_id, Some(slot_idx), &v);
-                v
-            } else {
-                let v = webkit2gtk::WebView::builder()
-                    .web_context(&context)
-                    .user_content_manager(&ucm)
-                    .build();
-                register_pooled_view(private_id, None, &v);
-                v
-            };
+            // Always create independent tabs directly on `context` (never via
+            // `.related_view(&anchor)`) so unrelated sites are never forced into
+            // a shared WebKitWebProcess and WebKitGTK's PSON isolation stays active.
+            let view = webkit2gtk::WebView::builder()
+                .web_context(&context)
+                .user_content_manager(&ucm)
+                .build();
+            register_pooled_view(private_id, None, &view);
             // Preserve W3C default white document canvas on content WebViews (never override to
             // dark theme, which breaks sites like Pinterest that rely on default white canvas).
             // Only re-sync shell viewport if a concurrent WM configure actually changed dimensions.
@@ -11199,7 +11844,13 @@ fn create_content_with_session(
                     let viewport_changed = handle
                         .state::<ShellState>()
                         .snapshot_for(&win)
-                        .is_none_or(|snap| snap.viewport != measured);
+                        .is_none_or(|snap| {
+                            snap.viewport
+                                != platform::webview::scale_viewport(
+                                    measured,
+                                    1.0 / snap.preferences.ui_scale(),
+                                )
+                        });
                     if viewport_changed {
                         update_shell_viewport(&handle, &win, measured);
                     }
@@ -11211,7 +11862,7 @@ fn create_content_with_session(
                 .map(|snap| snap.tab_bounds(id))
                 .unwrap_or(bounds);
             // Configure settings, policies, signals, and URL-aware UA BEFORE the first request fires.
-            place_native_content_view(&win, id, &view, fresh_bounds)?;
+            place_native_content_view(&handle, &win, id, &view, fresh_bounds)?;
             attach_webkit_content_signals_on_view(&handle, &win, &view, id, true);
             sync_webview_user_agent_for_url(&view, url.as_str());
             apply_tab_mute(&handle, &win, id, Some(url.as_str()));
@@ -11272,8 +11923,7 @@ fn create_content_with_session(
         let mut builder = WebviewBuilder::new(content_label(id), WebviewUrl::External(initial_url))
             .data_directory(profile.to_path_buf())
             .incognito(private_mode)
-            .devtools(true)
-            .enable_clipboard_access()
+            .devtools(sandbox::content_devtools_enabled())
             .disable_drag_drop_handler()
             .zoom_hotkeys_enabled(true)
             .focused(false);
@@ -11323,6 +11973,16 @@ fn create_content_with_session(
                         });
                         return false;
                     }
+                    // Block web-origin -> file:// navigation unless explicitly user-initiated
+                    // (initial file URL or already navigating within a local file:// tab).
+                    let permitted_local = initial_file_url.as_ref() == Some(target_url)
+                        || committed
+                            .as_deref()
+                            .is_some_and(|u| u.starts_with("file://"))
+                        || intended
+                            .as_deref()
+                            .is_some_and(|u| u.starts_with("file://"));
+                    return permitted_local && is_allowed_local_file_url(target_url);
                 }
                 if is_allowed_external_app_uri(target_url) {
                     let _ = handoff_external_app_uri(target_url.as_str());
@@ -11340,7 +12000,29 @@ fn create_content_with_session(
                         }
                     });
                 }
-                is_allowed_content_navigation(target_url)
+                let nav_state = app_nav.state::<ShellState>();
+                let current_tab_url = {
+                    let browser = nav_state.browser.lock().expect("shell state lock poisoned");
+                    browser.windows.get(&win_nav).map(|inner| {
+                        if inner.snapshot.active_tab == id {
+                            inner.snapshot.navigation.url.clone()
+                        } else {
+                            inner
+                                .background_navigation
+                                .get(&id)
+                                .map(|n| n.url.clone())
+                                .unwrap_or_default()
+                        }
+                    })
+                };
+                if security::is_web_navigation_to_internal_fixture(
+                    target_url.as_str(),
+                    current_tab_url.as_deref(),
+                    &nav_state.home_url,
+                ) {
+                    return false;
+                }
+                is_allowed_top_level_web_navigation(target_url.as_str())
             })
             .on_page_load(move |webview, payload| {
                 let page_url = payload.url().clone();
@@ -11349,6 +12031,7 @@ fn create_content_with_session(
                 let win_l = win_load.clone();
                 match payload.event() {
                     PageLoadEvent::Started => {
+                        tab_preview::invalidate_if_url_changed(id, &url_str);
                         let url_copy = url_str.clone();
                         tauri::async_runtime::spawn(async move {
                             clear_pending_permission_prompts_for_tab(&app_h, &win_l, id);
@@ -11400,7 +12083,7 @@ fn create_content_with_session(
                                 nav.security = classify_url_security(&url_copy);
                                 nav.error_summary = None;
                             });
-                            #[cfg(target_os = "windows")]
+                            #[cfg(any(target_os = "windows", target_os = "macos"))]
                             {
                                 let is_hidden = {
                                     let state = app_h.state::<ShellState>();
@@ -11415,7 +12098,44 @@ fn create_content_with_session(
                                     })
                                 };
                                 if is_hidden {
+                                    #[cfg(target_os = "windows")]
                                     schedule_windows_tab_idle_trim(&app_h, &win_l, id);
+                                } else if matches!(page_url.scheme(), "http" | "https") {
+                                    let app_thumb = app_h.clone();
+                                    let win_thumb = win_l.clone();
+                                    let url_thumb = url_copy.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(650)).await;
+                                        let still_ready = {
+                                            let state = app_thumb.state::<ShellState>();
+                                            let browser = state
+                                                .browser
+                                                .lock()
+                                                .expect("shell state lock poisoned");
+                                            browser.windows.get(&win_thumb).is_some_and(|inner| {
+                                                let visible = inner.snapshot.active_tab == id
+                                                    || inner
+                                                        .snapshot
+                                                        .visible_split()
+                                                        .is_some_and(|pair| pair.contains(id));
+                                                visible
+                                                    && inner.snapshot.preferences.tab_hover_previews
+                                                    && inner.snapshot.tabs.iter().any(|t| {
+                                                        t.id == id
+                                                            && !t.is_loading
+                                                            && t.url == url_thumb
+                                                    })
+                                            })
+                                        };
+                                        if still_ready
+                                            && let Some(view) =
+                                                app_thumb.get_webview(&content_label(id))
+                                        {
+                                            platform::webview::capture_tab_thumbnail_async(
+                                                &view, id, url_thumb, None,
+                                            );
+                                        }
+                                    });
                                 }
                             }
                             if matches!(page_url.scheme(), "http" | "https") {
@@ -11423,13 +12143,22 @@ fn create_content_with_session(
                                 let page_url_s = page_url.to_string();
                                 let app_fav = app_h.clone();
                                 let win_fav = win_l.clone();
+                                let is_private = app_fav
+                                    .state::<ShellState>()
+                                    .profile_for(&win_fav)
+                                    .ok()
+                                    .flatten()
+                                    .is_some();
                                 static ORIGIN_FAVICON_CACHE: OnceLock<
                                     Mutex<HashMap<String, Option<String>>>,
                                 > = OnceLock::new();
                                 let cache =
                                     ORIGIN_FAVICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-                                let cached =
-                                    cache.lock().ok().and_then(|map| map.get(&origin).cloned());
+                                let cached = if is_private {
+                                    None
+                                } else {
+                                    cache.lock().ok().and_then(|map| map.get(&origin).cloned())
+                                };
                                 if let Some(hit) = cached {
                                     if let Some(data_url) = hit {
                                         update_tab_favicon(&app_fav, &win_fav, id, Some(data_url));
@@ -11440,8 +12169,9 @@ fn create_content_with_session(
                                             &origin,
                                             &page_url_s,
                                             &[],
+                                            !is_private,
                                         );
-                                        if let Ok(mut map) = cache.lock() {
+                                        if !is_private && let Ok(mut map) = cache.lock() {
                                             if map.len() >= 256 {
                                                 map.clear();
                                             }
@@ -11479,8 +12209,32 @@ fn create_content_with_session(
                     let _ = handoff_external_app_uri(target_url.as_str());
                     return NewWindowResponse::Deny;
                 }
-                if !is_blank && !is_allowed_content_navigation(&target_url) {
+                if !is_blank && !is_allowed_popup_url(raw_url) {
                     return NewWindowResponse::Deny;
+                }
+                {
+                    let state = app_new_win.state::<ShellState>();
+                    let cur_opener = {
+                        let browser = state.browser.lock().expect("shell state lock poisoned");
+                        browser.windows.get(&win_new_win).map(|inner| {
+                            if inner.snapshot.active_tab == id {
+                                inner.snapshot.navigation.url.clone()
+                            } else {
+                                inner
+                                    .background_navigation
+                                    .get(&id)
+                                    .map(|n| n.url.clone())
+                                    .unwrap_or_default()
+                            }
+                        })
+                    };
+                    if security::is_web_navigation_to_internal_fixture(
+                        raw_url,
+                        cur_opener.as_deref(),
+                        &state.home_url,
+                    ) {
+                        return NewWindowResponse::Deny;
+                    }
                 }
                 let (opener_url, opener_host, shields_enabled, popups_perm, parent_w, parent_h) = {
                     let state = app_new_win.state::<ShellState>();
@@ -11548,6 +12302,14 @@ fn create_content_with_session(
                 };
                 let is_popup_window =
                     is_blank || security::should_open_as_popup_window(raw_url, hints);
+                if is_popup_window && popups_perm != PermissionState::Allow {
+                    let rate_key = opener_host
+                        .clone()
+                        .unwrap_or_else(|| format!("tab-{win_new_win}-{id}"));
+                    if !allow_popup_by_rate_limit(&rate_key) {
+                        return NewWindowResponse::Deny;
+                    }
+                }
                 if is_popup_window && popups_perm == PermissionState::Block {
                     if let Some(host) = opener_host {
                         let state = app_new_win.state::<ShellState>();
@@ -11585,18 +12347,20 @@ fn create_content_with_session(
                     let Ok(profile_id) = state.profile_for(&win_dl) else {
                         return false;
                     };
-                    let raw_name = destination
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            url.path_segments()
-                                .and_then(|mut segs| segs.next_back())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("download")
-                                .to_string()
-                        });
+                    let raw_name = downloads::sanitize_download_filename(
+                        &destination
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                url.path_segments()
+                                    .and_then(|mut segs| segs.next_back())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("download")
+                                    .to_string()
+                            }),
+                    );
                     let base_dir = {
                         let browser = state.browser.lock().expect("shell state lock poisoned");
                         browser
@@ -11671,6 +12435,13 @@ fn create_content_with_session(
                         let app_h = app_dl.clone();
                         let win_l = win_dl.clone();
                         let final_path = path.unwrap_or(tracked_path);
+                        if success && final_path.is_file() {
+                            downloads::apply_download_os_safety_markers(
+                                &final_path,
+                                Some(&url_str),
+                                None,
+                            );
+                        }
                         tauri::async_runtime::spawn(async move {
                             let st = app_h.state::<ShellState>();
                             if let Ok(profile_id) = st.profile_for(&win_l) {
@@ -11990,7 +12761,7 @@ fn persist_regular_window_session(state: &ShellState, win: &str) {
             while let Some((next_store, next_path)) =
                 slot.lock().expect("session save slot lock poisoned").take()
             {
-                let _ = next_store.save_to_path(&next_path);
+                let _ = save_private_store(&next_path, |p| next_store.save_to_path(p));
             }
         });
     }
@@ -12014,7 +12785,7 @@ fn persist_session_if_enabled(state: &ShellState) {
         }
         browser.workspace_store.clone()
     };
-    let _ = store.save_to_path(&state.session_path);
+    let _ = save_private_store(&state.session_path, |p| store.save_to_path(p));
 }
 
 #[cfg(target_os = "linux")]
@@ -12055,7 +12826,7 @@ fn schedule_tab_selection_save(app: &AppHandle) {
             };
             if let Some((store, path)) = snapshot_to_save {
                 std::thread::spawn(move || {
-                    let _ = store.save_to_path(&path);
+                    let _ = save_private_store(&path, |p| store.save_to_path(p));
                 });
             }
         });
@@ -12095,7 +12866,7 @@ fn schedule_history_save(app: &AppHandle) {
             let browser = state.browser.lock().expect("shell state lock poisoned");
             browser.history.clone()
         };
-        let _ = snapshot.save_to_path(&state.history_path);
+        let _ = save_private_store(&state.history_path, |p| snapshot.save_to_path(p));
     });
 }
 
@@ -12115,7 +12886,7 @@ fn schedule_quick_sites_save(app: &AppHandle) {
             let browser = state.browser.lock().expect("shell state lock poisoned");
             browser.quick_sites_store.clone()
         };
-        let _ = snapshot.save_to_path(&state.quick_sites_path);
+        let _ = save_private_store(&state.quick_sites_path, |p| snapshot.save_to_path(p));
     });
 }
 
@@ -12259,6 +13030,7 @@ fn sleep_inactive_tabs(app: &AppHandle, state: &ShellState) {
         }
 
         for (id, _) in &candidates {
+            tab_preview::linux::forget_tab_memory(*id);
             if let Some(view) = app.get_webview(&content_label(*id)) {
                 backdrop::detach(app, &win, *id);
                 remove_linux_content_tab(app, &win, *id, false);
@@ -12416,8 +13188,8 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
             let browser = state.browser.lock().expect("shell state lock poisoned");
             (browser.preferences.clone(), browser.shields.clone())
         };
-        let _ = prefs.save_to_path(&state.preferences_path);
-        let _ = shields.save_to_path(&state.shields_path);
+        let _ = save_private_store(&state.preferences_path, |p| prefs.save_to_path(p));
+        let _ = save_private_store(&state.shields_path, |p| shields.save_to_path(p));
     }
     let (tab_ids, open_inspector_tab, ended_session, remaining_windows) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
@@ -12454,6 +13226,9 @@ fn cleanup_closed_window(app: &AppHandle, state: &ShellState, win: &str) {
     }
 
     for id in tab_ids {
+        tab_preview::remove_tab(id);
+        #[cfg(target_os = "linux")]
+        tab_preview::linux::forget_tab_memory(id);
         let label = content_label(id);
         #[cfg(not(target_os = "windows"))]
         if let Some(view) = app.get_webview(&label) {
@@ -12527,6 +13302,7 @@ fn attach_browser_window_chrome(
         let mut builder = WebviewBuilder::new(&topbar_label, WebviewUrl::App("index.html".into()))
             .data_directory(profile_dir)
             .transparent(true)
+            .devtools(sandbox::shell_devtools_enabled())
             .enable_clipboard_access()
             .zoom_hotkeys_enabled(false)
             .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)));
@@ -12539,35 +13315,31 @@ fn attach_browser_window_chrome(
     #[cfg(target_os = "linux")]
     let topbar_builder = WebviewBuilder::new(&topbar_label, WebviewUrl::App("index.html".into()))
         .transparent(true)
+        .devtools(sandbox::shell_devtools_enabled())
         .enable_clipboard_access()
         .disable_drag_drop_handler()
         .on_navigation(|url| is_allowed_shell_navigation(url, cfg!(debug_assertions)));
 
     #[cfg(not(target_os = "linux"))]
-    let initial_chrome_scale = resolve_windows_chrome_scale(window);
+    let platform_scale = resolve_windows_chrome_scale(window);
     #[cfg(target_os = "linux")]
-    let initial_chrome_scale = 1.0;
-
-    let chrome_surface = {
+    let platform_scale = 1.0;
+    let (initial_chrome_scale, chrome_surface) = {
         let state = app.state::<ShellState>();
-        let raw = state
-            .snapshot_for(win)
-            .map(|s| chrome_surface_bounds(&s))
-            .unwrap_or(LogicalRect {
-                x: 0.0,
-                y: 0.0,
-                width: initial_viewport.width,
-                height: initial_viewport.height,
-            });
-        #[cfg(not(target_os = "linux"))]
-        {
-            platform::webview::scale_rect_for_window(raw, initial_chrome_scale)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = initial_chrome_scale;
-            raw
-        }
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let inner = browser
+            .windows
+            .get_mut(win)
+            .ok_or("window is unavailable")?;
+        let scale = platform_scale * inner.snapshot.preferences.ui_scale();
+        inner.chrome_scale = scale;
+        inner.snapshot.viewport = platform::webview::scale_viewport(initial_viewport, 1.0 / scale);
+        let (snapshot, _) = recompute_window_in_browser(&mut browser, win, &state.home_url)
+            .ok_or("window is unavailable")?;
+        (
+            scale,
+            platform::webview::scale_rect_for_window(chrome_surface_bounds(&snapshot), scale),
+        )
     };
 
     let topbar = window
@@ -12578,7 +13350,7 @@ fn attach_browser_window_chrome(
         )
         .map_err(|err| format!("failed to attach shell webview `{topbar_label}`: {err}"))?;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "linux"))]
     {
         if (initial_chrome_scale - 1.0).abs() > 0.0001 {
             let _ = topbar.set_zoom(initial_chrome_scale);
@@ -12592,7 +13364,7 @@ fn attach_browser_window_chrome(
         let topbar_target = topbar_label.clone();
         let should_accept_drop_at = move |position: tauri::PhysicalPosition<f64>| -> bool {
             let state = app_drop.state::<ShellState>();
-            let (snapshot, suggestions_open, chrome_scale) = {
+            let (snapshot, suggestions_open, hover_preview_open, chrome_scale) = {
                 let browser = state.browser.lock().expect("shell state lock poisoned");
                 let Some(inner) = browser.windows.get(&win_drop) else {
                     return true;
@@ -12600,6 +13372,7 @@ fn attach_browser_window_chrome(
                 (
                     inner.snapshot.clone(),
                     inner.suggestions_open,
+                    inner.hover_preview_open,
                     inner.chrome_scale,
                 )
             };
@@ -12616,6 +13389,7 @@ fn attach_browser_window_chrome(
             let chrome_bounds = platform::webview::non_linux_chrome_bounds(
                 &snapshot,
                 suggestions_open,
+                hover_preview_open,
                 cfg!(target_os = "windows"),
             );
             let denom = window_scale * safe_chrome_scale;
@@ -12806,9 +13580,10 @@ fn attach_browser_window_chrome(
                         browser.quick_sites_store.clone(),
                     )
                 };
-                let _ = shields.save_to_path(&state.shields_path);
-                let _ = history.save_to_path(&state.history_path);
-                let _ = quick_sites.save_to_path(&state.quick_sites_path);
+                let _ = save_private_store(&state.shields_path, |p| shields.save_to_path(p));
+                let _ = save_private_store(&state.history_path, |p| history.save_to_path(p));
+                let _ =
+                    save_private_store(&state.quick_sites_path, |p| quick_sites.save_to_path(p));
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -12844,7 +13619,11 @@ fn attach_browser_window_chrome(
                 }
                 resume_non_linux_visibility(&app_handle_for_events);
                 let scale = window_for_events.scale_factor().unwrap_or(1.0);
-                let chrome_scale = resolve_windows_chrome_scale(&window_for_events);
+                let ui_scale = app_handle_for_events
+                    .state::<ShellState>()
+                    .snapshot_for(&win_for_events)
+                    .map_or(1.0, |s| s.preferences.ui_scale());
+                let chrome_scale = resolve_windows_chrome_scale(&window_for_events) * ui_scale;
                 let changed_scale = {
                     let state = app_handle_for_events.state::<ShellState>();
                     let mut browser = state.browser.lock().expect("shell state lock poisoned");
@@ -12878,7 +13657,7 @@ fn attach_browser_window_chrome(
                 new_inner_size,
                 ..
             } => {
-                let chrome_scale = {
+                let platform_scale = {
                     #[cfg(target_os = "windows")]
                     {
                         let monitor = window_for_events
@@ -12900,6 +13679,11 @@ fn attach_browser_window_chrome(
                         1.0
                     }
                 };
+                let chrome_scale = platform_scale
+                    * app_handle_for_events
+                        .state::<ShellState>()
+                        .snapshot_for(&win_for_events)
+                        .map_or(1.0, |s| s.preferences.ui_scale());
                 {
                     let state = app_handle_for_events.state::<ShellState>();
                     let mut browser = state.browser.lock().expect("shell state lock poisoned");
@@ -12935,15 +13719,12 @@ fn attach_browser_window_chrome(
     });
 
     if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
-        #[cfg(not(target_os = "linux"))]
         let metrics = platform::webview::effective_shell_viewport(
             size.width,
             size.height,
             scale,
             initial_chrome_scale,
         );
-        #[cfg(target_os = "linux")]
-        let metrics = physical_to_logical(size.width, size.height, scale);
         let state = app.state::<ShellState>();
         let snapshot = {
             let mut browser = state.browser.lock().expect("shell state lock poisoned");
@@ -13298,6 +14079,8 @@ fn open_browser_window(
             background_navigation: HashMap::new(),
             chrome_rects: Vec::new(),
             suggestions_open: false,
+            hover_preview_open: false,
+            hover_preview_tracking: None,
             sync_with_workspace: false,
             wallpaper_state,
             qr_dialog_requested: None,
@@ -13664,6 +14447,8 @@ fn activate_tab_with_emit(
             inner.tab_last_active.insert(id, now);
             inner.snapshot.active_tab = id;
             inner.suggestions_open = false;
+            inner.hover_preview_open = false;
+            inner.hover_preview_tracking = None;
             if inner
                 .qr_dialog_requested
                 .as_ref()
@@ -13705,16 +14490,40 @@ fn activate_tab_with_emit(
         detach_linux_inspector(app, win, detach_tab_id);
     }
 
+    let previous_capture_url: Option<String> = snapshot
+        .tabs
+        .iter()
+        .find(|tab| {
+            snapshot.preferences.tab_hover_previews
+                && tab.id == previous
+                && tab.page_kind == "web"
+                && !tab.is_unloaded
+        })
+        .map(|tab| tab.url.clone())
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"));
+
     #[cfg(target_os = "linux")]
     {
+        if let Some(prev_url) = previous_capture_url {
+            let previous_win = win.to_string();
+            run_on_gtk_main_now(app, move || {
+                CONTENT_LAYERS.with(|layers| {
+                    if let Some(wv) = layers
+                        .borrow()
+                        .get(&previous_win)
+                        .and_then(|layer| layer.content_views.get(&previous))
+                    {
+                        tab_preview::linux::capture_webview_thumbnail(wv, previous, prev_url, None);
+                    }
+                });
+            });
+        }
         // Switch the visible content view FIRST (inline when on the GTK main thread) and skip
         // redundant topbar `set_bounds` / Cairo input-region / backdrop updates when unchanged,
         // so the topbar tab highlight and WebKit content switch together in a single frame.
         sync_linux_content_views(app, win, &snapshot, true);
         if plan.chrome_bounds_changed {
-            let chrome_surface = chrome_surface_bounds(&snapshot);
-            let topbar_label = topbar_label_for_window(win);
-            let _ = apply_webview_bounds(app, &topbar_label, chrome_surface);
+            apply_chrome_bounds(app, win, &snapshot);
         }
         if plan.input_region_changed {
             sync_chrome_input_from_state(app, win);
@@ -13781,6 +14590,14 @@ fn activate_tab_with_emit(
 
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(prev_url) = previous_capture_url
+            && let Some(prev_view) = app.get_webview(&content_label(previous))
+        {
+            platform::webview::capture_tab_thumbnail_async(&prev_view, previous, prev_url, None);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = previous_capture_url;
         if was_finding && let Some(prev_view) = app.get_webview(&content_label(previous)) {
             let _ = prev_view.eval(platform::webview::build_find_in_page_js("close", None));
         }
@@ -13987,6 +14804,9 @@ fn close_tab_internal(
     }
 
     clear_pending_permission_prompts_for_tab(app, win, id);
+    tab_preview::remove_tab(id);
+    #[cfg(target_os = "linux")]
+    tab_preview::linux::forget_tab_memory(id);
 
     let close_label = content_label(id);
     if let Some(view) = app.get_webview(&close_label) {
@@ -14620,6 +15440,9 @@ fn replace_all_tabs_with_session(
     };
 
     for old_id in old_tab_ids {
+        tab_preview::remove_tab(old_id);
+        #[cfg(target_os = "linux")]
+        tab_preview::linux::forget_tab_memory(old_id);
         let old_label = content_label(old_id);
         if let Some(view) = app.get_webview(&old_label) {
             #[cfg(target_os = "linux")]
@@ -14935,9 +15758,12 @@ fn open_url_in_window_tab(
                 }
             }
         }
-        existing
-            .navigate(parsed.clone())
-            .map_err(|err| format!("failed to navigate tab: {err}"))?;
+        existing.navigate(parsed.clone()).map_err(|err| {
+            format!(
+                "failed to navigate tab: {}",
+                diagnostics::redact_diagnostic_text(&err.to_string())
+            )
+        })?;
         sync_content_host(app, win, true, viewport);
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -15022,9 +15848,9 @@ fn remove_quick_site(
     state.require_regular(&win)?;
     let snapshot = sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
         if browser.quick_sites_store.remove_origin(&origin) {
-            let _ = browser
-                .quick_sites_store
-                .save_to_path(&state.quick_sites_path);
+            let _ = save_private_store(&state.quick_sites_path, |p| {
+                browser.quick_sites_store.save_to_path(p)
+            });
         }
     })
     .ok_or("window is unavailable")?;
@@ -15857,8 +16683,14 @@ async fn save_page_as(
                     .map_err(|_| "Current page path is unavailable.".to_string())?;
                 fs::read(&local_path).map_err(|err| format!("failed to read local page: {err}"))?
             } else if is_http_or_https_url(&page_url) {
-                platform::http_get_bytes(page_url.as_str(), 25 * 1024 * 1024, 15)
-                    .map_err(|err| format!("failed to download page HTML: {err}"))?
+                platform::http_get_bytes(page_url.as_str(), 25 * 1024 * 1024, 15).map_err(
+                    |err| {
+                        format!(
+                            "failed to download page HTML: {}",
+                            diagnostics::redact_diagnostic_text(&err)
+                        )
+                    },
+                )?
             } else {
                 return Err("This page scheme cannot be saved directly.".to_string());
             };
@@ -16013,10 +16845,14 @@ fn create_webapp_shortcut(
     }
 }
 
+// Keep the named IPC fields stable. Tauri injects the remaining three arguments.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn set_chrome_input_region(
     rects: Vec<LogicalRect>,
     suggestions_open: Option<bool>,
+    hover_preview_open: Option<bool>,
+    hover_preview_tracking: Option<HoverPreviewTracking>,
     tab_ui: Option<TabUi>,
     tab_drop_slots: Option<Vec<TabDropSlot>>,
     webview: Webview,
@@ -16036,6 +16872,7 @@ fn set_chrome_input_region(
         let prev = chrome_surface_bounds(&inner.snapshot);
         let prev_tab_ui = inner.snapshot.tab_ui;
         let prev_suggestions_open = inner.suggestions_open;
+        let prev_hover_preview_open = inner.hover_preview_open;
         inner.chrome_rects = rects;
         if let Some(mut slots) = tab_drop_slots {
             slots.truncate(128);
@@ -16049,11 +16886,23 @@ fn set_chrome_input_region(
         if let Some(open) = suggestions_open {
             inner.suggestions_open = open;
         }
+        if let Some(open) = hover_preview_open {
+            inner.hover_preview_open = open;
+        }
+        inner.hover_preview_tracking = hover_preview_tracking;
         let next = chrome_surface_bounds(&inner.snapshot);
         let layer_changed = prev != next
             || prev_tab_ui != inner.snapshot.tab_ui
-            || prev_suggestions_open != inner.suggestions_open;
-        ((prev != next).then_some(next), opening, layer_changed)
+            || prev_suggestions_open != inner.suggestions_open
+            || prev_hover_preview_open != inner.hover_preview_open;
+        (
+            (prev != next).then_some(platform::webview::scale_rect_for_window(
+                next,
+                inner.chrome_scale,
+            )),
+            opening,
+            layer_changed,
+        )
     };
     #[cfg(target_os = "linux")]
     {
@@ -16085,12 +16934,16 @@ pub(crate) fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
         return;
     };
     let state = app.state::<ShellState>();
-    let (snapshot, mut rects) = {
+    let (snapshot, mut rects, chrome_scale) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let Some(inner) = browser.windows.get(win) else {
             return;
         };
-        (inner.snapshot.clone(), inner.chrome_rects.clone())
+        (
+            inner.snapshot.clone(),
+            inner.chrome_rects.clone(),
+            inner.chrome_scale,
+        )
     };
     let viewport = snapshot.viewport;
     let page_top = snapshot.content_rect.y;
@@ -16189,7 +17042,16 @@ pub(crate) fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
             rects.push(controls);
         }
     }
-    let _ = set_native_chrome_input(&topbar, viewport, page_top, Some(rects));
+    let rects = rects
+        .into_iter()
+        .map(|rect| platform::webview::scale_rect_for_window(rect, chrome_scale))
+        .collect();
+    let _ = set_native_chrome_input(
+        &topbar,
+        platform::webview::scale_viewport(viewport, chrome_scale),
+        page_top * chrome_scale,
+        Some(rects),
+    );
 }
 
 fn set_native_chrome_input(
@@ -16319,7 +17181,10 @@ fn toggle_fullscreen_for_window(
         window.set_fullscreen(next_fs).map_err(|e| e.to_string())?;
         let updated_viewport = window.inner_size().ok().map(|size| {
             let scale = window.scale_factor().unwrap_or(1.0);
-            let chrome_scale = resolve_windows_chrome_scale(&window);
+            let chrome_scale = resolve_windows_chrome_scale(&window)
+                * state
+                    .snapshot_for(win)
+                    .map_or(1.0, |s| s.preferences.ui_scale());
             platform::webview::effective_shell_viewport(
                 size.width,
                 size.height,
@@ -17105,9 +17970,7 @@ fn sidebar_transition_finished(
     if changed {
         #[cfg(target_os = "linux")]
         {
-            let chrome_surface = chrome_surface_bounds(&snapshot);
-            let topbar_label = topbar_label_for_window(&win);
-            let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
+            apply_chrome_bounds(&app, &win, &snapshot);
             sync_chrome_input_from_state(&app, &win);
             backdrop::notify_state_changed(&app, &win);
         }
@@ -17145,9 +18008,7 @@ fn popup_transition_finished(
     if changed {
         #[cfg(target_os = "linux")]
         {
-            let chrome_surface = chrome_surface_bounds(&snapshot);
-            let topbar_label = topbar_label_for_window(&win);
-            let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
+            apply_chrome_bounds(&app, &win, &snapshot);
             sync_chrome_input_from_state(&app, &win);
             backdrop::notify_state_changed(&app, &win);
         }
@@ -17185,9 +18046,7 @@ fn tools_transition_finished(
     if changed {
         #[cfg(target_os = "linux")]
         {
-            let chrome_surface = chrome_surface_bounds(&snapshot);
-            let topbar_label = topbar_label_for_window(&win);
-            let _ = apply_webview_bounds(&app, &topbar_label, chrome_surface);
+            apply_chrome_bounds(&app, &win, &snapshot);
             sync_chrome_input_from_state(&app, &win);
             backdrop::notify_state_changed(&app, &win);
         }
@@ -17243,6 +18102,11 @@ async fn navigate_address(
     app: AppHandle,
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window_from_app(&webview, &app)?;
+    ipc_validation::validate_ipc_text_bound(
+        &input,
+        ipc_validation::MAX_ADDRESS_INPUT_BYTES,
+        "address input",
+    )?;
     run_webview_command(app, move |app| {
         let state = app.state::<ShellState>();
         let (provider, active_id, bounds, viewport, is_existing_navigated) = {
@@ -17278,9 +18142,12 @@ async fn navigate_address(
             let existing = app
                 .get_webview(&content_label(active_id))
                 .ok_or("tab is unavailable")?;
-            existing
-                .navigate(target_url.clone())
-                .map_err(|err| format!("failed to navigate content webview: {err}"))?;
+            existing.navigate(target_url.clone()).map_err(|err| {
+                format!(
+                    "failed to navigate content webview: {}",
+                    diagnostics::redact_diagnostic_text(&err.to_string())
+                )
+            })?;
             sync_content_host(app, &win, true, viewport);
             existing.show().map_err(|err| err.to_string())?;
             let _ = existing.set_focus();
@@ -17364,6 +18231,11 @@ fn query_address_suggestions(
     state: State<'_, ShellState>,
 ) -> Result<AddressSuggestionsResponse, String> {
     let win = trusted_caller_window(&webview, &state)?;
+    ipc_validation::validate_ipc_text_bound(
+        &query,
+        ipc_validation::MAX_SUGGESTION_QUERY_BYTES,
+        "address suggestion query",
+    )?;
 
     let now_instant = Instant::now();
     let now_ms = now_epoch_ms();
@@ -17842,19 +18714,32 @@ fn reload_window_tab(
                         if let Err(err) = view.reload() {
                             if let Some(url) = fallback_url {
                                 view.navigate(url).map_err(|nav_err| {
-                                    format!("failed to reload tab: {nav_err}")
+                                    format!(
+                                        "failed to reload tab: {}",
+                                        diagnostics::redact_diagnostic_text(&nav_err.to_string())
+                                    )
                                 })?;
                             } else {
-                                return Err(format!("failed to reload tab: {err}"));
+                                return Err(format!(
+                                    "failed to reload tab: {}",
+                                    diagnostics::redact_diagnostic_text(&err.to_string())
+                                ));
                             }
                         }
                     }
                 } else if let Err(err) = view.reload() {
                     if let Some(url) = fallback_url {
-                        view.navigate(url)
-                            .map_err(|nav_err| format!("failed to reload tab: {nav_err}"))?;
+                        view.navigate(url).map_err(|nav_err| {
+                            format!(
+                                "failed to reload tab: {}",
+                                diagnostics::redact_diagnostic_text(&nav_err.to_string())
+                            )
+                        })?;
                     } else {
-                        return Err(format!("failed to reload tab: {err}"));
+                        return Err(format!(
+                            "failed to reload tab: {}",
+                            diagnostics::redact_diagnostic_text(&err.to_string())
+                        ));
                     }
                 }
             }
@@ -18020,10 +18905,21 @@ fn open_uri_with_os_app(uri: &str) -> Result<(), String> {
     platform::open_uri_with_os(uri)
 }
 
+/// Sliding-window popup rate limiter (max 3 popups per 10 seconds per opener origin/tab).
+fn allow_popup_by_rate_limit(opener_key: &str) -> bool {
+    static POPUP_LIMITER: OnceLock<Mutex<SlidingWindowRateLimiter>> = OnceLock::new();
+    let mut limiter = POPUP_LIMITER
+        .get_or_init(|| Mutex::new(SlidingWindowRateLimiter::new(3, Duration::from_secs(10))))
+        .lock()
+        .expect("popup rate limiter lock poisoned");
+    limiter.allow_at(opener_key, Instant::now())
+}
+
 /// Hands off an external desktop/app protocol URI to the OS while deduplicating rapid
-/// back-to-back attempts (e.g. an auth page firing both `window.location` and an `<iframe>`).
+/// back-to-back attempts and rate-limiting bursts so hostile pages cannot spam OS handlers.
 fn handoff_external_app_uri(uri: &str) -> bool {
     static RECENT_HANDOFFS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    static HANDOFF_LIMITER: OnceLock<Mutex<SlidingWindowRateLimiter>> = OnceLock::new();
     let now = Instant::now();
     {
         let mut recent = RECENT_HANDOFFS
@@ -18035,6 +18931,15 @@ fn handoff_external_app_uri(uri: &str) -> bool {
             return false;
         }
         recent.insert(uri.to_string(), now);
+    }
+    {
+        let mut limiter = HANDOFF_LIMITER
+            .get_or_init(|| Mutex::new(SlidingWindowRateLimiter::new(3, Duration::from_secs(10))))
+            .lock()
+            .expect("external URI limiter lock poisoned");
+        if !limiter.allow_at("external-uri", now) {
+            return false;
+        }
     }
     open_uri_with_os_app(uri).is_ok()
 }
@@ -18748,7 +19653,7 @@ fn remove_history_entry(
     state.require_regular(&win)?;
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
         if browser.history.remove_entry(id) {
-            let _ = browser.history.save_to_path(&state.history_path);
+            let _ = save_private_store(&state.history_path, |p| browser.history.save_to_path(p));
         }
     })
     .ok_or_else(|| "window is unavailable".to_string())
@@ -18764,7 +19669,7 @@ fn clear_history(
     state.require_regular(&win)?;
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
         if browser.history.clear_all() {
-            let _ = browser.history.save_to_path(&state.history_path);
+            let _ = save_private_store(&state.history_path, |p| browser.history.save_to_path(p));
         }
     })
     .ok_or_else(|| "window is unavailable".to_string())
@@ -18793,7 +19698,9 @@ fn update_preferences(
     let (next_appearance, restore_session, next_prefs) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser.preferences.apply_update(update)?;
-        browser.preferences.save_to_path(&state.preferences_path)?;
+        save_private_store(&state.preferences_path, |p| {
+            browser.preferences.save_to_path(p)
+        })?;
         (
             browser.preferences.appearance,
             browser.preferences.startup == StartupPreference::RestoreSession,
@@ -18870,13 +19777,15 @@ pub(crate) fn persist_state_before_exit(app: &AppHandle) {
         win.close_confirmed = true;
         win.pending_close_prompt = None;
     }
-    let _ = browser.shields.save_to_path(&state.shields_path);
-    let _ = browser.history.save_to_path(&state.history_path);
-    let _ = browser.downloads.save_to_path(&state.downloads_path);
-    let _ = browser
-        .quick_sites_store
-        .save_to_path(&state.quick_sites_path);
-    let _ = browser.preferences.save_to_path(&state.preferences_path);
+    let _ = save_private_store(&state.shields_path, |p| browser.shields.save_to_path(p));
+    let _ = save_private_store(&state.history_path, |p| browser.history.save_to_path(p));
+    let _ = save_private_store(&state.downloads_path, |p| browser.downloads.save_to_path(p));
+    let _ = save_private_store(&state.quick_sites_path, |p| {
+        browser.quick_sites_store.save_to_path(p)
+    });
+    let _ = save_private_store(&state.preferences_path, |p| {
+        browser.preferences.save_to_path(p)
+    });
 }
 
 fn flush_all_state_and_schedule_restart(app: &AppHandle, state: &ShellState) {
@@ -18889,15 +19798,15 @@ fn flush_all_state_and_schedule_restart(app: &AppHandle, state: &ShellState) {
             win.close_confirmed = true;
             win.pending_close_prompt = None;
         }
-        let _ = browser.shields.save_to_path(&state.shields_path);
-        let _ = browser.history.save_to_path(&state.history_path);
-        let _ = browser.downloads.save_to_path(&state.downloads_path);
-        let _ = browser
-            .quick_sites_store
-            .save_to_path(&state.quick_sites_path);
-        let _ = browser
-            .pinned_projects
-            .save_to_path(&state.pinned_projects_path);
+        let _ = save_private_store(&state.shields_path, |p| browser.shields.save_to_path(p));
+        let _ = save_private_store(&state.history_path, |p| browser.history.save_to_path(p));
+        let _ = save_private_store(&state.downloads_path, |p| browser.downloads.save_to_path(p));
+        let _ = save_private_store(&state.quick_sites_path, |p| {
+            browser.quick_sites_store.save_to_path(p)
+        });
+        let _ = save_private_store(&state.pinned_projects_path, |p| {
+            browser.pinned_projects.save_to_path(p)
+        });
     }
     #[cfg(target_os = "linux")]
     {
@@ -18960,7 +19869,9 @@ fn save_browser_layout_and_restart(
         } else {
             browser.preferences.browser_layout = target_layout;
         }
-        if let Err(err) = browser.preferences.save_to_path(&state.preferences_path) {
+        if let Err(err) = save_private_store(&state.preferences_path, |p| {
+            browser.preferences.save_to_path(p)
+        }) {
             browser.preferences = previous_prefs;
             browser.restart_in_progress = false;
             return Err(format!("Failed to save layout preference: {err}"));
@@ -18993,7 +19904,9 @@ fn reset_preferences_to_defaults(
         browser.preferences.setup_guide_seen = previous_prefs.setup_guide_seen;
         browser.preferences.default_browser_prompt_dismissed =
             previous_prefs.default_browser_prompt_dismissed;
-        if let Err(err) = browser.preferences.save_to_path(&state.preferences_path) {
+        if let Err(err) = save_private_store(&state.preferences_path, |p| {
+            browser.preferences.save_to_path(p)
+        }) {
             browser.preferences = previous_prefs;
             return Err(err);
         }
@@ -19140,6 +20053,299 @@ async fn get_task_manager_snapshot(
     })
     .await
     .map_err(|err| format!("task manager command failed: {err}"))?
+}
+
+#[tauri::command]
+async fn get_tab_hover_preview(
+    tab_id: u64,
+    include_thumbnail: Option<bool>,
+    include_memory: Option<bool>,
+    webview: Webview,
+    app: AppHandle,
+) -> Result<tab_preview::TabHoverPreviewData, String> {
+    let win = trusted_caller_window_from_app(&webview, &app)?;
+    let want_thumbnail = include_thumbnail.unwrap_or(true);
+    let want_memory = include_memory.unwrap_or(true);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ShellState>();
+        let tab_meta = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            let live_web_tabs: usize = browser
+                .windows
+                .values()
+                .flat_map(|inner| inner.snapshot.tabs.iter())
+                .filter(|t| t.page_kind == "web" && !t.is_unloaded)
+                .count();
+            let inner = browser.windows.get(&win);
+            inner.and_then(|win_inner| {
+                let tab = win_inner.snapshot.tabs.iter().find(|t| t.id == tab_id)?;
+                let is_visible = win_inner.snapshot.active_tab == tab_id
+                    || win_inner
+                        .snapshot
+                        .visible_split()
+                        .is_some_and(|pair| pair.contains(tab_id));
+                Some((
+                    tab.url.clone(),
+                    tab.page_kind.clone(),
+                    tab.is_unloaded,
+                    is_visible,
+                    live_web_tabs,
+                ))
+            })
+        };
+
+        let Some((url, page_kind, is_sleeping, is_visible, live_web_tabs)) = tab_meta else {
+            return Ok(tab_preview::TabHoverPreviewData {
+                tab_id,
+                thumbnail_data_url: None,
+                memory_bytes: None,
+                memory_shared_tabs: 0,
+                memory_is_estimated: false,
+                is_sleeping: false,
+                is_playing_audio: false,
+            });
+        };
+
+        // Never wake a sleeping tab on hover: return its last captured preview (if any) cleanly.
+        if is_sleeping {
+            let cached_thumb = if want_thumbnail {
+                tab_preview::get_cached_thumbnail(tab_id, &url).map(|c| c.data_url)
+            } else {
+                None
+            };
+            return Ok(tab_preview::TabHoverPreviewData {
+                tab_id,
+                thumbnail_data_url: cached_thumb,
+                memory_bytes: None,
+                memory_shared_tabs: 0,
+                memory_is_estimated: false,
+                is_sleeping: true,
+                is_playing_audio: false,
+            });
+        }
+
+        // Internal shell pages (New Tab, Settings, Downloads, History, PDF, Extensions) run in
+        // the shared shell process rather than an isolated web renderer.
+        if page_kind != "web" {
+            return Ok(tab_preview::TabHoverPreviewData {
+                tab_id,
+                thumbnail_data_url: None,
+                memory_bytes: None,
+                memory_shared_tabs: 0,
+                memory_is_estimated: false,
+                is_sleeping: false,
+                is_playing_audio: false,
+            });
+        }
+
+        let fresh_thumb = if want_thumbnail {
+            tab_preview::get_fresh_cached_thumbnail(tab_id, &url)
+        } else {
+            None
+        };
+        let fallback_thumb = if want_thumbnail && fresh_thumb.is_none() {
+            tab_preview::get_cached_thumbnail(tab_id, &url).map(|c| c.data_url)
+        } else {
+            None
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            let cached_mem = if want_memory {
+                tab_preview::linux::get_cached_tab_memory(tab_id)
+            } else {
+                None
+            };
+            // Retain the last visible frame for hidden tabs. A hidden WebKit view can have
+            // discarded its backing tiles, so refreshing it could replace a good image with blank pixels.
+            let need_thumb =
+                want_thumbnail && fresh_thumb.is_none() && (is_visible || fallback_thumb.is_none());
+            let need_mem = want_memory && cached_mem.is_none();
+
+            let (audio_tx, audio_rx) = std::sync::mpsc::channel::<bool>();
+            let (mem_tx, mem_rx) = std::sync::mpsc::channel::<Option<(u64, u32)>>();
+            let (thumb_tx, thumb_rx) = std::sync::mpsc::channel::<Option<String>>();
+
+            let win_gtk = win.clone();
+            let url_gtk = url.clone();
+            let dispatch_ok = app
+                .run_on_main_thread(move || {
+                    use webkit2gtk::WebViewExt;
+                    CONTENT_LAYERS.with(|cell| {
+                        let layers = cell.borrow();
+                        let Some(wv) = layers
+                            .get(&win_gtk)
+                            .and_then(|l| l.content_views.get(&tab_id))
+                        else {
+                            let _ = audio_tx.send(false);
+                            if need_mem {
+                                let _ = mem_tx.send(None);
+                            }
+                            if need_thumb {
+                                let _ = thumb_tx.send(None);
+                            }
+                            return;
+                        };
+                        let _ = audio_tx.send(wv.is_playing_audio());
+                        if need_mem {
+                            tab_preview::linux::query_webview_memory(wv, tab_id, mem_tx);
+                        }
+                        if need_thumb {
+                            tab_preview::linux::capture_webview_thumbnail(
+                                wv,
+                                tab_id,
+                                url_gtk,
+                                Some(thumb_tx),
+                            );
+                        }
+                    });
+                })
+                .is_ok();
+
+            let is_playing_audio = if dispatch_ok {
+                audio_rx
+                    .recv_timeout(Duration::from_millis(120))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            let mut memory_is_estimated = false;
+            let mem_result = if !want_memory {
+                None
+            } else if let Some(hit) = cached_mem {
+                Some(hit)
+            } else {
+                let queried = if dispatch_ok {
+                    mem_rx
+                        .recv_timeout(Duration::from_millis(180))
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                queried.or_else(|| {
+                    memory_is_estimated = true;
+                    tab_preview::fallback_estimate_web_tab_memory(live_web_tabs)
+                        .map(|bytes| (bytes, 0))
+                })
+            };
+
+            let thumbnail_data_url = if !want_thumbnail {
+                None
+            } else if fresh_thumb.is_some() {
+                fresh_thumb
+            } else if need_thumb && dispatch_ok {
+                thumb_rx
+                    .recv_timeout(Duration::from_millis(420))
+                    .ok()
+                    .flatten()
+                    .or(fallback_thumb)
+            } else {
+                fallback_thumb
+            };
+
+            let (memory_bytes, memory_shared_tabs) = match mem_result {
+                Some((bytes, shared)) => (Some(bytes), shared),
+                None => (None, 0),
+            };
+
+            Ok(tab_preview::TabHoverPreviewData {
+                tab_id,
+                thumbnail_data_url,
+                memory_bytes,
+                memory_shared_tabs,
+                memory_is_estimated: memory_is_estimated || memory_shared_tabs > 1,
+                is_sleeping: false,
+                is_playing_audio,
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let view = app.get_webview(&content_label(tab_id));
+            let is_playing_audio = view
+                .as_ref()
+                .map(|v| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        platform::webview::windows::is_playing_audio(v)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        platform::webview::macos::is_playing_audio(v)
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = v;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+
+            let mut thumbnail_data_url = fresh_thumb;
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if want_thumbnail
+                && thumbnail_data_url.is_none()
+                && is_visible
+                && let Some(ref v) = view
+            {
+                let (thumb_tx, thumb_rx) = std::sync::mpsc::channel::<Option<String>>();
+                platform::webview::capture_tab_thumbnail_async(
+                    v,
+                    tab_id,
+                    url.clone(),
+                    Some(thumb_tx),
+                );
+                thumbnail_data_url = thumb_rx
+                    .recv_timeout(Duration::from_millis(380))
+                    .ok()
+                    .flatten();
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let _ = is_visible;
+
+            if want_thumbnail && thumbnail_data_url.is_none() {
+                thumbnail_data_url = fallback_thumb;
+            }
+
+            let mut memory_is_estimated = false;
+            let (memory_bytes, memory_shared_tabs) = if !want_memory {
+                (None, 0)
+            } else {
+                #[cfg(target_os = "macos")]
+                let exact_mem = view
+                    .as_ref()
+                    .and_then(platform::webview::macos::web_process_pid)
+                    .and_then(tab_preview::query_pid_memory_bytes)
+                    .map(|bytes| (bytes, 1u32));
+                #[cfg(not(target_os = "macos"))]
+                let exact_mem: Option<(u64, u32)> = None;
+
+                match exact_mem.or_else(|| {
+                    memory_is_estimated = true;
+                    tab_preview::fallback_estimate_web_tab_memory(live_web_tabs)
+                        .map(|bytes| (bytes, 0))
+                }) {
+                    Some((bytes, shared)) => (Some(bytes), shared),
+                    None => (None, 0),
+                }
+            };
+
+            Ok(tab_preview::TabHoverPreviewData {
+                tab_id,
+                thumbnail_data_url,
+                memory_bytes,
+                memory_shared_tabs,
+                memory_is_estimated: memory_is_estimated || memory_shared_tabs > 1,
+                is_sleeping: false,
+                is_playing_audio,
+            })
+        }
+    })
+    .await
+    .map_err(|err| format!("tab hover preview command failed: {err}"))?
 }
 
 #[tauri::command]
@@ -19316,6 +20522,65 @@ fn copy_login_password(
     Ok(())
 }
 
+/// Applies a user response to a pending save-password prompt without clearing the prompt on
+/// vault persistence errors (so the user can retry) and without reporting success when no
+/// pending prompt exists for a save or never-save action.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_save_password_prompt_response(
+    pending_prompt: &mut Option<PendingSavePasswordPrompt>,
+    passwords: &mut PasswordVault,
+    save: bool,
+    never: Option<bool>,
+    username: Option<String>,
+    email: Option<String>,
+    password: Option<String>,
+    site_name: Option<String>,
+    now_ms: u64,
+) -> Result<(), String> {
+    let mark_never = !save && never.unwrap_or(false);
+    let Some(p) = pending_prompt.as_ref() else {
+        if save || mark_never {
+            return Err("No pending save-password prompt".to_string());
+        }
+        return Ok(());
+    };
+
+    if save {
+        let final_user = username
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| p.username.clone());
+        let final_email = email
+            .map(|s| s.trim().to_string())
+            .or_else(|| (!p.email.trim().is_empty()).then(|| p.email.clone()));
+        let final_pass = password
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| p.password.clone());
+        let final_site = site_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!p.site_name.trim().is_empty()).then(|| p.site_name.clone()));
+        let target_url = if p.url.trim().is_empty() {
+            p.origin.clone()
+        } else {
+            p.url.clone()
+        };
+        passwords.upsert(
+            target_url,
+            final_user,
+            final_email,
+            final_site,
+            final_pass,
+            now_ms,
+        )?;
+    } else if mark_never {
+        passwords.mark_never_save(&p.origin)?;
+    }
+
+    *pending_prompt = None;
+    Ok(())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn respond_save_password_prompt(
@@ -19330,46 +20595,29 @@ fn respond_save_password_prompt(
     state: State<'_, ShellState>,
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
-    let prompt = {
+    if save || never.unwrap_or(false) {
+        state.require_regular(&win)?;
+    }
+    let now_ms = now_epoch_ms();
+    {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        browser
-            .windows
+        let BrowserState {
+            windows, passwords, ..
+        } = &mut *browser;
+        let inner = windows
             .get_mut(&win)
-            .and_then(|inner| inner.pending_save_password_prompt.take())
-    };
-    if let Some(p) = prompt {
-        if save {
-            let now_ms = now_epoch_ms();
-            let final_user = username
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(p.username);
-            let final_email = email
-                .map(|s| s.trim().to_string())
-                .or_else(|| (!p.email.trim().is_empty()).then_some(p.email));
-            let final_pass = password.filter(|s| !s.is_empty()).unwrap_or(p.password);
-            let final_site = site_name
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!p.site_name.trim().is_empty()).then_some(p.site_name));
-            let target_url = if p.url.trim().is_empty() {
-                p.origin
-            } else {
-                p.url
-            };
-            let mut browser = state.browser.lock().expect("shell state lock poisoned");
-            browser.passwords.upsert(
-                target_url,
-                final_user,
-                final_email,
-                final_site,
-                final_pass,
-                now_ms,
-            )?;
-        } else if never.unwrap_or(false) {
-            let mut browser = state.browser.lock().expect("shell state lock poisoned");
-            let _ = browser.passwords.mark_never_save(&p.origin);
-        }
+            .ok_or_else(|| "window is unavailable".to_string())?;
+        apply_save_password_prompt_response(
+            &mut inner.pending_save_password_prompt,
+            passwords,
+            save,
+            never,
+            username,
+            email,
+            password,
+            site_name,
+            now_ms,
+        )?;
     }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
@@ -19398,7 +20646,9 @@ fn respond_close_window_prompt(
         }
         if dont_ask_again.unwrap_or(false) && !is_priv {
             browser.preferences.confirm_close_multiple_tabs = false;
-            let _ = browser.preferences.save_to_path(&state.preferences_path);
+            let _ = save_private_store(&state.preferences_path, |p| {
+                browser.preferences.save_to_path(p)
+            });
         }
         (is_priv, confirm)
     };
@@ -19518,8 +20768,12 @@ fn autofill_active_tab(
     #[cfg(not(target_os = "linux"))]
     {
         if let Some(view) = app.get_webview(&content_label(tab_id)) {
-            view.eval(&js)
-                .map_err(|err| format!("failed to autofill active tab: {err}"))?;
+            view.eval(&js).map_err(|err| {
+                format!(
+                    "failed to autofill active tab: {}",
+                    diagnostics::redact_diagnostic_text(&err.to_string())
+                )
+            })?;
             return Ok(true);
         }
         Ok(false)
@@ -19602,7 +20856,12 @@ async fn translate_text(
             })
             .to_string();
             let response_bytes = platform::http_post_json(&endpoint, &body, 1_048_576, 12)
-                .map_err(|err| format!("Translation endpoint error ({endpoint}): {err}"))?;
+                .map_err(|err| {
+                    format!(
+                        "Translation endpoint error: {}",
+                        diagnostics::redact_diagnostic_text(&err)
+                    )
+                })?;
             let parsed: serde_json::Value = serde_json::from_slice(&response_bytes)
                 .map_err(|_| "Translation endpoint returned invalid JSON".to_string())?;
             let translated_text = parsed
@@ -19637,7 +20896,12 @@ async fn translate_text(
         )
         .map_err(|err| format!("failed to build translation URL: {err}"))?;
         let response_bytes = platform::http_get_bytes(request_url.as_str(), 1_048_576, 10)
-            .map_err(|err| format!("Could not reach translation service: {err}"))?;
+            .map_err(|err| {
+                format!(
+                    "Could not reach translation service: {}",
+                    diagnostics::redact_diagnostic_text(&err)
+                )
+            })?;
         let (translated_text, detected_source_lang) =
             parse_google_translate_payload(&response_bytes)?;
         Ok(TranslateTextResult {
@@ -19659,6 +20923,11 @@ fn copy_plain_text(
     state: State<'_, ShellState>,
 ) -> Result<(), String> {
     let _win = trusted_caller_window(&webview, &state)?;
+    ipc_validation::validate_ipc_text_bound(
+        &text,
+        ipc_validation::MAX_CLIPBOARD_TEXT_BYTES,
+        "clipboard text",
+    )?;
     #[cfg(target_os = "linux")]
     {
         run_on_gtk_main_sync(&app, move || {
@@ -19747,7 +21016,7 @@ fn update_site_shields(
         is_regular.then(|| browser.shields.clone())
     };
     if let Some(store) = shields_to_save {
-        let _ = store.save_to_path(&state.shields_path);
+        let _ = save_private_store(&state.shields_path, |p| store.save_to_path(p));
     }
     #[cfg(target_os = "linux")]
     reapply_shields_to_open_tabs(&app, Some(&normalized), Some(&win));
@@ -19772,7 +21041,7 @@ fn update_shields_defaults(
         let defaults = browser.shields.update_defaults(patch);
         (browser.shields.clone(), defaults.block_third_party_cookies)
     };
-    shields_to_save.save_to_path(&state.shields_path)?;
+    save_private_store(&state.shields_path, |p| shields_to_save.save_to_path(p))?;
     #[cfg(target_os = "linux")]
     {
         storage::linux::set_cookie_accept_policy(&app, block_3p_cookies);
@@ -19796,12 +21065,17 @@ fn update_shields_custom_rules(
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
     state.require_regular(&win)?;
+    ipc_validation::validate_ipc_text_bound(
+        &rules,
+        ipc_validation::MAX_CUSTOM_FILTER_RULES_BYTES,
+        "custom filter rules",
+    )?;
     let shields_to_save = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser.shields.set_custom_rules(rules.clone());
         browser.shields.clone()
     };
-    shields_to_save.save_to_path(&state.shields_path)?;
+    save_private_store(&state.shields_path, |p| shields_to_save.save_to_path(p))?;
     #[cfg(target_os = "linux")]
     {
         let store_dir = state.content_filters_dir.clone();
@@ -19946,15 +21220,17 @@ fn build_site_info_for_window(
         } else {
             String::new()
         };
-        let host = is_web.then(|| host_from_url(&url)).flatten();
+        let origin_key = is_web
+            .then(|| site_permissions::normalize_permission_origin(&url))
+            .flatten();
         let store = browser.site_permissions_for(profile);
         let permissions = store
-            .map(|s| s.for_host(host.as_deref()))
+            .map(|s| s.for_origin(origin_key.as_deref()))
             .unwrap_or_default();
-        let has_custom = store.is_some_and(|s| s.has_custom(host.as_deref()));
+        let has_custom = store.is_some_and(|s| s.has_custom_for_origin(origin_key.as_deref()));
         let mut requested_permissions: Vec<SitePermissionKind> = Vec::new();
-        if let Some(ref host_str) = host {
-            if let Some(recorded) = inner.requested_site_permissions.get(host_str) {
+        if let Some(ref origin_str) = origin_key {
+            if let Some(recorded) = inner.requested_site_permissions.get(origin_str) {
                 for kind in recorded {
                     if !requested_permissions.contains(kind) {
                         requested_permissions.push(*kind);
@@ -19962,7 +21238,7 @@ fn build_site_info_for_window(
                 }
             }
             for prompt in &inner.pending_permission_prompts {
-                if prompt.host == *host_str {
+                if prompt.host == *origin_str {
                     for kind in &prompt.permissions {
                         if !requested_permissions.contains(kind) {
                             requested_permissions.push(*kind);
@@ -19985,13 +21261,7 @@ fn build_site_info_for_window(
     };
 
     let host = is_web.then(|| host_from_url(&url)).flatten();
-    let origin = if is_web {
-        Url::parse(&url)
-            .ok()
-            .map(|u| u.origin().ascii_serialization())
-    } else {
-        None
-    };
+    let origin = site_permissions::normalize_permission_origin(&url);
 
     #[cfg(target_os = "linux")]
     let (certificate, cookies, storage_bytes, storage_types) = if let Some(ref host_str) = host {
@@ -20073,20 +21343,23 @@ fn update_site_permission(
     state: State<'_, ShellState>,
 ) -> Result<SiteInfoSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
-    let normalized = shields::normalize_host(&host);
-    if normalized.is_empty() {
-        return Err("No active website host for site permissions".to_string());
-    }
+    let Some(normalized) = site_permissions::normalize_permission_origin(&host) else {
+        return Err("No active website origin for site permissions".to_string());
+    };
     let profile = state.profile_for(&win)?;
-    let now_ms = now_epoch_ms();
+    let mut saved = Err("The active website changed".to_string());
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
-        let persist = profile
-            .is_none()
-            .then_some(state.site_permissions_path.as_path());
-        browser.edit_site_permissions(profile, persist, |store| {
-            store.set_permission(&normalized, permission, permission_state, now_ms);
-        });
+        if !browser.windows.get(&win).is_some_and(|inner| {
+            permission_origin_is_active(&inner.snapshot, inner.snapshot.active_tab, &normalized)
+        }) {
+            return;
+        }
+        saved =
+            browser.edit_site_permissions(profile, Some(&state.site_permissions_path), |store| {
+                store.set_permission(&normalized, permission, permission_state, now_epoch_ms());
+            });
     });
+    saved?;
     #[cfg(target_os = "windows")]
     clear_windows_profile_permission_overrides(&app, &win, &normalized, Some(permission));
     build_site_info_for_window(&app, &state, &win)
@@ -20100,19 +21373,18 @@ fn reset_site_permissions(
     state: State<'_, ShellState>,
 ) -> Result<SiteInfoSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
-    let normalized = shields::normalize_host(&host);
-    if normalized.is_empty() {
-        return Err("No active website host for site permissions".to_string());
-    }
+    let Some(normalized) = site_permissions::normalize_permission_origin(&host) else {
+        return Err("No active website origin for site permissions".to_string());
+    };
     let profile = state.profile_for(&win)?;
+    let mut saved = Err("window is unavailable".to_string());
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
-        let persist = profile
-            .is_none()
-            .then_some(state.site_permissions_path.as_path());
-        browser.edit_site_permissions(profile, persist, |store| {
-            store.reset_site(&normalized);
-        });
+        saved =
+            browser.edit_site_permissions(profile, Some(&state.site_permissions_path), |store| {
+                store.reset_site(&normalized);
+            });
     });
+    saved?;
     #[cfg(target_os = "windows")]
     clear_windows_profile_permission_overrides(&app, &win, &normalized, None);
     build_site_info_for_window(&app, &state, &win)
@@ -20127,46 +21399,48 @@ fn respond_permission_prompt(
     state: State<'_, ShellState>,
 ) -> Result<ShellSnapshot, String> {
     let win = trusted_caller_window(&webview, &state)?;
-    let profile = state.profile_for(&win)?;
-    let prompt_opt = {
-        let browser = state.browser.lock().expect("shell state lock poisoned");
-        browser.windows.get(&win).and_then(|inner| {
-            inner
-                .pending_permission_prompts
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
-        })
-    };
-
-    if let Some(ref prompt) = prompt_opt {
-        let now_ms = now_epoch_ms();
-        match decision {
-            PermissionPromptDecision::Allow => {
-                let mut browser = state.browser.lock().expect("shell state lock poisoned");
-                let persist = profile
-                    .is_none()
-                    .then_some(state.site_permissions_path.as_path());
-                browser.edit_site_permissions(profile, persist, |store| {
-                    for kind in &prompt.permissions {
-                        store.set_permission(&prompt.host, *kind, PermissionState::Allow, now_ms);
-                    }
-                });
+    let focused = webview.window().is_focused().unwrap_or(false);
+    // Check the displayed request and consume it under the same lock as the
+    // permission change. A stale response must neither grant nor persist a block.
+    let (prompt, effective_decision) = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let inner = browser
+            .windows
+            .get_mut(&win)
+            .ok_or_else(|| "window is unavailable".to_string())?;
+        let index = inner
+            .pending_permission_prompts
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| "permission request expired".to_string())?;
+        let prompt = inner.pending_permission_prompts.remove(index);
+        let profile = inner.private_session_id;
+        let mut effective = if focused && permission_prompt_is_current(&inner.snapshot, &prompt) {
+            decision
+        } else {
+            PermissionPromptDecision::Dismiss
+        };
+        let value = match effective {
+            PermissionPromptDecision::Allow => Some(PermissionState::Allow),
+            PermissionPromptDecision::Block => Some(PermissionState::Block),
+            PermissionPromptDecision::Dismiss => None,
+        };
+        if let Some(value) = value {
+            let persist = profile
+                .is_none()
+                .then_some(state.site_permissions_path.as_path());
+            let now_ms = now_epoch_ms();
+            let saved = browser.edit_site_permissions(profile, persist, |store| {
+                for kind in &prompt.permissions {
+                    store.set_permission(&prompt.host, *kind, value, now_ms);
+                }
+            });
+            if saved.is_err() {
+                effective = PermissionPromptDecision::Dismiss;
             }
-            PermissionPromptDecision::Block => {
-                let mut browser = state.browser.lock().expect("shell state lock poisoned");
-                let persist = profile
-                    .is_none()
-                    .then_some(state.site_permissions_path.as_path());
-                browser.edit_site_permissions(profile, persist, |store| {
-                    for kind in &prompt.permissions {
-                        store.set_permission(&prompt.host, *kind, PermissionState::Block, now_ms);
-                    }
-                });
-            }
-            PermissionPromptDecision::Dismiss => {}
         }
-    }
+        (prompt, effective)
+    };
 
     #[cfg(target_os = "linux")]
     {
@@ -20175,7 +21449,7 @@ fn respond_permission_prompt(
             use webkit2gtk::PermissionRequestExt;
             let entry = PENDING_PERMISSION_REQUESTS.with(|cell| cell.borrow_mut().remove(&id));
             if let Some(handle) = entry {
-                match decision {
+                match effective_decision {
                     PermissionPromptDecision::Allow => {
                         handle.request.allow();
                         // Return focus to the content webview so subsequent getUserMedia()
@@ -20203,29 +21477,25 @@ fn respond_permission_prompt(
     platform::webview::windows::resolve_permission_prompt(
         &app,
         id,
-        matches!(decision, PermissionPromptDecision::Allow),
+        matches!(effective_decision, PermissionPromptDecision::Allow),
     );
 
     #[cfg(target_os = "macos")]
     platform::webview::macos::resolve_permission_prompt(
         &app,
         id,
-        matches!(decision, PermissionPromptDecision::Allow),
+        matches!(effective_decision, PermissionPromptDecision::Allow),
     );
 
-    let snapshot = sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
-        if let Some(inner) = browser.windows.get_mut(&win) {
-            inner.pending_permission_prompts.retain(|p| p.id != id);
-        }
-    })
-    .ok_or_else(|| "window is unavailable".to_string())?;
+    let snapshot = sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())?;
 
     #[cfg(not(target_os = "linux"))]
-    if matches!(decision, PermissionPromptDecision::Allow)
-        && let Some(prompt) = prompt_opt
-    {
+    if matches!(effective_decision, PermissionPromptDecision::Allow) {
         focus_content_tab(&app, &win, prompt.tab_id);
     }
+    #[cfg(target_os = "linux")]
+    let _ = prompt;
 
     Ok(snapshot)
 }
@@ -20367,50 +21637,73 @@ fn delete_browsing_data(
 
     let mut cleared_history = 0usize;
     let mut cleared_downloads = 0usize;
-    let mut cleared_permissions = 0usize;
+    let mut cleared_permissions = Ok(0usize);
     let mut cleared_wallpapers = 0usize;
+    let mut persistence_error: Option<String> = None;
 
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
         if request.history && profile.is_none() {
             cleared_history = browser.history.clear_since(cutoff_ms);
-            if cleared_history > 0 {
-                let _ = browser.history.save_to_path(&state.history_path);
+            if cleared_history > 0
+                && let Err(err) =
+                    save_private_store(&state.history_path, |p| browser.history.save_to_path(p))
+            {
+                persistence_error.get_or_insert(err);
             }
-            if browser.quick_sites_store.clear_since(cutoff_ms) {
-                let _ = browser
-                    .quick_sites_store
-                    .save_to_path(&state.quick_sites_path);
+            if browser.quick_sites_store.clear_since(cutoff_ms)
+                && let Err(err) = save_private_store(&state.quick_sites_path, |p| {
+                    browser.quick_sites_store.save_to_path(p)
+                })
+            {
+                persistence_error.get_or_insert(err);
             }
         }
         if request.download_history {
-            let persist = profile.is_none().then_some(state.downloads_path.as_path());
-            cleared_downloads = browser
-                .edit_downloads(profile, persist, |d| d.clear_finished_since(cutoff_ms))
-                .unwrap_or(0);
+            if profile.is_none() {
+                cleared_downloads = browser.downloads.clear_finished_since(cutoff_ms);
+                if cleared_downloads > 0
+                    && let Err(err) = save_private_store(&state.downloads_path, |p| {
+                        browser.downloads.save_to_path(p)
+                    })
+                {
+                    persistence_error.get_or_insert(err);
+                }
+            } else {
+                cleared_downloads = browser
+                    .edit_downloads(profile, None, |d| d.clear_finished_since(cutoff_ms))
+                    .unwrap_or(0);
+            }
         }
         if request.site_permissions {
             let persist = profile
                 .is_none()
                 .then_some(state.site_permissions_path.as_path());
-            cleared_permissions = browser
-                .edit_site_permissions(profile, persist, |p| p.clear_since(cutoff_ms))
-                .unwrap_or(0);
+            cleared_permissions =
+                browser.edit_site_permissions(profile, persist, |p| p.clear_since(cutoff_ms));
         }
-        if request.wallpaper_cache
-            && profile.is_none()
-            && let Ok((count, outcome)) = browser.wallpapers.clear_custom_since(cutoff_ms)
-        {
-            cleared_wallpapers = count;
-            if outcome.switched_to_defaults || outcome.active_asset_changed {
-                for inner in browser.windows.values_mut() {
-                    if inner.private_session_id.is_none() {
-                        inner.wallpaper_state.on_switched_to_defaults();
+        if request.wallpaper_cache && profile.is_none() {
+            match browser.wallpapers.clear_custom_since(cutoff_ms) {
+                Ok((count, outcome)) => {
+                    cleared_wallpapers = count;
+                    if outcome.switched_to_defaults || outcome.active_asset_changed {
+                        for inner in browser.windows.values_mut() {
+                            if inner.private_session_id.is_none() {
+                                inner.wallpaper_state.on_switched_to_defaults();
+                            }
+                        }
                     }
+                }
+                Err(err) => {
+                    persistence_error.get_or_insert(err);
                 }
             }
         }
     });
 
+    let cleared_permissions = cleared_permissions?;
+    if let Some(err) = persistence_error {
+        return Err(err);
+    }
     let mut cleared_cookies = false;
     let mut cleared_cache = false;
 
@@ -20490,7 +21783,7 @@ fn schedule_preferences_save(app: &AppHandle) {
                 .expect("shell state lock poisoned")
                 .preferences
                 .clone();
-            let _ = prefs.save_to_path(&state.preferences_path);
+            let _ = save_private_store(&state.preferences_path, |p| prefs.save_to_path(p));
         });
     });
 }
@@ -20504,7 +21797,7 @@ fn schedule_preferences_save(app: &AppHandle) {
         .expect("shell state lock poisoned")
         .preferences
         .clone();
-    let _ = prefs.save_to_path(&state.preferences_path);
+    let _ = save_private_store(&state.preferences_path, |p| prefs.save_to_path(p));
 }
 
 #[cfg(target_os = "linux")]
@@ -21032,9 +22325,9 @@ fn pin_local_project(
     {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser.pinned_projects.pin(&url, label.as_deref())?;
-        browser
-            .pinned_projects
-            .save_to_path(&state.pinned_projects_path)?;
+        save_private_store(&state.pinned_projects_path, |p| {
+            browser.pinned_projects.save_to_path(p)
+        })?;
     }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
@@ -21051,9 +22344,9 @@ fn remove_pinned_project(
     state.require_regular(&win)?;
     sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
         if browser.pinned_projects.remove(id) {
-            let _ = browser
-                .pinned_projects
-                .save_to_path(&state.pinned_projects_path);
+            let _ = save_private_store(&state.pinned_projects_path, |p| {
+                browser.pinned_projects.save_to_path(p)
+            });
         }
     })
     .ok_or_else(|| "window is unavailable".to_string())
@@ -21087,6 +22380,7 @@ async fn open_pinned_project(
 #[tauri::command]
 fn open_download(
     id: u64,
+    confirm_dangerous: Option<bool>,
     webview: Webview,
     app: AppHandle,
     state: State<'_, ShellState>,
@@ -21094,16 +22388,33 @@ fn open_download(
     let win = trusted_caller_window(&webview, &state)?;
     let profile = state.profile_for(&win)?;
 
-    let destination = {
+    let (destination, danger_reason) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
-        browser
+        match browser
             .downloads_for(profile)
             .and_then(|downloads| downloads.find(id))
-            .and_then(|item| item.destination.clone())
+        {
+            Some(item) => (
+                item.destination.clone(),
+                item.is_dangerous.then(|| {
+                    item.danger_reason.clone().unwrap_or_else(|| {
+                        "Potentially dangerous executable or script file".to_string()
+                    })
+                }),
+            ),
+            None => (None, None),
+        }
     };
     let Some(dest_str) = destination else {
         return Err("Download has no local file path".to_string());
     };
+    if let Some(reason) = danger_reason
+        && confirm_dangerous != Some(true)
+    {
+        return Err(format!(
+            "Dangerous download requires explicit user confirmation before opening: {reason}"
+        ));
+    }
     let path = PathBuf::from(&dest_str);
     if !path.exists() {
         let _ = sync_shared_mutation_and_broadcast(&app, &state, &win, |browser| {
@@ -21504,7 +22815,8 @@ async fn render_pdf_page(
                 .map_err(|err| format!("pdftoppm failed to launch: {err}"))?;
 
             if !output.status.success() || output.stdout.is_empty() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stderr =
+                    diagnostics::redact_diagnostic_text(&String::from_utf8_lossy(&output.stderr));
                 return Err(format!("failed to render PDF page {safe_page}: {stderr}"));
             }
             Ok(output.stdout)
@@ -22141,8 +23453,53 @@ async fn pick_bettermarks_import_path(
 }
 
 #[tauri::command]
-fn get_platform_info() -> platform::PlatformInfo {
-    platform::PlatformInfo::current()
+fn get_platform_info(
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<platform::PlatformInfo, String> {
+    if webview.label() != ONBOARDING_WINDOW_LABEL {
+        let _win = trusted_caller_window(&webview, &state)?;
+    }
+    Ok(platform::PlatformInfo::current())
+}
+
+const MAX_EXTENSION_JSON_BYTES: usize = 5 * 1024 * 1024;
+
+fn ensure_extension_authorized(
+    state: &ShellState,
+    extension_id: &str,
+    required_permission: extensions::ExtensionPermission,
+) -> Result<(), String> {
+    if !extensions::policy_has_permission(extension_id, required_permission) {
+        return Err(format!(
+            "Extension '{extension_id}' is not authorized for permission '{required_permission:?}'"
+        ));
+    }
+    let Some(app_data_dir) = state.preferences_path.parent() else {
+        return Ok(());
+    };
+    let disabled = updater::load_disabled_extensions(app_data_dir);
+    if disabled
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(extension_id))
+    {
+        return Err(format!(
+            "Extension '{extension_id}' is temporarily disabled by a signed Nimble security policy"
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn ext_get_disabled_extensions(
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<Vec<String>, String> {
+    let _win = trusted_caller_window(&webview, &state)?;
+    let Some(app_data_dir) = state.preferences_path.parent() else {
+        return Ok(Vec::new());
+    };
+    Ok(updater::load_disabled_extensions(app_data_dir))
 }
 
 #[tauri::command]
@@ -22161,6 +23518,11 @@ fn ext_bettermarks_load_state(
     state: State<'_, ShellState>,
 ) -> Result<BetterMarksState, String> {
     let _win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::BookmarksStorage,
+    )?;
     let browser = state.browser.lock().expect("shell state lock poisoned");
     Ok(browser.bettermarks.load_hydrated())
 }
@@ -22172,6 +23534,11 @@ fn ext_bettermarks_save_state(
     state: State<'_, ShellState>,
 ) -> Result<(), String> {
     let _win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::BookmarksStorage,
+    )?;
     let mut browser = state.browser.lock().expect("shell state lock poisoned");
     browser.bettermarks.save_state(next_state)
 }
@@ -22183,6 +23550,13 @@ fn ext_bettermarks_set_shortcut_recording(
     state: State<'_, ShellState>,
 ) -> Result<(), String> {
     let _win = trusted_caller_window(&webview, &state)?;
+    if recording {
+        ensure_extension_authorized(
+            &state,
+            BETTERMARKS_EXT_ID,
+            extensions::ExtensionPermission::UiShortcuts,
+        )?;
+    }
     let mut browser = state.browser.lock().expect("shell state lock poisoned");
     browser.shortcut_recording = recording;
     Ok(())
@@ -22196,6 +23570,11 @@ fn ext_bettermarks_save_bg(
     state: State<'_, ShellState>,
 ) -> Result<SavedBgAsset, String> {
     let _win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::BookmarksStorage,
+    )?;
     let browser = state.browser.lock().expect("shell state lock poisoned");
     browser
         .bettermarks
@@ -22209,6 +23588,11 @@ fn ext_bettermarks_delete_bg(
     state: State<'_, ShellState>,
 ) -> Result<(), String> {
     let _win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::BookmarksStorage,
+    )?;
     let browser = state.browser.lock().expect("shell state lock poisoned");
     browser.bettermarks.delete_background(&asset_id)
 }
@@ -22220,6 +23604,11 @@ fn ext_bettermarks_get_bg(
     state: State<'_, ShellState>,
 ) -> Result<Option<String>, String> {
     let _win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::BookmarksStorage,
+    )?;
     let browser = state.browser.lock().expect("shell state lock poisoned");
     Ok(browser.bettermarks.get_background_data_url(&asset_id))
 }
@@ -22232,22 +23621,27 @@ async fn ext_bettermarks_import_remote_bg(
 ) -> Result<Option<SavedBgAsset>, String> {
     let state = app.state::<ShellState>();
     let _win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::NetworkRemoteBackgrounds,
+    )?;
     let trimmed = url.trim().to_string();
-    if trimmed.starts_with("data:image/") {
+    if trimmed.to_ascii_lowercase().starts_with("data:image/") {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         return browser
             .bettermarks
             .save_background_data_url(&trimmed, None)
             .map(Some);
     }
-    let Ok(parsed) = Url::parse(&trimmed) else {
-        return Ok(None);
+    let validated = match security::validate_public_https_remote_url(&trimmed) {
+        Ok(u) => u,
+        Err(_) => return Ok(None),
     };
-    if !is_http_or_https_url(&parsed) {
-        return Ok(None);
-    }
     let downloaded = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = platform::http_get_bytes(parsed.as_str(), 10_485_760, 10).ok()?;
+        let bytes =
+            platform::http_get_public_https_no_redirects(validated.as_str(), 10_485_760, 10)
+                .ok()?;
         if bytes.is_empty() {
             return None;
         }
@@ -22272,8 +23666,17 @@ async fn ext_bettermarks_get_favicon(
 ) -> Result<Option<String>, String> {
     let state = app.state::<ShellState>();
     let win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::NetworkFavicons,
+    )?;
+    let is_private = state.profile_for(&win)?.is_some();
     let normalized = domain.trim().to_ascii_lowercase();
-    if normalized.is_empty() || normalized.len() > 253 {
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || !matches!(url::Host::parse(&normalized), Ok(url::Host::Domain(host)) if host == normalized)
+    {
         return Ok(None);
     }
 
@@ -22291,7 +23694,9 @@ async fn ext_bettermarks_get_favicon(
                         .host_str()
                         .is_some_and(|h| h.eq_ignore_ascii_case(&normalized))
                 {
-                    browser.bettermarks.store_cached_favicon(&normalized, icon);
+                    if !is_private {
+                        browser.bettermarks.store_cached_favicon(&normalized, icon);
+                    }
                     return Ok(Some(icon.clone()));
                 }
             }
@@ -22303,34 +23708,46 @@ async fn ext_bettermarks_get_favicon(
                     .host_str()
                     .is_some_and(|h| h.eq_ignore_ascii_case(&normalized))
             {
-                browser.bettermarks.store_cached_favicon(&normalized, &icon);
+                if !is_private {
+                    browser.bettermarks.store_cached_favicon(&normalized, &icon);
+                }
                 return Ok(Some(icon));
             }
         }
     }
 
-    // 2. Skip network fetch for loopback hosts
+    // 2. Skip network fetch for loopback hosts or invalid host syntax
     if matches!(
         normalized.as_str(),
         "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0"
     ) || normalized.ends_with(".localhost")
+        || normalized.contains('/')
+        || normalized.contains('@')
+        || normalized.contains(char::is_whitespace)
     {
         return Ok(None);
     }
 
-    // 3. Fetch via Google S2 favicon service (matching BetterMarks on Chrome/Brave) & cache locally
+    // 3. Fetch directly from first-party origin (never send bookmarked domains to third-party
+    //    favicon proxies such as Google S2) and cache locally for regular sessions only.
     let domain_for_fetch = normalized.clone();
     let fetched = tauri::async_runtime::spawn_blocking(move || {
-        let s2_url = format!("https://www.google.com/s2/favicons?domain={domain_for_fetch}&sz=32");
-        let bytes = fetch_icon_url_bytes(&s2_url)?;
-        let (data_url, _) = encode_fetched_icon_bytes(&bytes)?;
-        Some(data_url)
+        for path in ["/apple-touch-icon.png", "/favicon.ico"] {
+            let candidate = format!("https://{domain_for_fetch}{path}");
+            let Some(bytes) = fetch_icon_url_bytes(&candidate) else {
+                continue;
+            };
+            if let Some((data_url, _)) = encode_fetched_icon_bytes(&bytes) {
+                return Some(data_url);
+            }
+        }
+        None
     })
     .await
     .ok()
     .flatten();
 
-    if let Some(ref icon) = fetched {
+    if !is_private && let Some(ref icon) = fetched {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         browser.bettermarks.store_cached_favicon(&normalized, icon);
     }
@@ -22346,11 +23763,20 @@ async fn ext_bettermarks_export_json(
 ) -> Result<bool, String> {
     let state = app.state::<ShellState>();
     let win = trusted_caller_window(&webview, &state)?;
-    let safe_name = if suggested_filename.trim().is_empty() {
-        "bettermarks-export.json".to_string()
-    } else {
-        suggested_filename
-    };
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::FilesImportExport,
+    )?;
+    if json_content.len() > MAX_EXTENSION_JSON_BYTES {
+        return Err("Export payload exceeds 5 MiB safety limit".to_string());
+    }
+    let safe_name =
+        downloads::sanitize_download_filename(if suggested_filename.trim().is_empty() {
+            "bettermarks-export.json"
+        } else {
+            &suggested_filename
+        });
     let Some(mut dest) = pick_bettermarks_export_path(&app, &win, safe_name).await? else {
         return Ok(false);
     };
@@ -22367,8 +23793,15 @@ async fn ext_bettermarks_import_json(
     webview: Webview,
     app: AppHandle,
 ) -> Result<Option<ImportedJsonFile>, String> {
+    use std::io::Read;
+
     let state = app.state::<ShellState>();
     let win = trusted_caller_window(&webview, &state)?;
+    ensure_extension_authorized(
+        &state,
+        BETTERMARKS_EXT_ID,
+        extensions::ExtensionPermission::FilesImportExport,
+    )?;
     let Some(path) = pick_bettermarks_import_path(&app, &win).await? else {
         return Ok(None);
     };
@@ -22377,8 +23810,16 @@ async fn ext_bettermarks_import_json(
         .and_then(|n| n.to_str())
         .unwrap_or("bettermarks.json")
         .to_string();
+    let file = fs::File::open(&path).map_err(|err| format!("failed to open import file: {err}"))?;
+    let mut buf = Vec::new();
+    file.take((MAX_EXTENSION_JSON_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read import file: {err}"))?;
+    if buf.len() > MAX_EXTENSION_JSON_BYTES {
+        return Err("Import file exceeds 5 MiB safety limit".to_string());
+    }
     let content =
-        fs::read_to_string(&path).map_err(|err| format!("failed to read import file: {err}"))?;
+        String::from_utf8(buf).map_err(|_| "Import file must be valid UTF-8 JSON".to_string())?;
     Ok(Some(ImportedJsonFile { filename, content }))
 }
 
@@ -22392,6 +23833,11 @@ async fn ext_bettermarks_open_urls(
     let win = trusted_caller_window_from_app(&webview, &app)?;
     run_webview_command(app, move |app| {
         let state = app.state::<ShellState>();
+        ensure_extension_authorized(
+            &state,
+            BETTERMARKS_EXT_ID,
+            extensions::ExtensionPermission::TabsOpenWeb,
+        )?;
         let mut last_snapshot: Option<ShellSnapshot> = None;
         for raw in urls.into_iter().take(64) {
             let trimmed = raw.trim();
@@ -22406,7 +23852,7 @@ async fn ext_bettermarks_open_urls(
             let Ok(parsed) = Url::parse(&candidate) else {
                 continue;
             };
-            if !is_allowed_content_navigation(&parsed) {
+            if !extensions::is_extension_accessible_web_url(&parsed, Some(&state.home_url)) {
                 continue;
             }
             if active {
@@ -22443,7 +23889,9 @@ async fn complete_onboarding(
     {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
         browser.preferences.onboarding_completed = true;
-        let _ = browser.preferences.save_to_path(&state.preferences_path);
+        let _ = save_private_store(&state.preferences_path, |p| {
+            browser.preferences.save_to_path(p)
+        });
     }
 
     if let Some(snapshot) =
@@ -22520,23 +23968,50 @@ fn set_banner_height(
 }
 
 #[tauri::command]
-async fn check_for_update(app: AppHandle) -> Result<updater::UpdateInfo, String> {
-    updater::check_for_update(&app).await
+async fn check_for_update(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<updater::UpdateInfo, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    updater::check_for_update(&app)
+        .await
+        .map_err(|err| diagnostics::redact_diagnostic_text(&err))
 }
 
 #[tauri::command]
-async fn install_update(app: AppHandle) -> Result<(), String> {
-    updater::install_pending_update(app).await
+async fn install_update(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    updater::install_pending_update(app)
+        .await
+        .map_err(|err| diagnostics::redact_diagnostic_text(&err))
 }
 
 #[tauri::command]
-fn get_uninstall_info() -> uninstall::UninstallInfo {
+fn get_uninstall_info(
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<uninstall::UninstallInfo, String> {
+    let _win = trusted_caller_window(&webview, &state)?;
     let exe = env::current_exe().unwrap_or_default();
-    uninstall::collect_uninstall_info(&exe)
+    Ok(uninstall::collect_uninstall_info(&exe))
 }
 
 #[tauri::command]
-async fn uninstall_app(app: AppHandle, keep_data: bool) -> Result<(), String> {
+async fn uninstall_app(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    keep_data: bool,
+) -> Result<(), String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
     persist_state_before_exit(&app);
     tauri::async_runtime::spawn_blocking(move || uninstall::execute_in_app_uninstall(keep_data))
         .await
@@ -22555,6 +24030,7 @@ fn spawn_onboarding_window(app: &AppHandle, appearance: AppearanceMode) -> Resul
         ONBOARDING_WINDOW_LABEL,
         WebviewUrl::App("onboarding.html".into()),
     )
+    .devtools(sandbox::shell_devtools_enabled())
     .title("Welcome to Nimble")
     .inner_size(ONBOARDING_WIDTH, ONBOARDING_HEIGHT)
     .min_inner_size(ONBOARDING_WIDTH, ONBOARDING_HEIGHT)
@@ -22597,6 +24073,51 @@ fn spawn_onboarding_window(app: &AppHandle, appearance: AppearanceMode) -> Resul
     let _ = ob_win.show();
     let _ = ob_win.set_focus();
     Ok(())
+}
+
+/// Validates and secures Nimble's startup app-data root and default profile directory
+/// before any persistent store is loaded or written.
+///
+/// Fails closed if `app_data_dir` is a forbidden shared/system/home root, if the root,
+/// `profiles`, `profiles/default`, or any sensitive/cookie file is a symlink, reparse point,
+/// or hard link, or if mandatory directories cannot be secured. Never falls back to
+/// `fs::create_dir_all` on an unsafe or unverified path.
+pub fn prepare_startup_app_data_dirs(
+    app_data_dir: &Path,
+) -> Result<(PathBuf, profile_security::ProfileSecurityReport), String> {
+    let report = profile_security::ensure_private_app_data_layout(app_data_dir)?;
+    if matches!(
+        report.root_skipped_reason,
+        Some(
+            profile_security::RootSkipReason::Symlink
+                | profile_security::RootSkipReason::ForbiddenSharedPath
+        )
+    ) {
+        return Err("refusing to start with an unsafe app data root".to_string());
+    }
+    let profiles_dir = app_data_dir.join("profiles");
+    let profile_dir = profiles_dir.join("default");
+    for (label, dir) in [
+        ("app data directory", app_data_dir),
+        ("profiles directory", profiles_dir.as_path()),
+        ("default profile directory", profile_dir.as_path()),
+    ] {
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|err| format!("mandatory {label} is missing after setup: {err}"))?;
+        if platform::paths::is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
+            return Err(format!(
+                "refusing to start because mandatory {label} is a symlink or not a directory"
+            ));
+        }
+        if !platform::paths::is_dir_already_private_and_usable(dir)
+            .map_err(|err| format!("failed to verify mandatory {label} permissions: {err}"))?
+        {
+            return Err(format!(
+                "refusing to start because mandatory {label} is not private and usable"
+            ));
+        }
+    }
+    Ok((profile_dir, report))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -22653,8 +24174,9 @@ pub fn run() {
         .setup(|app| {
             let app_data_dir = platform::paths::resolve_app_data_dir(app.path().app_data_dir().ok())
                 .map_err(|err| format!("failed to resolve app data dir: {err}"))?;
-            let profile_dir = app_data_dir.join("profiles").join("default");
-            fs::create_dir_all(&profile_dir)?;
+            let (profile_dir, _profile_security_report) =
+                prepare_startup_app_data_dirs(&app_data_dir)
+                    .map_err(|err| diagnostics::redact_diagnostic_text(&err))?;
             let downloads_path = app_data_dir.join("downloads.json");
             let session_path = app_data_dir.join("session.json");
             let quick_sites_path = app_data_dir.join("quick_sites.json");
@@ -23115,6 +24637,8 @@ pub fn run() {
                     background_navigation: initial_background_navigation,
                     chrome_rects: Vec::new(),
                     suggestions_open: false,
+                    hover_preview_open: false,
+                    hover_preview_tracking: None,
                     sync_with_workspace: !startup.app_mode,
                     wallpaper_state: initial_wallpaper_state,
                     qr_dialog_requested: None,
@@ -23193,6 +24717,7 @@ pub fn run() {
                 let mut net_mps = build_network_memory_pressure_settings();
                 WebsiteDataManager::set_memory_pressure_settings(&mut net_mps);
                 if let Some(default_ctx) = webkit2gtk::WebContext::default() {
+                    sandbox::configure_linux_web_context(&default_ctx);
                     default_ctx.set_cache_model(CacheModel::DocumentViewer);
                     attach_procname_web_extension(&default_ctx);
                 }
@@ -23251,7 +24776,10 @@ pub fn run() {
                 && let Err(err) =
                     spawn_onboarding_window(app.handle(), initial_preferences.appearance)
             {
-                eprintln!("onboarding window fallback: {err}");
+                eprintln!(
+                    "onboarding window fallback: {}",
+                    diagnostics::redact_diagnostic_text(&err)
+                );
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -23422,6 +24950,7 @@ pub fn run() {
             save_page_as,
             create_webapp_shortcut,
             get_task_manager_snapshot,
+            get_tab_hover_preview,
             end_tab_process,
             reset_preferences_to_defaults,
             get_default_browser_status,
@@ -23437,6 +24966,7 @@ pub fn run() {
             autofill_active_tab,
             translate_text,
             copy_plain_text,
+            ext_get_disabled_extensions,
             ext_bettermarks_shortcuts,
             ext_bettermarks_load_state,
             ext_bettermarks_save_state,
@@ -23473,6 +25003,49 @@ mod tests {
         WallpaperStore::load_from_dir(
             std::env::temp_dir().join(format!("nimble-lib-test-wp-{}", std::process::id())),
         )
+    }
+
+    #[test]
+    fn permission_response_requires_exact_displayed_request_and_committed_origin() {
+        let mut snapshot = test_shell_inner().snapshot;
+        snapshot.active_page = ShellPage::Web;
+        let prompt = PendingPermissionPrompt {
+            id: 1,
+            tab_id: 0,
+            host: "https://example.org:8443".into(),
+            permissions: vec![SitePermissionKind::ClipboardRead],
+        };
+        snapshot.permission_prompt = Some(prompt.clone());
+        snapshot.tabs[0].url = prompt.host.clone();
+        assert!(!permission_prompt_is_current(&snapshot, &prompt));
+        snapshot.tabs[0].committed_url = Some("https://example.org:8443/app".into());
+        assert!(permission_prompt_is_current(&snapshot, &prompt));
+        snapshot.active_tab = 2;
+        assert!(!permission_prompt_is_current(&snapshot, &prompt));
+        snapshot.active_tab = 0;
+        snapshot.permission_prompt.as_mut().unwrap().id = 2;
+        assert!(!permission_prompt_is_current(&snapshot, &prompt));
+        snapshot.permission_prompt = Some(prompt.clone());
+        snapshot.tabs[0].committed_url = Some("https://example.org/app".into());
+        assert!(!permission_prompt_is_current(&snapshot, &prompt));
+    }
+
+    #[test]
+    fn icon_lookup_keeps_page_origin_and_rejects_credentials() {
+        let page = Url::parse("https://www.example.org/app").unwrap();
+        assert!(is_page_icon_candidate(
+            &page,
+            "https://www.example.org:443/icon.png"
+        ));
+        for url in [
+            "http://www.example.org/icon",
+            "https://example.org/icon",
+            "https://www.example.org:8443/icon",
+            "https://user@www.example.org/icon",
+            "data:image/png;base64,AAAA",
+        ] {
+            assert!(!is_page_icon_candidate(&page, url));
+        }
     }
 
     fn test_shell_inner() -> ShellInner {
@@ -23570,6 +25143,8 @@ mod tests {
             background_navigation: HashMap::new(),
             chrome_rects: Vec::new(),
             suggestions_open: false,
+            hover_preview_open: false,
+            hover_preview_tracking: None,
             sync_with_workspace: true,
             wallpaper_state: wp_state,
             qr_dialog_requested: None,
@@ -23823,6 +25398,7 @@ mod tests {
         assert_eq!(
             platform::webview::compute_non_linux_chrome_mode(
                 &inner.snapshot,
+                false,
                 false,
                 cfg!(target_os = "windows")
             ),
@@ -24192,6 +25768,40 @@ mod tests {
                 preferences.vertical_tabs = true;
             })
             .unwrap();
+        browser
+            .edit_site_permissions(Some(2), Some(&path), |store| {
+                store.set_permission(
+                    "https://private.example",
+                    SitePermissionKind::ClipboardRead,
+                    PermissionState::Allow,
+                    123,
+                );
+            })
+            .unwrap();
+        assert!(browser.site_permissions.entries().is_empty());
+        assert_eq!(
+            browser
+                .site_permissions_for(Some(2))
+                .unwrap()
+                .for_origin(Some("https://private.example"))
+                .clipboard_read,
+            PermissionState::Allow
+        );
+        assert!(browser.site_permissions_for(Some(3)).is_none());
+        // A file cannot be a directory. Simulate an unwritable profile without relying on UID.
+        let impossible = std::env::current_exe()
+            .unwrap()
+            .join("site_permissions.json");
+        let failed = browser.edit_site_permissions(None, Some(&impossible), |store| {
+            store.set_permission(
+                "https://regular.example",
+                SitePermissionKind::Camera,
+                PermissionState::Allow,
+                123,
+            );
+        });
+        assert!(failed.is_err());
+        assert!(browser.site_permissions.entries().is_empty());
         let document = Path::new("/tmp/nimble-private-document.pdf");
         let download = |downloads: &mut DownloadStore| {
             downloads.start_download(
@@ -24517,6 +26127,7 @@ mod tests {
             platform::webview::compute_non_linux_chrome_mode(
                 &inner.snapshot,
                 false,
+                false,
                 cfg!(target_os = "windows")
             ),
             platform::webview::NonLinuxChromeMode::BelowContent
@@ -24539,6 +26150,7 @@ mod tests {
         assert_eq!(
             platform::webview::compute_non_linux_chrome_mode(
                 &inner.snapshot,
+                false,
                 false,
                 cfg!(target_os = "windows")
             ),
@@ -25386,34 +26998,37 @@ mod tests {
                 LINUX_SAFARI_USER_AGENT
             );
         }
-        assert_eq!(
-            linux_user_agent_for_url("https://youtube.com.example.org/"),
-            LINUX_CHROME_USER_AGENT
-        );
-        assert_eq!(
-            linux_user_agent_for_url("https://www.facebook.com/messages/t/123"),
-            LINUX_CHROME_USER_AGENT
-        );
-        assert_eq!(
-            linux_user_agent_for_url("https://www.messenger.com/t/123"),
-            LINUX_CHROME_USER_AGENT
-        );
-        assert_eq!(
-            linux_user_agent_for_url("https://web.telegram.org/k/"),
-            LINUX_CHROME_USER_AGENT
-        );
-        assert_eq!(
-            linux_user_agent_for_url("https://accounts.google.com/v3/signin/identifier"),
-            LINUX_SAFARI_USER_AGENT
-        );
-        assert_eq!(
-            linux_user_agent_for_url("https://accounts.google.com/gsi/iframe/select"),
-            LINUX_CHROME_USER_AGENT
-        );
-        assert_eq!(
-            linux_user_agent_for_url("https://appleid.apple.com/auth/authorize"),
-            LINUX_SAFARI_USER_AGENT
-        );
+        // General web and CAPTCHA-gated sites use an engine-honest Linux WebKit UA so anti-bot
+        // verifiers never flag a Chrome-UA-on-WebKit engine mismatch.
+        for general_url in [
+            "https://example.com/",
+            "https://youtube.com.example.org/",
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile",
+            "https://www.google.com/recaptcha/api2/anchor",
+            "https://newassets.hcaptcha.com/captcha/v1/widget.html",
+            "https://accounts.google.com/v3/signin/identifier",
+            "https://accounts.google.com/gsi/iframe/select",
+            "https://appleid.apple.com/auth/authorize",
+        ] {
+            assert_eq!(
+                linux_user_agent_for_url(general_url),
+                LINUX_SAFARI_USER_AGENT,
+                "expected honest WebKit UA for {general_url}"
+            );
+        }
+        // Specific MSE/WebM media apps keep the Linux Chrome UA override.
+        for media_url in [
+            "https://www.facebook.com/messages/t/123",
+            "https://www.messenger.com/t/123",
+            "https://web.telegram.org/k/",
+            "https://vimeo.com/123456789",
+        ] {
+            assert_eq!(
+                linux_user_agent_for_url(media_url),
+                LINUX_CHROME_USER_AGENT,
+                "expected Linux Chrome media-compat UA for {media_url}"
+            );
+        }
         for meeting_url in [
             "https://meet.google.com/abc-defg-hij",
             "https://teams.microsoft.com/v2/",
@@ -25431,6 +27046,18 @@ mod tests {
                 "expected macOS Safari WebKit UA for {meeting_url}"
             );
         }
+        assert!(is_embedded_helper_iframe_url("about:srcdoc"));
+        assert!(is_embedded_helper_iframe_url("about:blank"));
+        assert!(is_embedded_helper_iframe_url("blob:null/abc-123"));
+        assert!(is_embedded_helper_iframe_url(
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile"
+        ));
+        assert!(is_embedded_helper_iframe_url(
+            "https://www.google.com/recaptcha/api2/anchor?k=abc"
+        ));
+        assert!(is_embedded_helper_iframe_url(
+            "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html"
+        ));
         assert!(is_embedded_helper_iframe_url(
             "https://ogs.google.com/widget/app"
         ));
@@ -25456,6 +27083,7 @@ mod tests {
 
             let settings = webkit2gtk::Settings::new();
             apply_content_webview_settings(&settings);
+            assert!(!settings.is_javascript_can_access_clipboard());
             assert!(settings.enables_page_cache());
             assert!(settings.enables_smooth_scrolling());
             assert!(settings.enables_media());
@@ -25468,7 +27096,7 @@ mod tests {
             assert!(settings.is_media_playback_allows_inline());
             assert_eq!(
                 settings.user_agent().as_deref(),
-                Some(LINUX_CHROME_USER_AGENT)
+                Some(LINUX_SAFARI_USER_AGENT)
             );
             assert_eq!(
                 enable_webkit_features_by_id(&settings, LINUX_CONTENT_WEBKIT_FEATURES),
@@ -25678,5 +27306,74 @@ mod tests {
         assert!(src.contains("currentRemoteDescription"));
         assert!(src.contains("enumerateDevices"));
         assert!(!LINUX_CONTENT_WEBKIT_FEATURES.contains(&"MediaStreamTrackProcessing"));
+    }
+
+    #[test]
+    fn popup_origin_formatter_strips_userinfo_bidi_and_shows_punycode_and_http_warning() {
+        assert_eq!(
+            format_popup_origin("https://accounts.google.com:443@evil.example:8443/login"),
+            "https://evil.example:8443"
+        );
+        assert_eq!(
+            format_popup_origin("https://\u{0430}pple.com/oauth"),
+            "https://xn--pple-43d.com"
+        );
+        assert_eq!(
+            format_popup_origin("http://evil.example/signin"),
+            "Not secure · http://evil.example"
+        );
+        assert_eq!(
+            format_popup_origin("https://evil.example/\u{202e}moc.knab"),
+            "https://evil.example"
+        );
+        assert_eq!(format_popup_origin("about:blank"), "Connecting…");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn webext_dir_purges_foreign_so_files_and_rejects_symlinks_and_world_writable_dirs() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!("nimble-webext-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let webext_dir = base.join("web-extensions");
+        fs::create_dir_all(&webext_dir).unwrap();
+        fs::set_permissions(&webext_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected = b"\x7fELF-synthetic-nimble-procname";
+        // Non-private 0755 directory must be rejected fail-closed.
+        assert!(prepare_verified_webext_dir(&webext_dir, expected).is_none());
+
+        // Restrict to 0700 and plant a rogue sideloaded .so + foreign symlink.
+        fs::set_permissions(&webext_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let rogue_so = webext_dir.join("libevil_sideload.so");
+        fs::write(&rogue_so, b"rogue-code").unwrap();
+        let outside = base.join("outside.so");
+        fs::write(&outside, b"outside").unwrap();
+        let rogue_link = webext_dir.join("liblink.so");
+        symlink(&outside, &rogue_link).unwrap();
+
+        let so_path =
+            prepare_verified_webext_dir(&webext_dir, expected).expect("verified webext dir");
+        assert_eq!(so_path, webext_dir.join("libnimble_procname.so"));
+        assert!(!rogue_so.exists(), "rogue sideloaded .so must be purged");
+        assert!(!rogue_link.exists(), "rogue symlink must be purged");
+        assert!(
+            outside.exists(),
+            "external symlink target must remain untouched"
+        );
+        assert_eq!(fs::read(&so_path).unwrap(), expected);
+        assert_eq!(
+            fs::symlink_metadata(&so_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Symlinked libnimble_procname.so must be rejected fail-closed.
+        fs::remove_file(&so_path).unwrap();
+        symlink(&outside, &so_path).unwrap();
+        assert!(prepare_verified_webext_dir(&webext_dir, expected).is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

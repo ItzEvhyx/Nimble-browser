@@ -1,0 +1,79 @@
+title = "Nimble secret scanning"
+
+[extend]
+useDefault = true
+
+# Only literal, reviewed synthetic fixtures and a keyboard shortcut.
+# Never exclude entire source paths or rules.
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(?:^|/)index\.html$''']
+regexTarget = "secret"
+regexes = [
+  '''^Shift\+Escape$''',
+]
+
+[[allowlists]]
+targetRules = ["jwt", "generic-api-key"]
+condition = "AND"
+paths = ['''(?:^|/)src\-tauri/src/diagnostics\.rs$''']
+regexTarget = "secret"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.signaturePayload12345$''',
+  '''^signed_secret_123$''',
+]
+
+[[allowlists]]
+targetRules = ["jwt"]
+condition = "AND"
+paths = ['''(?:^|/)src\-tauri/src/extensions/bettermarks\.rs$''']
+regexTarget = "secret"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJmYWtlLWJtIn0\.fakeSigValue1234567890$''',
+]
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(?:^|/)src\-tauri/src/passwords\.rs$''']
+regexTarget = "secret"
+regexes = [
+  '''^0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff$''',
+  '''^0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''',
+  '''^111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000$''',
+  '''^22223333444455556666777788889999aaaabbbbccccddddeeeeffff00001111$''',
+  '''^3333444455556666777788889999aaaabbbbccccddddeeeeffff000011112222$''',
+  '''^444455556666777788889999aaaabbbbccccddddeeeeffff0000111122223333$''',
+  '''^55556666777788889999aaaabbbbccccddddeeeeffff00001111222233334444$''',
+  '''^6666777788889999aaaabbbbccccddddeeeeffff000011112222333344445555$''',
+]
+
+[[allowlists]]
+targetRules = ["jwt"]
+condition = "AND"
+paths = ['''(?:^|/)src\-tauri/src/preferences\.rs$''']
+regexTarget = "secret"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJmYWtlLXRyIn0\.fakeSigValue1234567890$''',
+]
+
+[[allowlists]]
+targetRules = ["jwt"]
+condition = "AND"
+paths = ['''(?:^|/)src\-tauri/src/security\.rs$''']
+regexTarget = "secret"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJmYWtlLTEyMyJ9\.fakeSigValue1234567890$''',
+]
+
+[[allowlists]]
+targetRules = ["jwt", "stripe-access-token"]
+condition = "AND"
+paths = ['''(?:^|/)src\-tauri/tests/phase7_profile_and_diagnostics\.rs$''']
+regexTarget = "secret"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ0ZXN0In0\.sigValue987654\\n$''',
+  '''^sk_live_synthetic123456789$''',
+]

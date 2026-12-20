@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ext-get-disabled-extensions"
+description = "Enables the ext_get_disabled_extensions command without any pre-configured scope."
+commands.allow = ["ext_get_disabled_extensions"]
+
+[[permission]]
+identifier = "deny-ext-get-disabled-extensions"
+description = "Denies the ext_get_disabled_extensions command without any pre-configured scope."
+commands.deny = ["ext_get_disabled_extensions"]

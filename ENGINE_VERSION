@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "app_version": "1.1.0",
+  "recorded_at": "2026-12-20",
+  "git_base": "786af94",
+  "cargo_lock_source": "src-tauri/Cargo.lock",
+  "sla": {
+    "stable_security_days": 7,
+    "critical_or_in_wild_hours": 48,
+    "missing_vendor_patch_policy": "Suspend affected platform distribution and publish limitation notice until vendor runtime fix is available."
+  },
+  "bindings": {
+    "tauri": "2.13.0",
+    "tauri-runtime": "2.13.0",
+    "tauri-runtime-wry": "2.13.0",
+    "tauri-plugin-updater": "2.14.1",
+    "wry": "0.58.2",
+    "tao": "0.38.0",
+    "webkit2gtk": "3.1.0",
+    "webkit2gtk-sys": "3.1.0",
+    "javascriptcore-rs": "2.1.0",
+    "javascriptcore-rs-sys": "2.1.0",
+    "soup3": "0.9.0",
+    "soup3-sys": "0.9.0",
+    "gtk": "0.19.0",
+    "webview2-com": "0.39.1",
+    "webview2-com-sys": "0.39.1",
+    "objc2-web-kit": "0.3.2"
+  },
+  "runtimes": {
+    "linux_webkitgtk": {
+      "engine": "WebKitGTK 4.1",
+      "status": "observed",
+      "observed_runtime_version": "2.54.5",
+      "observed_at": "2026-12-20",
+      "observed_os": "CachyOS Linux (x86_64, Linux 7.3.8-1-cachyos, glibc 2.44)",
+      "observed_package": "webkit2gtk-4.1 2.54.5-1 (pacman); pkg-config 2.54.5",
+      "observed_via": "libwebkit2gtk-4.1.so.0 webkit_get_{major,minor,micro}_version()",
+      "update_channel": "OS distribution security updates (keep enabled)",
+      "cargo_bindings": [
+        "wry@0.58.2",
+        "webkit2gtk@3.1.0",
+        "webkit2gtk-sys@3.1.0",
+        "javascriptcore-rs@2.1.0",
+        "soup3@0.9.0"
+      ]
+    },
+    "windows_webview2": {
+      "engine": "Microsoft Edge WebView2 Evergreen Runtime",
+      "status": "unmeasured_on_host",
+      "observed_runtime_version": null,
+      "observed_at": null,
+      "observed_os": null,
+      "observed_package": null,
+      "observed_via": null,
+      "update_channel": "WebView2 Evergreen automatic updates via downloadBootstrapper (keep enabled)",
+      "cargo_bindings": [
+        "wry@0.58.2",
+        "webview2-com@0.39.1",
+        "webview2-com-sys@0.39.1"
+      ],
+      "notes": "Not measured on this Linux host. Capture on Windows with: python3 scripts/engine-version.py --output <file>"
+    },
+    "macos_wkwebview": {
+      "engine": "Apple WKWebView (system WebKit.framework)",
+      "status": "unmeasured_on_host",
+      "observed_runtime_version": null,
+      "observed_at": null,
+      "observed_os": null,
+      "observed_package": null,
+      "observed_via": null,
+      "update_channel": "macOS Software Update and Background Security Improvements (keep enabled)",
+      "cargo_bindings": [
+        "wry@0.58.2",
+        "objc2-web-kit@0.3.2"
+      ],
+      "notes": "Not measured on this Linux host. Capture on macOS with: python3 scripts/engine-version.py --output <file>"
+    }
+  },
+  "upstream_monitor_baseline": {
+    "note": "Vendor-feed watermarks used only to avoid flooding historical issues on initial monitor runs. These are NOT measured runtime evidence.",
+    "recorded_at": "2026-12-20",
+    "feeds": {
+      "webkitgtk": {
+        "url": "https://webkitgtk.org/news.html",
+        "baseline_date": "2026-12-14",
+        "baseline_versions": [
+          "2.54.5"
+        ]
+      },
+      "webview2": {
+        "url": "https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/runtime/",
+        "baseline_date": "2026-12-15",
+        "baseline_versions": [
+          "159.0.4402.55"
+        ]
+      },
+      "apple": {
+        "url": "https://support.apple.com/en-us/100100",
+        "baseline_date": "2026-12-14",
+        "baseline_versions": [
+          "macOS Golden Gate 27.3",
+          "macOS Tahoe 26.7.4",
+          "macOS Sequoia 15.8.4",
+          "Safari 27.3"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+name: "Nimble Browser CodeQL Security Configuration"
+
+# Run GitHub's standard `security-extended` query suite across supported languages
+# (javascript-typescript, rust, c-cpp, python) while excluding build outputs and
+# synthetic test fixtures that intentionally contain test-only invalid inputs.
+queries:
+  - uses: security-extended
+
+paths-ignore:
+  - dist
+  - node_modules
+  - src-tauri/target
+  - tests/fixtures
+  - tests/spoofing

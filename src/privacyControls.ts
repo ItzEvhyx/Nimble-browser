@@ -1,6 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import { isBackdropClick } from "./dialog";
-import { formatBytes } from "./overlayCoordinator";
+import { isBackdropClick } from "./dialog.ts";
+import { formatBytes } from "./overlayCoordinator.ts";
+import {
+  createPermissionPromptGuard,
+  formatPermissionPromptOrigin,
+} from "./permissionPromptGuard.ts";
 import type {
   BrowsingDataSummary,
   BrowsingDataTimeRange,
@@ -12,8 +16,56 @@ import type {
   ShellSnapshot,
   SiteInfoSnapshot,
   SitePermissionKind,
+  SitePermissions,
   SitePermissionsEntry,
-} from "./types";
+} from "./types.ts";
+
+const SAFE_ERROR_NAME_RE = /^(?:[A-Z][A-Za-z]{0,24})?(?:Error|Exception)$/;
+const SAFE_ERROR_CODE_RE = /^(?:E[A-Z]{2,15}|ERR_[A-Z0-9_]{1,20})$/;
+
+/**
+ * Produces a non-sensitive diagnostic summary of a provider or IPC error without
+ * emitting raw error messages, stack traces, URLs, cookies, or credentials.
+ */
+export function summarizeDiagnosticError(err: unknown): string {
+  if (err === null) return "null_error";
+  if (err === undefined) return "unknown_error";
+  if (typeof err === "string") return "ipc_or_string_error";
+  if (typeof err === "number" && Number.isInteger(err) && Math.abs(err) < 100_000) {
+    return `code=${err}`;
+  }
+  if (typeof err !== "object") return `${typeof err}_error`;
+
+  const record = err as { name?: unknown; code?: unknown };
+  const parts: string[] = [];
+
+  if (typeof record.name === "string" && SAFE_ERROR_NAME_RE.test(record.name)) {
+    parts.push(record.name);
+  }
+  if (
+    typeof record.code === "number" &&
+    Number.isInteger(record.code) &&
+    Math.abs(record.code) < 100_000
+  ) {
+    parts.push(`code=${record.code}`);
+  } else if (typeof record.code === "string" && SAFE_ERROR_CODE_RE.test(record.code)) {
+    parts.push(`code=${record.code}`);
+  }
+
+  return parts.length > 0 ? parts.join(", ") : "object_error";
+}
+
+export function formatDiagnosticLogMessage(context: string, err: unknown): string {
+  return `[Nimble] ${context} (${summarizeDiagnosticError(err)})`;
+}
+
+export function logDiagnosticWarn(context: string, err: unknown): void {
+  console.warn(formatDiagnosticLogMessage(context, err));
+}
+
+export function logDiagnosticError(context: string, err: unknown): void {
+  console.error(formatDiagnosticLogMessage(context, err));
+}
 
 export interface PrivacyControlsOptions {
   state: () => ShellSnapshot | null;
@@ -31,14 +83,40 @@ const PERMISSION_LABELS: Record<SitePermissionKind, string> = {
   microphone: "microphone",
   location: "location",
   notifications: "notifications",
+  "clipboard-read": "clipboard",
   autoplay: "autoplay",
   popups: "popups",
 };
 
+function readSitePermissionState(
+  permissions: SitePermissions,
+  kind: SitePermissionKind,
+): PermissionState {
+  switch (kind) {
+    case "camera":
+      return permissions.camera;
+    case "microphone":
+      return permissions.microphone;
+    case "location":
+      return permissions.location;
+    case "notifications":
+      return permissions.notifications;
+    case "clipboard-read":
+      return permissions.clipboardRead;
+    case "autoplay":
+      return permissions.autoplay;
+    case "popups":
+      return permissions.popups;
+  }
+}
+
 export function formatPermissionPromptCopy(permissions: readonly SitePermissionKind[]): string {
   const labels = permissions.map((p) => PERMISSION_LABELS[p] ?? p);
   if (labels.length === 0) return "requests a site permission";
-  if (labels.length === 1) return `wants to use ${labels[0]}`;
+  if (labels.length === 1) {
+    if (permissions[0] === "clipboard-read") return "wants to read your clipboard";
+    return `wants to use ${labels[0]}`;
+  }
   if (labels.length === 2) return `wants to use ${labels[0]} and ${labels[1]}`;
   return `wants to use ${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
 }
@@ -54,6 +132,7 @@ export function describeCustomPermissionsSummary(entry: SitePermissionsEntry): s
   add("Mic", p.microphone);
   add("Location", p.location);
   add("Notifications", p.notifications);
+  add("Clipboard", p.clipboardRead);
   add("Autoplay", p.autoplay);
   add("Popups", p.popups);
   return parts.join(" · ");
@@ -145,11 +224,13 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
   const deleteDataStatus = document.getElementById("delete-data-status") as HTMLElement;
 
   let currentSiteInfo: SiteInfoSnapshot | null = null;
-  let lastSiteInfoHost: string | null = null;
+  let lastSiteInfoOrigin: string | null = null;
   let showAllSitePerms = false;
   const sessionTouchedPerms = new Set<SitePermissionKind>();
   let siteInfoFetchSeq = 0;
   let activePromptId: number | null = null;
+  const promptGuard = createPermissionPromptGuard();
+  let promptArmTimer: number | null = null;
   let deleteSummarySeq = 0;
   let deleteBusy = false;
   let lastSettingsPermsKey = "";
@@ -198,7 +279,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
     currentSiteInfo = info;
     const hasHost = Boolean(info.host);
 
-    siteInfoHostEl.textContent = info.host ?? "Internal page";
+    siteInfoHostEl.textContent = info.origin ?? info.host ?? "Internal page";
     siteInfoConnDot.dataset.state = info.security;
 
     switch (info.security) {
@@ -366,7 +447,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
               });
               renderSiteInfoSnapshot(updated, "Cookie removed · reload to refresh page");
             } catch (err) {
-              console.warn("delete_site_cookie failed:", err);
+              logDiagnosticWarn("delete_site_cookie failed", err);
               delBtn.disabled = false;
             }
           });
@@ -385,8 +466,8 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
 
     // Site permissions — show only enabled/customized or requested permissions by default,
     // with an optional toggle to reveal all permissions when the user wants to pre-configure one.
-    if (info.host !== lastSiteInfoHost) {
-      lastSiteInfoHost = info.host;
+    if (info.origin !== lastSiteInfoOrigin) {
+      lastSiteInfoOrigin = info.origin;
       showAllSitePerms = false;
       sessionTouchedPerms.clear();
     }
@@ -401,7 +482,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
     let visibleCount = 0;
     for (const row of permRows) {
       const kind = row.dataset.perm as SitePermissionKind;
-      const current = info.permissions[kind];
+      const current = readSitePermissionState(info.permissions, kind);
       const isRelevant =
         hasHost &&
         (current !== "ask" || requestedSet.has(kind) || sessionTouchedPerms.has(kind));
@@ -425,7 +506,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
     for (const btn of viewSiteInfo.querySelectorAll<HTMLButtonElement>("[data-perm-kind]")) {
       const kind = btn.dataset.permKind as SitePermissionKind;
       const btnState = btn.dataset.permState as PermissionState;
-      const current = info.permissions[kind];
+      const current = readSitePermissionState(info.permissions, kind);
       btn.setAttribute("aria-checked", String(current === btnState));
       btn.disabled = !hasHost;
     }
@@ -456,28 +537,107 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
       if (seq !== siteInfoFetchSeq) return;
       renderSiteInfoSnapshot(info);
     } catch (err) {
-      console.warn("get_site_info failed:", err);
+      logDiagnosticWarn("get_site_info failed", err);
     }
+  }
+
+  function isPermissionPromptOccluded(): boolean {
+    const state = options.state();
+    if (permissionPromptEl.hidden || !permissionPromptTitle.textContent ||
+        !state || state.permissionPrompt?.id !== activePromptId || state.activeOverlay ||
+        state.qrDialog || state.closeWindowPrompt || state.savePasswordPrompt ||
+        document.querySelector("dialog[open]")) return true;
+    // Check the origin, request and both controls, including after layout changes.
+    return [permissionPromptTitle, permissionPromptCopy, permAllowBtn, permBlockBtn].some((el) => {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height || rect.top < 0 || rect.left < 0 ||
+          rect.bottom > window.innerHeight || rect.right > window.innerWidth) return true;
+      return [0.1, 0.5, 0.9].some((fraction) => !el.contains(
+        document.elementFromPoint(rect.left + rect.width * fraction, rect.top + rect.height / 2),
+      ));
+    });
+  }
+
+  function clearPromptArmTimer(): void {
+    if (promptArmTimer !== null) {
+      window.clearTimeout(promptArmTimer);
+      promptArmTimer = null;
+    }
+  }
+
+  function syncPermissionPromptInteractivity(): void {
+    clearPromptArmTimer();
+    if (activePromptId === null || permissionPromptEl.hidden) {
+      permAllowBtn.disabled = false;
+      permBlockBtn.disabled = false;
+      permAllowBtn.removeAttribute("aria-disabled");
+      permBlockBtn.removeAttribute("aria-disabled");
+      return;
+    }
+    const now = performance.now();
+    const remaining = promptGuard.onEnvironmentChange(
+      {
+        windowFocused: document.hasFocus(),
+        documentVisible: document.visibilityState !== "hidden",
+        occluded: isPermissionPromptOccluded(),
+      },
+      now,
+    );
+    const blocked = remaining > 0;
+    permAllowBtn.disabled = blocked;
+    permBlockBtn.disabled = blocked;
+    if (blocked) {
+      permAllowBtn.setAttribute("aria-disabled", "true");
+      permBlockBtn.setAttribute("aria-disabled", "true");
+    } else {
+      permAllowBtn.removeAttribute("aria-disabled");
+      permBlockBtn.removeAttribute("aria-disabled");
+    }
+    // Animating overlays can cover or uncover the prompt without focus events.
+    // Watch only while a permission request is actually displayed.
+    promptArmTimer = window.setTimeout(syncPermissionPromptInteractivity, 100);
   }
 
   function renderPermissionPrompt(prompt: PendingPermissionPrompt | null): boolean {
     const wasVisible = !permissionPromptEl.hidden;
     if (!prompt) {
       activePromptId = null;
+      promptGuard.onPromptShown(null, performance.now());
+      clearPromptArmTimer();
       permissionPromptEl.hidden = true;
       return wasVisible;
     }
     activePromptId = prompt.id;
-    permissionPromptTitle.textContent = prompt.host;
+    permissionPromptTitle.textContent = formatPermissionPromptOrigin(prompt.host);
     permissionPromptCopy.textContent = formatPermissionPromptCopy(prompt.permissions);
     permissionPromptEl.hidden = false;
+    promptGuard.onPromptShown(prompt.id, performance.now());
+    syncPermissionPromptInteractivity();
     return !wasVisible;
   }
 
-  async function resolvePermissionPrompt(decision: PermissionPromptDecision): Promise<void> {
+  async function resolvePermissionPrompt(
+    decision: PermissionPromptDecision,
+    event?: MouseEvent,
+  ): Promise<void> {
     if (activePromptId === null) return;
+    const now = performance.now();
+    promptGuard.onEnvironmentChange(
+      {
+        windowFocused: document.hasFocus(),
+        documentVisible: document.visibilityState !== "hidden",
+        occluded: isPermissionPromptOccluded(),
+      },
+      now,
+    );
+    if (!promptGuard.canAcceptDecision(decision, now, { isTrusted: event?.isTrusted })) {
+      syncPermissionPromptInteractivity();
+      return;
+    }
     const id = activePromptId;
     activePromptId = null;
+    promptGuard.onPromptShown(null, now);
+    clearPromptArmTimer();
     try {
       const next = await invoke<ShellSnapshot>("respond_permission_prompt", { id, decision });
       options.render(next);
@@ -485,7 +645,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
         void refreshSiteInfo();
       }
     } catch (err) {
-      console.warn("respond_permission_prompt failed:", err);
+      logDiagnosticWarn("respond_permission_prompt failed", err);
     }
   }
 
@@ -527,7 +687,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
           try {
             await invoke("reset_site_permissions", { host: entry.host });
           } catch (err) {
-            console.warn("reset_site_permissions failed:", err);
+            logDiagnosticWarn("reset_site_permissions failed", err);
             resetBtn.disabled = false;
           }
         });
@@ -586,7 +746,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
           : `${summary.wallpaperUploadCount.toLocaleString()} uploaded custom wallpapers`;
       updateDeleteConfirmState();
     } catch (err) {
-      console.warn("get_browsing_data_summary failed:", err);
+      logDiagnosticWarn("get_browsing_data_summary failed", err);
     }
   }
 
@@ -642,14 +802,14 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
 
   for (const btn of viewSiteInfo.querySelectorAll<HTMLButtonElement>("[data-perm-kind]")) {
     btn.addEventListener("click", async () => {
-      const host = currentSiteInfo?.host;
-      if (!host) return;
+      const originKey = currentSiteInfo?.origin;
+      if (!originKey) return;
       const permission = btn.dataset.permKind as SitePermissionKind;
       const permissionState = btn.dataset.permState as PermissionState;
       sessionTouchedPerms.add(permission);
       try {
         const updated = await invoke<SiteInfoSnapshot>("update_site_permission", {
-          host,
+          host: originKey,
           permission,
           permissionState,
         });
@@ -662,21 +822,21 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
               : "Reload page to apply permission changes",
         );
       } catch (err) {
-        console.warn("update_site_permission failed:", err);
+        logDiagnosticWarn("update_site_permission failed", err);
       }
     });
   }
 
   resetSitePermsBtn.addEventListener("click", async () => {
-    const host = currentSiteInfo?.host;
-    if (!host) return;
+    const originKey = currentSiteInfo?.origin;
+    if (!originKey) return;
     try {
       showAllSitePerms = false;
       sessionTouchedPerms.clear();
-      const updated = await invoke<SiteInfoSnapshot>("reset_site_permissions", { host });
+      const updated = await invoke<SiteInfoSnapshot>("reset_site_permissions", { host: originKey });
       renderSiteInfoSnapshot(updated, "Permissions reset · reload if needed");
     } catch (err) {
-      console.warn("reset_site_permissions failed:", err);
+      logDiagnosticWarn("reset_site_permissions failed", err);
     }
   });
 
@@ -691,7 +851,7 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
       });
       renderSiteInfoSnapshot(updated, "Site data cleared · reload to refresh");
     } catch (err) {
-      console.warn("clear_site_data failed:", err);
+      logDiagnosticWarn("clear_site_data failed", err);
       clearSiteDataBtn.disabled = false;
     }
   });
@@ -702,14 +862,20 @@ export function createPrivacyControls(options: PrivacyControlsOptions) {
       const next = await invoke<ShellSnapshot>("reload_or_stop");
       options.render(next);
     } catch (err) {
-      console.warn("reload_or_stop failed:", err);
+      logDiagnosticWarn("reload_or_stop failed", err);
     }
   });
 
-  // Wire up live permission prompt buttons
-  permAllowBtn.addEventListener("click", () => void resolvePermissionPrompt("allow"));
-  permBlockBtn.addEventListener("click", () => void resolvePermissionPrompt("block"));
-  permDismissBtn.addEventListener("click", () => void resolvePermissionPrompt("dismiss"));
+  // Wire up live permission prompt buttons (guarded against clickjacking/occlusion)
+  permAllowBtn.addEventListener("click", (ev) => void resolvePermissionPrompt("allow", ev));
+  permBlockBtn.addEventListener("click", (ev) => void resolvePermissionPrompt("block", ev));
+  permDismissBtn.addEventListener("click", (ev) => void resolvePermissionPrompt("dismiss", ev));
+  new MutationObserver(() => {
+    if (activePromptId !== null) syncPermissionPromptInteractivity();
+  }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["open"] });
+  window.addEventListener("focus", syncPermissionPromptInteractivity);
+  window.addEventListener("blur", syncPermissionPromptInteractivity);
+  document.addEventListener("visibilitychange", syncPermissionPromptInteractivity);
   permissionPromptEl.addEventListener("animationend", () => {
     if (!permissionPromptEl.hidden) {
       options.alignBackdrop();

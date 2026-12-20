@@ -66,13 +66,66 @@ fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
 /// Replaces `Command::new("curl")` for favicons, remote background imports, and
 /// translation requests on Linux, Windows, and macOS.
 pub fn http_get_bytes(url: &str, max_bytes: usize, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    get_bytes(url, max_bytes, timeout_secs, true)
+}
+
+/// Site icons are background requests. Do not let responses choose a new destination.
+pub(super) fn http_get_icon(url: &str) -> Result<Vec<u8>, String> {
+    get_bytes(url, 524_288, 6, false)
+}
+
+/// Fetches a remote HTTPS resource requested by a built-in extension (e.g. BetterMarks
+/// remote background import) after validating that the URL is public HTTPS, every DNS-resolved
+/// IP address is globally routable (blocking loopback, RFC1918, CGNAT, ULA, and link-local
+/// cloud metadata SSRF), and HTTP redirects are disabled.
+pub fn http_get_public_https_no_redirects(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    use std::net::ToSocketAddrs;
+
+    let parsed = crate::security::validate_public_https_remote_url(raw_url)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "remote URL is missing a host".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let resolved: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("DNS resolution failed: {err}"))?
+        .collect();
+    if resolved.is_empty() {
+        return Err("remote host resolved to no addresses".to_string());
+    }
+    for addr in &resolved {
+        if !crate::security::is_public_ip(addr.ip()) {
+            return Err("remote host resolved to a non-public IP address".to_string());
+        }
+    }
+    get_bytes(parsed.as_str(), max_bytes, timeout_secs, false)
+}
+
+fn get_bytes(
+    url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    redirects: bool,
+) -> Result<Vec<u8>, String> {
     let agent = build_http_agent(timeout_secs);
-    let mut response = agent
-        .get(url)
+    let request = agent.get(url);
+    let request = if redirects {
+        request
+    } else {
+        request.config().max_redirects(0).build()
+    };
+    let mut response = request
         .header("User-Agent", DEFAULT_USER_AGENT)
         .call()
         .map_err(|err| format!("HTTP GET failed: {err}"))?;
 
+    if !redirects && !response.status().is_success() {
+        return Err("Icon request did not return a successful response".into());
+    }
     let mut reader = response
         .body_mut()
         .as_reader()
@@ -282,11 +335,12 @@ pub fn has_pipewire_alsa_bridge_in(conf_dirs: &[&Path], lib_dirs: &[&Path]) -> b
     has_conf && has_module
 }
 
-/// Default `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` for Windows WebView2 memory efficiency.
+/// Default `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` for Windows WebView2 site isolation
+/// and memory efficiency.
 ///
-/// Caps Chromium's renderer process pool based on host RAM (mirroring Linux's bounded
-/// WebProcess pool) while keeping Chromium's BackForwardCache enabled so history
-/// back/forward navigation stays instant (mirroring Linux's WebKit page cache).
+/// Explicitly preserves Chromium Strict Site Isolation (`--site-per-process`) while
+/// bounding non-site-locked renderer process sprawl by host RAM and keeping Chromium's
+/// BackForwardCache enabled so history back/forward navigation stays instant.
 pub fn default_windows_webview2_browser_args(total_ram_mib: u64) -> String {
     let renderer_limit = if total_ram_mib >= 24 * 1024 {
         6
@@ -295,7 +349,7 @@ pub fn default_windows_webview2_browser_args(total_ram_mib: u64) -> String {
     } else {
         3
     };
-    format!("--renderer-process-limit={renderer_limit}")
+    format!("--site-per-process --renderer-process-limit={renderer_limit}")
 }
 
 /// Returns `true` on 8 GiB-or-smaller machines where WebKit's JavaScriptCore should
@@ -458,14 +512,17 @@ mod tests {
     #[test]
     fn windows_webview2_browser_args_scale_renderer_limit_and_preserve_bfcache() {
         let low = default_windows_webview2_browser_args(8 * 1024);
+        assert!(low.contains("--site-per-process"));
         assert!(low.contains("--renderer-process-limit=3"));
         assert!(!low.contains("BackForwardCache"));
 
         let mid = default_windows_webview2_browser_args(16 * 1024);
+        assert!(mid.contains("--site-per-process"));
         assert!(mid.contains("--renderer-process-limit=4"));
         assert!(!mid.contains("BackForwardCache"));
 
         let high = default_windows_webview2_browser_args(32 * 1024);
+        assert!(high.contains("--site-per-process"));
         assert!(high.contains("--renderer-process-limit=6"));
         assert!(!high.contains("BackForwardCache"));
     }

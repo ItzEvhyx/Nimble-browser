@@ -5,10 +5,31 @@ use std::path::Path;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::shields::normalize_host;
 
-const SITE_PERMISSIONS_VERSION: u32 = 1;
+const SITE_PERMISSIONS_VERSION: u32 = 2;
+
+/// Normalizes a web URL or origin string into a canonical ASCII origin key
+/// (`scheme://ascii-host[:non-default-port]`), rejecting non-HTTP(S) schemes
+/// and stripping userinfo, paths, queries, and fragments.
+pub fn normalize_permission_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str()?;
+    let origin = parsed.origin().ascii_serialization();
+    if origin.is_empty() || origin == "null" {
+        return None;
+    }
+    Some(origin)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -17,6 +38,7 @@ pub enum SitePermissionKind {
     Microphone,
     Location,
     Notifications,
+    ClipboardRead,
     Autoplay,
     Popups,
 }
@@ -42,6 +64,8 @@ pub struct SitePermissions {
     #[serde(default)]
     pub notifications: PermissionState,
     #[serde(default)]
+    pub clipboard_read: PermissionState,
+    #[serde(default)]
     pub autoplay: PermissionState,
     #[serde(default)]
     pub popups: PermissionState,
@@ -56,6 +80,7 @@ impl SitePermissions {
             SitePermissionKind::Microphone => self.microphone,
             SitePermissionKind::Location => self.location,
             SitePermissionKind::Notifications => self.notifications,
+            SitePermissionKind::ClipboardRead => self.clipboard_read,
             SitePermissionKind::Autoplay => self.autoplay,
             SitePermissionKind::Popups => self.popups,
         }
@@ -67,6 +92,7 @@ impl SitePermissions {
             SitePermissionKind::Microphone => self.microphone = state,
             SitePermissionKind::Location => self.location = state,
             SitePermissionKind::Notifications => self.notifications = state,
+            SitePermissionKind::ClipboardRead => self.clipboard_read = state,
             SitePermissionKind::Autoplay => self.autoplay = state,
             SitePermissionKind::Popups => self.popups = state,
         }
@@ -78,6 +104,7 @@ impl SitePermissions {
             && self.microphone == PermissionState::Ask
             && self.location == PermissionState::Ask
             && self.notifications == PermissionState::Ask
+            && self.clipboard_read == PermissionState::Ask
             && self.autoplay == PermissionState::Ask
             && self.popups == PermissionState::Ask
     }
@@ -120,61 +147,74 @@ impl SitePermissionsStore {
         let Ok(mut store) = serde_json::from_str::<Self>(&raw) else {
             return Self::default();
         };
+        // A legacy host does not identify a scheme, port or exact subdomain.
+        // Ask again for every old grant. Keep explicit denials on the base HTTPS
+        // origin, with any existing exact-origin record taking precedence.
+        let mut migrated = HashMap::new();
+        for (key, mut perms) in std::mem::take(&mut store.sites) {
+            if let Some(origin) = normalize_permission_origin(&key) {
+                if key == origin && !perms.is_all_default() {
+                    store.sites.insert(origin, perms);
+                }
+                continue;
+            }
+            let Ok(url::Host::Domain(host)) = url::Host::parse(&key) else {
+                continue;
+            };
+            for value in [
+                &mut perms.camera,
+                &mut perms.microphone,
+                &mut perms.location,
+                &mut perms.notifications,
+                &mut perms.clipboard_read,
+                &mut perms.autoplay,
+                &mut perms.popups,
+            ] {
+                if *value == PermissionState::Allow {
+                    *value = PermissionState::Ask;
+                }
+            }
+            if !host.is_empty() && !perms.is_all_default() {
+                migrated.insert(format!("https://{host}"), perms);
+            }
+        }
+        for (origin, perms) in migrated {
+            store.sites.entry(origin).or_insert(perms);
+        }
         store.version = SITE_PERMISSIONS_VERSION;
-        store.sites = store
-            .sites
-            .into_iter()
-            .filter_map(|(host, perms)| {
-                let norm = normalize_host(&host);
-                (!norm.is_empty() && !perms.is_all_default()).then_some((norm, perms))
-            })
-            .collect();
         store
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create site permissions dir: {err}"))?;
-        }
         let payload = serde_json::to_vec_pretty(self)
             .map_err(|err| format!("failed to serialize site permissions: {err}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, payload)
-            .map_err(|err| format!("failed to write temp site permissions: {err}"))?;
-        fs::rename(&tmp, path)
+        crate::platform::paths::write_private_file_atomic(path, &payload)
             .map_err(|err| format!("failed to commit site permissions: {err}"))?;
         Ok(())
     }
 
-    pub fn for_host(&self, host: Option<&str>) -> SitePermissions {
-        let Some(key) = host.map(normalize_host).filter(|h| !h.is_empty()) else {
-            return SitePermissions::default();
-        };
-        self.sites.get(&key).cloned().unwrap_or_default()
+    pub fn for_origin(&self, origin_or_url: Option<&str>) -> SitePermissions {
+        origin_or_url
+            .and_then(normalize_permission_origin)
+            .and_then(|key| self.sites.get(&key).cloned())
+            .unwrap_or_default()
     }
 
-    pub fn has_custom(&self, host: Option<&str>) -> bool {
-        let Some(key) = host.map(normalize_host).filter(|h| !h.is_empty()) else {
-            return false;
-        };
-        self.sites
-            .get(&key)
-            .is_some_and(|perms| !perms.is_all_default())
+    pub fn has_custom_for_origin(&self, origin_or_url: Option<&str>) -> bool {
+        !self.for_origin(origin_or_url).is_all_default()
     }
 
     pub fn set_permission(
         &mut self,
-        host: &str,
+        origin_or_url: &str,
         kind: SitePermissionKind,
         state: PermissionState,
         now_ms: u64,
     ) -> SitePermissions {
-        let key = normalize_host(host);
-        if key.is_empty() {
+        let Some(key) = normalize_permission_origin(origin_or_url) else {
             return SitePermissions::default();
-        }
-        let mut entry = self.sites.get(&key).cloned().unwrap_or_default();
+        };
+        let mut entry = self.for_origin(Some(&key));
         entry.set(kind, state, now_ms);
         if entry.is_all_default() {
             self.sites.remove(&key);
@@ -185,11 +225,10 @@ impl SitePermissionsStore {
         }
     }
 
-    pub fn reset_site(&mut self, host: &str) -> bool {
-        let key = normalize_host(host);
-        if key.is_empty() {
+    pub fn reset_site(&mut self, origin_or_url: &str) -> bool {
+        let Some(key) = normalize_permission_origin(origin_or_url) else {
             return false;
-        }
+        };
         self.sites.remove(&key).is_some()
     }
 
@@ -464,34 +503,36 @@ mod tests {
         let path = dir.join("site_permissions.json");
 
         let mut store = SitePermissionsStore::default();
-        assert!(!store.has_custom(Some("https://meet.example.com")));
+        assert!(!store.has_custom_for_origin(Some("https://meet.example.com")));
 
         store.set_permission(
-            "www.Meet.Example.com.",
+            "https://Meet.Example.com",
             SitePermissionKind::Camera,
             PermissionState::Allow,
             1_000,
         );
         store.set_permission(
-            "meet.example.com",
+            "https://meet.example.com",
             SitePermissionKind::Microphone,
             PermissionState::Block,
             2_000,
         );
         store.set_permission(
-            "video.example.org",
+            "https://video.example.org",
             SitePermissionKind::Autoplay,
             PermissionState::Allow,
             10_000,
         );
 
-        assert!(store.has_custom(Some("meet.example.com")));
+        assert!(store.has_custom_for_origin(Some("https://meet.example.com")));
         assert_eq!(
-            store.for_host(Some("www.meet.example.com")).camera,
+            store.for_origin(Some("https://meet.example.com")).camera,
             PermissionState::Allow
         );
         assert_eq!(
-            store.for_host(Some("meet.example.com")).microphone,
+            store
+                .for_origin(Some("https://meet.example.com"))
+                .microphone,
             PermissionState::Block
         );
 
@@ -499,19 +540,21 @@ mod tests {
         let mut reloaded = SitePermissionsStore::load_from_path(&path);
         assert_eq!(reloaded.entries().len(), 2);
         assert_eq!(
-            reloaded.for_host(Some("video.example.org")).autoplay,
+            reloaded
+                .for_origin(Some("https://video.example.org"))
+                .autoplay,
             PermissionState::Allow
         );
 
         // Clearing since t=5000 removes only video.example.org (updated at 10_000).
         assert_eq!(reloaded.count_since(Some(5_000)), 1);
         assert_eq!(reloaded.clear_since(Some(5_000)), 1);
-        assert!(!reloaded.has_custom(Some("video.example.org")));
-        assert!(reloaded.has_custom(Some("meet.example.com")));
+        assert!(!reloaded.has_custom_for_origin(Some("https://video.example.org")));
+        assert!(reloaded.has_custom_for_origin(Some("https://meet.example.com")));
 
         // Resetting back to Ask removes the site record cleanly.
-        assert!(reloaded.reset_site("www.meet.example.com"));
-        assert!(!reloaded.has_custom(Some("meet.example.com")));
+        assert!(reloaded.reset_site("https://meet.example.com"));
+        assert!(!reloaded.has_custom_for_origin(Some("https://meet.example.com")));
         assert!(reloaded.entries().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
@@ -559,5 +602,168 @@ mod tests {
             BrowsingDataTimeRange::Last30Days.cutoff_ms(now),
             Some(now - 30 * 86_400_000)
         );
+    }
+
+    #[test]
+    fn scopes_permissions_strictly_by_origin_and_supports_clipboard_read() {
+        let mut store = SitePermissionsStore::default();
+
+        // Grant camera and clipboard read on HTTPS origin.
+        store.set_permission(
+            "https://Example.COM:443/app/room",
+            SitePermissionKind::Camera,
+            PermissionState::Allow,
+            1_000,
+        );
+        store.set_permission(
+            "https://example.com/page",
+            SitePermissionKind::ClipboardRead,
+            PermissionState::Allow,
+            1_500,
+        );
+
+        // HTTPS default-port origin receives the grants.
+        let https_perms = store.for_origin(Some("https://example.com/other"));
+        assert_eq!(https_perms.camera, PermissionState::Allow);
+        assert_eq!(https_perms.clipboard_read, PermissionState::Allow);
+
+        // Cleartext HTTP and alternate ports MUST NOT inherit HTTPS permissions.
+        let http_perms = store.for_origin(Some("http://example.com/"));
+        assert_eq!(http_perms.camera, PermissionState::Ask);
+        assert_eq!(http_perms.clipboard_read, PermissionState::Ask);
+
+        let alt_port_perms = store.for_origin(Some("https://example.com:8443/"));
+        assert_eq!(alt_port_perms.camera, PermissionState::Ask);
+        assert_eq!(alt_port_perms.clipboard_read, PermissionState::Ask);
+
+        // Distinct localhost ports remain strictly isolated.
+        store.set_permission(
+            "http://localhost:3000/editor",
+            SitePermissionKind::ClipboardRead,
+            PermissionState::Allow,
+            2_000,
+        );
+        assert_eq!(
+            store
+                .for_origin(Some("http://localhost:3000/other"))
+                .clipboard_read,
+            PermissionState::Allow
+        );
+        assert_eq!(
+            store
+                .for_origin(Some("http://localhost:8080/"))
+                .clipboard_read,
+            PermissionState::Ask
+        );
+
+        // A bare host cannot be used to write a grant.
+        store.set_permission(
+            "legacy.example",
+            SitePermissionKind::Location,
+            PermissionState::Allow,
+            3_000,
+        );
+        assert_eq!(
+            store.for_origin(Some("https://legacy.example/")).location,
+            PermissionState::Ask
+        );
+        assert_eq!(
+            store.for_origin(Some("http://legacy.example/")).location,
+            PermissionState::Ask
+        );
+        assert_eq!(
+            store
+                .for_origin(Some("https://legacy.example:8443/"))
+                .location,
+            PermissionState::Ask
+        );
+
+        // Canonicalization strips userinfo and punycode-encodes IDN hosts, and rejects non-web schemes.
+        assert_eq!(
+            normalize_permission_origin("https://user:pass@\u{0430}pple.com:443/path?q=1")
+                .as_deref(),
+            Some("https://xn--pple-43d.com")
+        );
+        assert_eq!(normalize_permission_origin("file:///etc/passwd"), None);
+        assert_eq!(normalize_permission_origin("data:text/html,hi"), None);
+        assert_eq!(normalize_permission_origin("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn legacy_permissions_require_new_consent_and_reset_stays_reset() {
+        let path = std::env::temp_dir().join(format!("nimble-legacy-{}.json", std::process::id()));
+        fs::write(&path, r#"{"version":1,"sites":{"example.org":{"camera":"allow","microphone":"block","clipboardRead":"allow"},"other.org":{"location":"allow"}}}"#).unwrap();
+        let mut store = SitePermissionsStore::load_from_path(&path);
+        assert_eq!(store.entries().len(), 1);
+        let perms = store.for_origin(Some("https://example.org"));
+        assert_eq!(perms.camera, PermissionState::Ask);
+        assert_eq!(perms.clipboard_read, PermissionState::Ask);
+        assert_eq!(perms.microphone, PermissionState::Block);
+        assert!(store.reset_site("https://example.org"));
+        store.save_to_path(&path).unwrap();
+        assert!(
+            SitePermissionsStore::load_from_path(&path)
+                .entries()
+                .is_empty()
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_creates_private_file_and_ignores_stale_tmp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nimble-site-perms-priv-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = dir.join("site_permissions.json");
+        let stale_tmp = path.with_extension("json.tmp");
+        symlink(&sentinel, &stale_tmp).unwrap();
+
+        let mut store = SitePermissionsStore::default();
+        store.set_permission(
+            "https://meet.example.org",
+            SitePermissionKind::Camera,
+            PermissionState::Allow,
+            1_000,
+        );
+        store
+            .save_to_path(&path)
+            .expect("save private site permissions");
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(
+            fs::symlink_metadata(&sentinel)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let reloaded = SitePermissionsStore::load_from_path(&path);
+        assert_eq!(
+            reloaded.for_origin(Some("https://meet.example.org")).camera,
+            PermissionState::Allow
+        );
+
+        let symlink_dest = dir.join("symlink-site-perms.json");
+        symlink(&sentinel, &symlink_dest).unwrap();
+        assert!(store.save_to_path(&symlink_dest).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
