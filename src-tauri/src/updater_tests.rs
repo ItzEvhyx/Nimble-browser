@@ -999,6 +999,7 @@ fn rollout_bucket_persists_stably_and_stays_in_range() {
 
 #[test]
 fn metadata_requests_send_no_identifiers_and_fail_closed_when_signature_missing() {
+    ensure_rustls_provider();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local header check server");
     let addr = listener.local_addr().unwrap();
 
@@ -1974,6 +1975,7 @@ fn phase11_offline_loopback_updater_service_contract_headers_and_rejection() {
         observed_requests
     });
 
+    ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .user_agent(UPDATER_USER_AGENT)
         .build()

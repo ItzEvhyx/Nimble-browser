@@ -10,8 +10,12 @@ use nimble_lib::diagnostics::{format_redacted_panic, redact_diagnostic_text};
 use nimble_lib::passwords::{PasswordVault, PendingSavePasswordPrompt};
 use nimble_lib::platform::paths::{
     APP_IDENTIFIER, build_windows_private_sddl, is_windows_dacl_sddl_private,
+};
+#[cfg(unix)]
+use nimble_lib::platform::paths::{
     set_private_file_permissions_checked, write_file_atomic, write_private_file_atomic,
 };
+#[cfg(unix)]
 use nimble_lib::profile_security::{
     RootSkipReason, SENSITIVE_APP_DATA_FILES, ensure_private_child_dir,
     is_forbidden_system_or_shared_dir,
