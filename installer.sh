@@ -11,7 +11,7 @@ set -euo pipefail
 
 REPO="ItzEvhyx/Nimble-browser"
 # Provisioned updater minisign public key from src-tauri/tauri.conf.json.
-MINISIGN_PUBKEY="RWQ3wLDfjKAeUxV6KUoR1AdK/Ph6jvqogOyLGmfgrHgImK0AP7zStdZ+"
+MINISIGN_PUBKEY="RWRNTjtudI8CnfZR69FTrWf7+/RykQCrKtTmyt9LBxcU+kbMCMSiq+PR"
 PREFIX="${NIMBLE_PREFIX:-${HOME}/.local}"
 BIN_DIR="${PREFIX}/bin"
 BIN_PATH="${BIN_DIR}/nimble"

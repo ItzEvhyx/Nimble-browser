@@ -743,9 +743,10 @@ export function verifyGpgDetachedSignatures({
   gpgPubkeyFile,
   expectedFingerprint,
 }) {
-  if (!fs.existsSync(gpgPubkeyFile) || !fs.statSync(gpgPubkeyFile).isFile()) {
-    throw new Error(`GPG public key file does not exist: ${gpgPubkeyFile}`);
-  }
+  const pubkeyBytes = readRegularFileBytes(
+    gpgPubkeyFile,
+    `GPG public key file does not exist: ${gpgPubkeyFile}`,
+  );
   const gpgCheck = spawnSync("gpg", ["--version"], { encoding: "utf8" });
   if (gpgCheck.status !== 0) {
     throw new Error("gpg binary is unavailable for detached signature verification");
@@ -756,8 +757,9 @@ export function verifyGpgDetachedSignatures({
 
   try {
     const env = { ...process.env, GNUPGHOME: gnupgHome };
-    const imp = spawnSync("gpg", ["--batch", "--import", gpgPubkeyFile], {
+    const imp = spawnSync("gpg", ["--batch", "--import"], {
       env,
+      input: pubkeyBytes,
       encoding: "utf8",
     });
     if (imp.status !== 0) {
@@ -795,12 +797,9 @@ export function verifyGpgDetachedSignatures({
     for (const filename of files) {
       const targetPath = path.join(artifactsDir, filename);
       const ascPath = `${targetPath}.asc`;
-      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
-        throw new Error(`Missing GPG-signed artifact file: ${filename}`);
-      }
-      if (!fs.existsSync(ascPath) || !fs.statSync(ascPath).isFile()) {
-        throw new Error(`Missing detached GPG signature: ${filename}.asc`);
-      }
+      // Open both files directly to confirm regular files exist without TOCTOU check-then-use.
+      readRegularFileBytes(targetPath, `Missing GPG-signed artifact file: ${filename}`);
+      readRegularFileBytes(ascPath, `Missing detached GPG signature: ${filename}.asc`);
 
       const ver = spawnSync("gpg", ["--batch", "--status-fd", "1", "--verify", ascPath, targetPath], {
         env,

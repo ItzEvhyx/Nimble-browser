@@ -5724,8 +5724,7 @@ fn build_network_memory_pressure_settings() -> webkit2gtk::MemoryPressureSetting
 fn configure_content_web_context(app: &AppHandle, wv: &webkit2gtk::WebView) {
     use glib::object::ObjectType;
     use webkit2gtk::{
-        CacheModel, CookieAcceptPolicy, CookieManagerExt, CookiePersistentStorage, WebContextExt,
-        WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
+        CacheModel, WebContextExt, WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
     };
 
     static NETWORK_PRESSURE_CONFIGURED: std::sync::Once = std::sync::Once::new();
@@ -5758,18 +5757,12 @@ fn configure_content_web_context(app: &AppHandle, wv: &webkit2gtk::WebView) {
         ctx.set_favicon_database_directory(Some(&favicons_dir.to_string_lossy()));
     }
 
-    // Enable shared persistent login session & cross-site OAuth login awareness
-    // (e.g. "Continue with Facebook" / Google / GitHub across tabs and popups).
+    // Keep WebKitGTK's CookieManager strictly in-memory so cookies restored by
+    // `storage::linux::regular_web_context` from `persistent_cookies.enc` /
+    // `session_cookies.enc` are NEVER wiped by switching to a plaintext `cookies.sqlite`
+    // jar, and preserve the cookie accept policy configured by `storage.rs` / Shields.
     if let Some(data_mgr) = ctx.website_data_manager() {
         data_mgr.set_itp_enabled(false);
-        if let Some(cookie_mgr) = data_mgr.cookie_manager() {
-            let sqlite_path = state.profile_dir.join("cookies.sqlite");
-            cookie_mgr.set_persistent_storage(
-                &sqlite_path.to_string_lossy(),
-                CookiePersistentStorage::Sqlite,
-            );
-            cookie_mgr.set_accept_policy(CookieAcceptPolicy::Always);
-        }
     }
 
     attach_webkit_downloads(app, &ctx, None);

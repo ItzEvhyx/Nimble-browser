@@ -25,7 +25,7 @@ try {
 
 $Repo = "ItzEvhyx/Nimble-browser"
 # Provisioned updater minisign public key from src-tauri/tauri.conf.json.
-$MinisignPubkey = "RWQ3wLDfjKAeUxV6KUoR1AdK/Ph6jvqogOyLGmfgrHgImK0AP7zStdZ+"
+$MinisignPubkey = "RWRNTjtudI8CnfZR69FTrWf7+/RykQCrKtTmyt9LBxcU+kbMCMSiq+PR"
 $InstallDir = Join-Path $env:USERPROFILE ".local\bin"
 $ExePath = Join-Path $InstallDir "nimble.exe"
 $AssetTarget = "x86_64-pc-windows-msvc"

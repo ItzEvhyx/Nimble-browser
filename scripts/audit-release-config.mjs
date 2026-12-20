@@ -843,8 +843,9 @@ export function auditReleaseConfig({ rootDir = process.cwd(), extraConfigs = [] 
     }
   }
 
-  // Phase 4 & 8: Audit ALL production Rust sources under src-tauri/src/ for TLS validation
-  // bypasses and unauthorized third-party browser extension sideloading APIs.
+  // Phase 4, 7 & 8: Audit ALL production Rust sources under src-tauri/src/ for TLS validation
+  // bypasses, plaintext WebKitGTK cookie jars (which wipe restored encrypted cookies), and
+  // unauthorized third-party browser extension sideloading APIs.
   const alreadyAudited = new Set(auditedFiles);
   for (const rsPath of collectRustSourceFiles(path.join(srcTauriDir, "src"))) {
     const label = relPath(resolvedRoot, rsPath);
@@ -852,6 +853,14 @@ export function auditReleaseConfig({ rootDir = process.cwd(), extraConfigs = [] 
     auditedFiles.push(label);
     const stripped = stripRustTestModules(fs.readFileSync(rsPath, "utf8"));
     scanRustForTlsBypasses(stripped, label, findings);
+    if (/\b(?:CookiePersistentStorage::Sqlite|set_persistent_storage\s*\()/.test(stripped)) {
+      addFinding(findings, {
+        rule: "storage/plaintext-webkit-cookie-jar",
+        file: label,
+        message:
+          "WebKitGTK CookieManager must remain in-memory (plaintext CookiePersistentStorage::Sqlite wipes restored encrypted cookies and leaks plaintext cookies on disk)",
+      });
+    }
     if (/\b(?:AreBrowserExtensionsEnabled|SetAreBrowserExtensionsEnabled|set_are_browser_extensions_enabled)\s*\(\s*true\s*\)/i.test(stripped)) {
       addFinding(findings, {
         rule: "extensions/sideloading-enabled",

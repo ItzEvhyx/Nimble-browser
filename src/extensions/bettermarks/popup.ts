@@ -344,12 +344,6 @@ function selectFont(btn: HTMLElement, cssFamily: string): void {
   }, 120);
 }
 
-function escapeHtml(str: string): string {
-  const div = document.createElement("div");
-  div.textContent = str;
-  return div.innerHTML;
-}
-
 // =============================================
 // FAVICON RESOLUTION (local cache via Rust)
 // =============================================
@@ -2117,10 +2111,14 @@ function syncAboutShortcuts(): void {
   mapping.forEach((combo, idx) => {
     const kbdWrap = rows[idx]?.querySelector(".about-kbd");
     if (!kbdWrap) return;
-    kbdWrap.innerHTML = combo
-      .split("+")
-      .map((part) => `<kbd>${escapeHtml(part.trim())}</kbd>`)
-      .join("+");
+    const nodes: Node[] = [];
+    combo.split("+").forEach((part, partIdx) => {
+      if (partIdx > 0) nodes.push(document.createTextNode("+"));
+      const kbd = document.createElement("kbd");
+      kbd.textContent = part.trim();
+      nodes.push(kbd);
+    });
+    kbdWrap.replaceChildren(...nodes);
   });
 }
 

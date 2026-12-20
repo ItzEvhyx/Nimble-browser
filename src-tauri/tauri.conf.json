@@ -86,7 +86,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUzMUVBMDhDREZCMEMwMzcKUldRM3dMRGZqS0FlVXhWNktVb1IxQWRLL1BoNmp2cW9nT3lMR21mZ3JIZ0ltSzBBUDd6U3RkWisK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlEMDI4Rjc0NkUzQjRFNEQKUldSTlRqdHVkSThDbmZaUjY5RlRyV2Y3Ky9SeWtRQ3JLdFRteXQ5TEJ4Y1Ura2JNQ01TaXErUFIK",
       "endpoints": [
         "https://github.com/ItzEvhyx/Nimble-browser/releases/latest/download/latest.json"
       ],
