@@ -20531,7 +20531,7 @@ pub fn apply_save_password_prompt_response(
     never: Option<bool>,
     username: Option<String>,
     email: Option<String>,
-    password: Option<String>,
+    credential_secret: Option<String>,
     site_name: Option<String>,
     now_ms: u64,
 ) -> Result<(), String> {
@@ -20551,7 +20551,7 @@ pub fn apply_save_password_prompt_response(
         let final_email = email
             .map(|s| s.trim().to_string())
             .or_else(|| (!p.email.trim().is_empty()).then(|| p.email.clone()));
-        let final_pass = password
+        let final_pass = credential_secret
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| p.password.clone());
         let final_site = site_name

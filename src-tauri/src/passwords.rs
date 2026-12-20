@@ -1032,13 +1032,13 @@ impl PasswordVault {
         origin: &str,
         username: &str,
         email: &str,
-        password: &str,
+        credential_secret: &str,
     ) -> bool {
         let clean_user = username.trim();
         let clean_email = email.trim();
         self.data.logins.iter().any(|l| {
             l.origin == origin
-                && l.password == password
+                && l.password == credential_secret
                 && ((l.username == clean_user && !clean_user.is_empty())
                     || (l.email == clean_email && !clean_email.is_empty()))
         })
@@ -1087,7 +1087,7 @@ impl PasswordVault {
         username: String,
         email: Option<String>,
         site_name: Option<String>,
-        password: String,
+        credential_secret: String,
         now_ms: u64,
     ) -> Result<SavedLoginSummary, String> {
         let trimmed_url = origin_or_url.trim().to_string();
@@ -1111,7 +1111,7 @@ impl PasswordVault {
         if clean_user.is_empty() && !clean_email.is_empty() {
             clean_user = clean_email.clone();
         }
-        if (clean_user.is_empty() && clean_email.is_empty()) || password.is_empty() {
+        if (clean_user.is_empty() && clean_email.is_empty()) || credential_secret.is_empty() {
             return Err("Username or email and password are required".to_string());
         }
 
@@ -1134,7 +1134,7 @@ impl PasswordVault {
             if !clean_email.is_empty() {
                 existing.email = clean_email;
             }
-            existing.password = password;
+            existing.password = credential_secret;
             existing.updated_at_ms = now_ms;
             Self::to_summary(existing)
         } else {
@@ -1147,7 +1147,7 @@ impl PasswordVault {
                 origin: clean_origin,
                 username: clean_user,
                 email: clean_email,
-                password,
+                password: credential_secret,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
             };
