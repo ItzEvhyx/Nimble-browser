@@ -126,6 +126,7 @@ fn main() {
             "remove_history_entry",
             "clear_history",
             "set_page_zoom",
+            "preview_browser_opacity",
             "update_preferences",
             "save_browser_layout_and_restart",
             "inspect_active_page",

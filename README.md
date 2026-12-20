@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>A lightweight, keyboard-first desktop browser built for speed, privacy, and local development.</strong><br>
-  Clear glass controls, isolated workspaces, built-in ad blocking, and native performance for Linux, macOS, and Windows.
+  Floating glass controls, isolated workspaces, built-in ad blocking, and native performance for Linux, macOS, and Windows.
 </p>
 
 <p align="center">
@@ -27,17 +27,17 @@
 
 ## About
 
-**Nimble Browser** is a standalone desktop browser built with **Tauri 2**, **Rust**, and native system webviews (**WebKitGTK 4.1** on Linux, **WKWebView** on macOS, **WebView2** on Windows). Designed from day one to stay lean and stay out of your way, Nimble pairs a monochrome Clear Glass interface with keyboard-driven navigation so everyday browsing and `localhost` development live comfortably in one window.
+**Nimble Browser** is a standalone desktop browser built with **Tauri 2**, **Rust**, and native system webviews (**WebKitGTK 4.1** on Linux, **WKWebView** on macOS, **WebView2** on Windows). Designed from day one to stay lean and stay out of your way, Nimble pairs a monochrome interface with keyboard-driven navigation so everyday browsing and `localhost` development live comfortably in one window.
 
 ![Nimble local-first architecture pillars: Lightweight & Fast, Shields & Local Vault, Keyboard & Dev Ready](.github/assets/readme/nimble-monochrome-pillars.svg)
 
 ## Showcase
 
-### Edge-to-edge browsing with Clear Glass controls
+### Edge-to-edge browsing with floating glass controls
 
-![Nimble Browser new tab over a custom wallpaper with floating Clear Glass command bar](.github/assets/readme/nimble-home-dark.jpg)
+![Nimble Browser new tab over a custom wallpaper with floating command bar](.github/assets/readme/nimble-home-dark.jpg)
 
-Start on a quiet, ad-free canvas with custom wallpapers. Press `Alt+S` (`Cmd+S` on macOS) or `Ctrl+L` to summon the floating Clear Glass command bar, jump to a site, search with Google, Brave, DuckDuckGo, or Bing, or open a `localhost` port directly.
+Start on a quiet, ad-free canvas with custom wallpapers. Press `Alt+S` (`Cmd+S` on macOS) or `Ctrl+L` to summon the floating command bar, jump to a site, search with Google, Brave, DuckDuckGo, or Bing, or open a `localhost` port directly.
 
 ### Workspaces, Quick Sites, and visual bookmarks
 
@@ -75,13 +75,15 @@ Start on a quiet, ad-free canvas with custom wallpapers. Press `Alt+S` (`Cmd+S` 
 
 ### Clean, local-first Settings
 
-![Nimble Settings Appearance screen with Clear Glass Dark and Light theme previews](.github/assets/readme/nimble-settings-appearance.png)
+![Nimble Settings Appearance screen with Dark and Light theme previews](.github/assets/readme/nimble-settings-appearance.png)
 
-Configure **On startup**, **Appearance** (Clear Glass Dark & Light previews, with Frosted Glass and Liquid Glass planned), **Search engines**, **Shields & Custom Filter Rules**, **Privacy & Site Permissions**, **Performance & Tab Sleep**, **Passwords**, **Spellcheck & Translation**, **Downloads**, **Accessibility & Fonts**, and **Custom Keyboard Shortcuts** — all saved locally on your device.
+Configure **On startup**, **Appearance**, **Search engines**, **Shields & Custom Filter Rules**, **Privacy & Site Permissions**, **Performance & Tab Sleep**, **Passwords**, **Spellcheck & Translation**, **Downloads**, **Accessibility & Fonts**, and **Custom Keyboard Shortcuts** — all saved locally on your device.
 
 ## Features
 
-- **Clear Glass Chrome & Theme Modes** — Crisp Dark and Light themes with translucent floating controls; **Private windows** always stay in dark mode with isolated ephemeral sessions.
+- **Floating controls** — Nimble Floating uses Liquid Glass by default for a clearer view with reflective edges. Choose Frosted Glass for a softer blur. Both work with light and dark themes. Private windows stay dark.
+- **Vertical tabs** — Use the button to the left of **New tab** to hide tab names. Use the same button above the plus icon to bring them back.
+- **Linux appearance** — In **Settings → Appearance → General**, request dark mode on websites that follow the system theme. Enable **Translucent browser** to preview window opacity as you drag the slider. Desktop blur depends on your compositor.
 - **Workspaces & Quick Sites** — Group tabs into named workspaces (including a Disposable mode) and keep pinned Quick Sites one click away.
 - **Nimble Shields & Custom Filter Rules** — Built-in on-device EasyList-style ad/tracker blocking compiled natively into the content blocker, plus per-site toggles and EasyList/cosmetic CSS custom rules (`||domain^`, `##.selector`, `@@||allow^`).
 - **Customizable Keyboard Shortcuts** — Remap browser shortcuts directly in **Settings → Shortcuts** with conflict detection, `Ctrl+Tab` / `Ctrl+Shift+Tab` fast tab cycling, instant Quick Settings hint sync, and one-click reset.

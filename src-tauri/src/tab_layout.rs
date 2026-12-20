@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::layout::{LogicalRect, chrome_top_height, compute_content_rect_with_top};
-use crate::preferences::BrowserLayout;
+use crate::preferences::{BrowserLayout, UserPreferences};
 
 const SPLIT_GUTTER: f64 = 8.0;
 const MIN_PANE_WIDTH: f64 = 180.0;
@@ -57,8 +57,16 @@ impl SplitView {
     }
 }
 
-pub fn rail_width(window_width: f64) -> f64 {
-    if window_width <= 760.0 { 176.0 } else { 248.0 }
+impl UserPreferences {
+    fn rail_width(&self, window_width: f64) -> f64 {
+        if self.collapsed_vertical_tabs {
+            56.0
+        } else if window_width <= 760.0 {
+            176.0
+        } else {
+            248.0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -77,7 +85,10 @@ pub fn content_rect_for_state(
         width,
         height,
         BrowserLayout::NimbleFloating,
-        vertical,
+        &UserPreferences {
+            vertical_tabs: vertical,
+            ..Default::default()
+        },
         1,
         fullscreen,
         false,
@@ -88,7 +99,7 @@ pub fn content_rect_for_layout(
     width: f64,
     height: f64,
     layout: BrowserLayout,
-    vertical: bool,
+    prefs: &UserPreferences,
     tab_count: usize,
     fullscreen: bool,
     app_mode: bool,
@@ -101,10 +112,10 @@ pub fn content_rect_for_layout(
             height: height.round().max(1.0),
         };
     }
-    let top = chrome_top_height(layout, vertical, tab_count, false, app_mode);
+    let top = chrome_top_height(layout, prefs.vertical_tabs, tab_count, false, app_mode);
     let rect = compute_content_rect_with_top(width, height, top);
-    if vertical {
-        let inset = rail_width(width).min(rect.width - 1.0);
+    if prefs.vertical_tabs {
+        let inset = prefs.rail_width(width).min(rect.width - 1.0);
         LogicalRect {
             x: inset,
             width: rect.width - inset,
@@ -140,6 +151,27 @@ mod tests {
                 assert_eq!(right.x + right.width, width);
                 assert!(left.width >= MIN_PANE_WIDTH && right.width >= MIN_PANE_WIDTH);
                 assert_eq!(right.height, content.height);
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_rail_gives_its_width_to_the_page_only_in_vertical_mode() {
+        let mut prefs = UserPreferences {
+            collapsed_vertical_tabs: true,
+            ..Default::default()
+        };
+        for width in [640.0, 1280.0] {
+            for layout in BrowserLayout::ALL {
+                for (vertical, fullscreen, inset) in
+                    [(true, false, 56.0), (false, false, 0.0), (true, true, 0.0)]
+                {
+                    prefs.vertical_tabs = vertical;
+                    let rect =
+                        content_rect_for_layout(width, 800.0, layout, &prefs, 2, fullscreen, false);
+                    assert_eq!(rect.x, inset);
+                    assert_eq!(rect.width + rect.x, width);
+                }
             }
         }
     }

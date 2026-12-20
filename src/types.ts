@@ -82,6 +82,11 @@ export interface UserPreferences {
   downloadBehavior: DownloadBehavior;
   downloadDir: string | null;
   verticalTabs: boolean;
+  collapsedVerticalTabs?: boolean;
+  glassStyle?: "frosted-glass" | "liquid-glass";
+  preferDarkSites?: boolean;
+  translucentBrowser?: boolean;
+  browserOpacity?: number;
   tabHoverPreviews?: boolean;
   tabHoverPreviewMemory?: boolean;
   tabSleepMinutes?: number;
@@ -576,7 +581,7 @@ export interface FocusDirective {
 
 
 export type TabAction =
-  | { kind: "new" | "next" | "prev" | "reopen-closed" | "toggle-vertical" | "focus-address" }
+  | { kind: "new" | "next" | "prev" | "reopen-closed" | "toggle-vertical" | "toggle-collapsed-tabs" | "focus-address" }
   | { kind: "reopen-closed-at"; index: number }
   | { kind: "select" | "close" | "new-after" | "move-to-new-window" | "duplicate"
     | "toggle-pin" | "toggle-mute-tab" | "toggle-mute-site" | "close-duplicates"

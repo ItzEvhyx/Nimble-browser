@@ -16,6 +16,7 @@ use tauri::{AppHandle, Manager, Webview};
 use webkit2gtk::{LoadEvent, SnapshotOptions, SnapshotRegion, WebViewExt};
 
 use crate::layout::LogicalRect;
+use crate::preferences::GlassStyle;
 use crate::security::topbar_label_for_window;
 use crate::{ShellSnapshot, ShellState};
 
@@ -28,7 +29,6 @@ const LOADING_RESAMPLE_INTERVAL: Duration = Duration::from_millis(1600);
 const TOOLBAR_SETTLE: Duration = Duration::from_millis(120);
 const GESTURE_SETTLE: Duration = Duration::from_millis(600);
 const DOWNSAMPLE: f64 = 6.0;
-const BLUR_RADIUS: f32 = 11.0;
 const BLEED: f64 = 48.0;
 // Skip blur + JPEG encode + shell repaint when the sampled strip under the glass
 // changed by less than 2/255 on average (e.g. animations below the floating toolbar).
@@ -59,7 +59,7 @@ fn encode_worker() -> &'static SyncSender<EncodeJob> {
             .name("nimble-backdrop".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let encoded = blur_and_encode_jpeg(job.frame);
+                    let encoded = blur_and_encode_jpeg(job.frame, job.target.style);
                     let app_clone = job.app.clone();
                     let _ = job.app.run_on_main_thread(move || {
                         let apply = COORDINATORS.with(|cell| {
@@ -93,6 +93,7 @@ fn encode_worker() -> &'static SyncSender<EncodeJob> {
 
 #[derive(Clone, Copy, PartialEq)]
 struct BackdropTarget {
+    style: GlassStyle,
     tab_id: u64,
     content: LogicalRect,
     surface: LogicalRect,
@@ -161,6 +162,7 @@ fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
             |insp| insp.stage_rect,
         );
     Some(BackdropTarget {
+        style: shell.preferences.glass_style,
         tab_id: shell.active_tab,
         content,
         surface: LogicalRect {
@@ -614,9 +616,13 @@ fn extract_downsampled_rgb(
     })
 }
 
-fn blur_and_encode_jpeg(frame: RawFrame) -> Option<String> {
+fn blur_and_encode_jpeg(frame: RawFrame, style: GlassStyle) -> Option<String> {
+    let radius = match style {
+        GlassStyle::FrostedGlass => 15.0,
+        GlassStyle::LiquidGlass => 5.5,
+    };
     let crop = RgbImage::from_raw(frame.width, frame.height, frame.rgb)?;
-    let blurred = fast_blur(&crop, BLUR_RADIUS / DOWNSAMPLE as f32);
+    let blurred = fast_blur(&crop, radius / DOWNSAMPLE as f32);
     let mut image = Vec::with_capacity(8192);
     JpegEncoder::new_with_quality(&mut image, 78)
         .encode_image(&blurred)
@@ -645,7 +651,7 @@ fn set_image(app: &AppHandle, win: &str, image: Option<(&str, LogicalRect)>) {
         }
     };
     let _ = shell.eval(format!(
-        "{{ const root = document.documentElement; const style = root.style; {css} }}"
+        "{{ const root = document.documentElement; const style = root.style; {css} window.dispatchEvent(new Event('nimble-glass-frame')); }}"
     ));
 }
 
@@ -678,7 +684,7 @@ mod tests {
             height: 12,
             rgb: vec![64u8; 32 * 12 * 3],
         };
-        let encoded = blur_and_encode_jpeg(frame).expect("encoded jpeg");
+        let encoded = blur_and_encode_jpeg(frame, GlassStyle::FrostedGlass).expect("encoded jpeg");
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .expect("valid base64");

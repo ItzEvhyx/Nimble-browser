@@ -146,6 +146,11 @@ pub(super) fn apply(
                 close_tab_internal(app, state, win, other, true)?;
             }
         }
+        TabAction::ToggleCollapsedTabs => {
+            change_preferences(app, state, win, |prefs| {
+                prefs.collapsed_vertical_tabs = !prefs.collapsed_vertical_tabs
+            })?;
+        }
         TabAction::ToggleVertical => {
             change_preferences(app, state, win, |prefs| {
                 prefs.vertical_tabs = !prefs.vertical_tabs

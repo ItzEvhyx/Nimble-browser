@@ -457,95 +457,101 @@
                   <p class="settings-card-copy">Customize the browser interface and tab previews. Private windows always stay in Dark mode.</p>
                 </div>
 
-                <div class="appearance-styles-stack">
-                  <div class="appearance-style-group" data-control-style="clear-glass">
-                    <div class="appearance-style-header">
-                      <div class="appearance-style-meta">
-                        <div class="appearance-style-title-row">
-                          <h3 class="appearance-style-title">Clear Glass</h3>
-                          <span class="appearance-style-badge is-active">Active style</span>
-                        </div>
-                        <p class="appearance-style-copy">Crisp translucent glass controls that let your wallpaper and pages show through</p>
-                      </div>
-                    </div>
+                <div class="theme-preview-grid" role="radiogroup" aria-label="Browser theme">
+                  <button
+                    id="pref-appearance-dark"
+                    class="theme-preview-card"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-pref-appearance="dark"
+                  >
+                    <span class="theme-preview-frame">
+                      <img
+                        class="theme-preview-img"
+                        src="/src/assets/themes/clear-glass-dark.webp"
+                        alt="Dark theme preview"
+                        width="576"
+                        height="324"
+                        loading="lazy"
+                        decoding="async"
+                        draggable="false"
+                      />
+                    </span>
+                    <span class="theme-preview-footer">
+                      <span class="theme-preview-title">Dark</span>
+                      <span class="theme-preview-radio" aria-hidden="true"></span>
+                    </span>
+                  </button>
 
-                    <div class="theme-preview-grid" role="radiogroup" aria-label="Clear Glass themes">
-                      <button
-                        id="pref-appearance-dark"
-                        class="theme-preview-card"
-                        type="button"
-                        role="radio"
-                        aria-checked="true"
-                        data-pref-appearance="dark"
-                      >
-                        <span class="theme-preview-frame">
-                          <img
-                            class="theme-preview-img"
-                            src="/src/assets/themes/clear-glass-dark.webp"
-                            alt="Clear Glass Dark preview"
-                            width="576"
-                            height="324"
-                            loading="lazy"
-                            decoding="async"
-                            draggable="false"
-                          />
-                        </span>
-                        <span class="theme-preview-footer">
-                          <span class="theme-preview-title">Dark</span>
-                          <span class="theme-preview-radio" aria-hidden="true"></span>
-                        </span>
-                      </button>
+                  <button
+                    id="pref-appearance-light"
+                    class="theme-preview-card"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-pref-appearance="light"
+                  >
+                    <span class="theme-preview-frame">
+                      <img
+                        class="theme-preview-img"
+                        src="/src/assets/themes/clear-glass-light.webp"
+                        alt="Light theme preview"
+                        width="576"
+                        height="324"
+                        loading="lazy"
+                        decoding="async"
+                        draggable="false"
+                      />
+                    </span>
+                    <span class="theme-preview-footer">
+                      <span class="theme-preview-title">Light</span>
+                      <span class="theme-preview-radio" aria-hidden="true"></span>
+                    </span>
+                  </button>
+                </div>
 
-                      <button
-                        id="pref-appearance-light"
-                        class="theme-preview-card"
-                        type="button"
-                        role="radio"
-                        aria-checked="false"
-                        data-pref-appearance="light"
-                      >
-                        <span class="theme-preview-frame">
-                          <img
-                            class="theme-preview-img"
-                            src="/src/assets/themes/clear-glass-light.webp"
-                            alt="Clear Glass Light preview"
-                            width="576"
-                            height="324"
-                            loading="lazy"
-                            decoding="async"
-                            draggable="false"
-                          />
-                        </span>
-                        <span class="theme-preview-footer">
-                          <span class="theme-preview-title">Light</span>
-                          <span class="theme-preview-radio" aria-hidden="true"></span>
-                        </span>
-                      </button>
-                    </div>
+                <div class="glass-picker">
+                  <h3 class="settings-choice-title" id="glass-style-label">Floating controls</h3>
+                  <div class="theme-preview-grid" role="radiogroup" aria-labelledby="glass-style-label">
+                    <button class="theme-preview-card" type="button" role="radio" aria-checked="false" data-control-style="frosted-glass">
+                      <span class="glass-sample" aria-hidden="true"><span class="sample-pill">Nimble</span></span>
+                      <span class="theme-preview-footer">
+                        <span class="theme-preview-title">Frosted Glass</span>
+                        <span class="theme-preview-radio" aria-hidden="true"></span>
+                      </span>
+                    </button>
+                    <button class="theme-preview-card" type="button" role="radio" aria-checked="true" data-control-style="liquid-glass">
+                      <span class="glass-sample" aria-hidden="true"><span class="sample-pill">Nimble</span></span>
+                      <span class="theme-preview-footer">
+                        <span class="theme-preview-title">Liquid Glass</span>
+                        <span class="theme-preview-radio" aria-hidden="true"></span>
+                      </span>
+                    </button>
                   </div>
+                </div>
 
-                  <div class="appearance-style-group is-upcoming" data-control-style="frosted-glass" aria-disabled="true">
-                    <div class="appearance-style-header">
-                      <div class="appearance-style-meta">
-                        <div class="appearance-style-title-row">
-                          <h3 class="appearance-style-title">Frosted Glass</h3>
-                          <span class="appearance-style-badge">Coming soon</span>
-                        </div>
-                        <p class="appearance-style-copy">Soft diffused acrylic chrome with deeper backdrop blur</p>
-                      </div>
-                    </div>
+                <div class="settings-toggle-row linux-appearance">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-prefer-dark-sites">Prefer dark mode on websites</label>
+                    <p>Use the site's dark theme when it follows the system setting.</p>
                   </div>
-
-                  <div class="appearance-style-group is-upcoming" data-control-style="liquid-glass" aria-disabled="true">
-                    <div class="appearance-style-header">
-                      <div class="appearance-style-meta">
-                        <div class="appearance-style-title-row">
-                          <h3 class="appearance-style-title">Liquid Glass</h3>
-                          <span class="appearance-style-badge">Coming soon</span>
-                        </div>
-                        <p class="appearance-style-copy">Refractive specular glass controls with luminous edge depth</p>
-                      </div>
-                    </div>
+                  <button id="pref-prefer-dark-sites" class="nimble-switch" type="button" role="switch" aria-checked="false"><span aria-hidden="true"></span></button>
+                </div>
+                <div class="settings-toggle-row linux-appearance">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-translucent-browser">Translucent browser</label>
+                    <p>Show your desktop through Nimble, including web pages. Blur depends on your desktop settings.</p>
+                  </div>
+                  <button id="pref-translucent-browser" class="nimble-switch" type="button" role="switch" aria-checked="false"><span aria-hidden="true"></span></button>
+                </div>
+                <div class="settings-toggle-row linux-appearance opacity-row">
+                  <div class="settings-toggle-copy">
+                    <label for="pref-browser-opacity">Browser opacity</label>
+                  </div>
+                  <div class="opacity-control">
+                    <input type="range" min="40" max="100" step="1" value="88" id="pref-browser-opacity" disabled />
+                    <output for="pref-browser-opacity" id="browser-opacity-value">88%</output>
                   </div>
                 </div>
 
@@ -1645,8 +1651,17 @@
       <div id="tab-strip" class="tab-strip" role="list" aria-label="Open tabs">
         <div id="tab-drop-marker" class="tab-drop-marker" hidden aria-hidden="true"></div>
       </div>
-      <button id="btn-new-tab" class="chrome-button add-tab" type="button"
-        aria-label="New tab" title="New tab (Ctrl+T)"><span>New tab</span></button>
+      <div class="tab-actions">
+        <button id="btn-toggle-tab-names" class="chrome-button" type="button" aria-controls="tab-strip"
+          aria-label="Hide tab names" title="Hide tab names" aria-expanded="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+            <rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16"/>
+            <path class="rail-chevron" d="m16.5 9-3 3 3 3"/>
+          </svg>
+        </button>
+        <button id="btn-new-tab" class="chrome-button add-tab" type="button"
+          aria-label="New tab" title="New tab (Ctrl+T)"><span>New tab</span></button>
+      </div>
       <div id="window-drag" class="window-drag"></div>
       <div id="tab-detach-indicator" class="tab-detach-indicator" hidden aria-live="polite"></div>
       <div id="workspace-status" class="workspace-status" role="status">

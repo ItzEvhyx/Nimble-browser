@@ -29,6 +29,8 @@ export function enhanceNativeSelect(selectEl: HTMLSelectElement): CustomDropdown
   const menu = document.createElement("div");
   menu.className = "nimble-dropdown-menu";
   menu.setAttribute("role", "listbox");
+  menu.id = selectEl.id + "-options";
+  trigger.setAttribute("aria-controls", menu.id);
   menu.hidden = true;
 
   // Associate existing <label for="selectId"> with the visible trigger.
@@ -96,6 +98,7 @@ export function enhanceNativeSelect(selectEl: HTMLSelectElement): CustomDropdown
   };
 
   const sync = (): void => {
+    trigger.disabled = selectEl.disabled;
     const currentOpt =
       Array.from(selectEl.options).find((o) => o.value === selectEl.value) ?? selectEl.options[0];
     labelEl.textContent = currentOpt?.textContent ?? "";
@@ -146,6 +149,7 @@ export function enhanceNativeSelect(selectEl: HTMLSelectElement): CustomDropdown
   const closeSelf = () => close(false);
 
   const open = (): void => {
+    if (selectEl.disabled) return;
     if (activeCloseFn && activeCloseFn !== closeSelf) {
       activeCloseFn();
     }

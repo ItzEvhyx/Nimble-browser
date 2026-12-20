@@ -148,7 +148,7 @@ use crate::suggestions::{
 #[cfg(target_os = "linux")]
 use crate::tab_actions::{apply_tab_mute, record_committed_url, select_clicked_split_pane};
 use crate::tab_drag::{TabDragPayload, TabDropSlot};
-use crate::tab_layout::{SplitView, TabUi, rail_width, site_origin};
+use crate::tab_layout::{SplitView, TabUi, site_origin};
 use crate::task_manager::{
     CpuSampler, TaskManagerSnapshot, TaskManagerTabEntry, collect_process_entries,
 };
@@ -724,6 +724,7 @@ enum TabAction {
         id: u64,
     },
     ToggleVertical,
+    ToggleCollapsedTabs,
     Split {
         id: u64,
         partner: Option<u64>,
@@ -4528,7 +4529,7 @@ fn recompute_layout_and_visibility(
         vw,
         vh,
         layout,
-        preferences.vertical_tabs,
+        preferences,
         tab_count,
         fullscreen,
         app_mode,
@@ -4918,6 +4919,7 @@ fn recompute_window_in_browser(
     let inner = windows.get_mut(win)?;
     if let Some(private) = private_session.as_mut() {
         private.preferences.ui_scale_percent = preferences.ui_scale_percent;
+        private.preferences.glass_style = preferences.glass_style;
     }
     let (downloads, preferences, wallpapers, site_permissions) =
         if let Some(id) = inner.private_session_id {
@@ -10442,7 +10444,6 @@ fn handle_inspector_open_or_attach(
 
     let (snapshot, plan) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        let vertical_tabs = browser.preferences_for(win).vertical_tabs;
         let Some(inner) = browser.windows.get_mut(win) else {
             return false;
         };
@@ -10457,7 +10458,7 @@ fn handle_inspector_open_or_attach(
             inner.snapshot.viewport.width,
             inner.snapshot.viewport.height,
             inner.snapshot.browser_layout,
-            vertical_tabs,
+            &inner.snapshot.preferences,
             inner.snapshot.tabs.len(),
             inner.snapshot.fullscreen,
             inner.snapshot.app_mode,
@@ -14029,7 +14030,7 @@ fn open_browser_window(
                     initial_viewport.width,
                     initial_viewport.height,
                     effective_layout,
-                    preferences.vertical_tabs,
+                    preferences,
                     1,
                     false,
                     false,
@@ -14128,7 +14129,10 @@ fn open_browser_window(
 
     #[cfg(target_os = "linux")]
     {
-        win_builder = win_builder.inner_size(initial_viewport.width, initial_viewport.height);
+        win_builder = win_builder
+            .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
+            .inner_size(initial_viewport.width, initial_viewport.height);
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -16958,7 +16962,7 @@ pub(crate) fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
         viewport.width,
         viewport.height,
         snapshot.browser_layout,
-        snapshot.preferences.vertical_tabs,
+        &snapshot.preferences,
         snapshot.tabs.len(),
         snapshot.fullscreen,
         snapshot.app_mode,
@@ -17006,7 +17010,7 @@ pub(crate) fn sync_chrome_input_from_state(app: &AppHandle, win: &str) {
         rects.push(LogicalRect {
             x: 0.0,
             y: page_top,
-            width: rail_width(viewport.width),
+            width: base_content.x,
             height: viewport.height - page_top,
         });
     }
@@ -19504,6 +19508,33 @@ fn effective_window_appearance(appearance: AppearanceMode, private_mode: bool) -
     }
 }
 
+#[cfg(target_os = "linux")]
+fn set_browser_opacity(window: tauri::Window, percent: u32) {
+    let app = window.app_handle().clone();
+    run_on_gtk_main_now(&app, move || {
+        if let Ok(native) = window.gtk_window() {
+            let alpha = f64::from(preferences::normalize_browser_opacity(percent)) / 100.0;
+            gtk::prelude::WidgetExt::set_opacity(&native, alpha);
+        }
+    });
+}
+
+// Preview just the requesting window. Only a committed change writes the profile.
+#[tauri::command]
+fn preview_browser_opacity(
+    percent: u32,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    #[cfg(target_os = "linux")]
+    set_browser_opacity(webview.window(), percent);
+    #[cfg(not(target_os = "linux"))]
+    let _ = percent;
+    Ok(())
+}
+
 fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
     let state = app.state::<ShellState>();
     let window_appearances: Vec<(String, AppearanceMode)> = {
@@ -19520,6 +19551,7 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
             .collect()
     };
 
+    #[cfg(not(target_os = "linux"))]
     for (win_label, win_appearance) in &window_appearances {
         let bg = match win_appearance {
             AppearanceMode::Dark => tauri::window::Color(31, 31, 35, 255),
@@ -19531,6 +19563,31 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
     }
     #[cfg(target_os = "linux")]
     {
+        let (prefer_dark, opacity) = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            let prefs = &browser.preferences;
+            (
+                prefs.prefer_dark_sites,
+                if prefs.translucent_browser {
+                    prefs.browser_opacity
+                } else {
+                    100
+                },
+            )
+        };
+        // WebKitGTK follows GTK's application-wide theme for CSS and matchMedia.
+        // Passing None restores the desktop preference for all content views.
+        if let Some(window) = window_appearances
+            .iter()
+            .find_map(|(label, _)| app.get_window(label))
+        {
+            let _ = window.set_theme(prefer_dark.then_some(tauri::Theme::Dark));
+        }
+        for (label, _) in &window_appearances {
+            if let Some(window) = app.get_window(label) {
+                set_browser_opacity(window, opacity);
+            }
+        }
         let menu_css = context_menu_css_for_appearance(appearance);
         run_on_gtk_main_now(app, move || {
             use gtk::prelude::{CssProviderExt, StyleContextExt, WidgetExt};
@@ -21853,7 +21910,7 @@ fn open_inspector_for_active_tab(
             inner.snapshot.viewport.width,
             inner.snapshot.viewport.height,
             inner.snapshot.browser_layout,
-            inner.snapshot.preferences.vertical_tabs,
+            &inner.snapshot.preferences,
             inner.snapshot.tabs.len(),
             inner.snapshot.fullscreen,
             inner.snapshot.app_mode,
@@ -21970,7 +22027,7 @@ fn apply_inspector_action(
                 current.viewport.width,
                 current.viewport.height,
                 current.browser_layout,
-                current.preferences.vertical_tabs,
+                &current.preferences,
                 current.tabs.len(),
                 current.fullscreen,
                 current.app_mode,
@@ -24559,7 +24616,7 @@ pub fn run() {
                 initial_viewport.width,
                 initial_viewport.height,
                 effective_browser_layout,
-                initial_preferences.vertical_tabs,
+                &initial_preferences,
                 initial_tab_count,
                 false,
                 startup.app_mode,
@@ -24746,8 +24803,10 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             {
-                main_win_builder =
-                    main_win_builder.inner_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT);
+                main_win_builder = main_win_builder
+                    .transparent(true)
+                    .background_color(tauri::window::Color(0, 0, 0, 0))
+                    .inner_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT);
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -24921,6 +24980,7 @@ pub fn run() {
             remove_history_entry,
             clear_history,
             set_page_zoom,
+            preview_browser_opacity,
             update_preferences,
             save_browser_layout_and_restart,
             inspect_active_page,

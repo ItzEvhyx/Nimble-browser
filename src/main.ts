@@ -14,6 +14,7 @@ import {
   isDockedBrowserLayout,
   normalizeBrowserLayout,
 } from "./browserLayout";
+import { enhanceNativeSelect } from "./customDropdown";
 import { alignBackdrop } from "./glassBackdrop";
 import { createInspectorControls } from "./inspectorControls";
 import { createAppLifecycle } from "./appLifecycle";
@@ -156,6 +157,7 @@ const tabBarEl = document.querySelector(".tab-bar") as HTMLElement;
 const tabStrip = document.getElementById("tab-strip") as HTMLDivElement;
 const tabDropMarker = document.getElementById("tab-drop-marker") as HTMLElement;
 const tabTemplate = document.getElementById("tab-template") as HTMLTemplateElement;
+const toggleTabNames = document.getElementById("btn-toggle-tab-names") as HTMLButtonElement;
 const newTabBtn = document.getElementById("btn-new-tab") as HTMLButtonElement;
 const dragArea = document.getElementById("window-drag") as HTMLElement;
 const tabDetachIndicator = document.getElementById("tab-detach-indicator") as HTMLElement;
@@ -180,6 +182,13 @@ const historyPageEmpty = document.getElementById("history-page-empty") as HTMLEl
 const historyPageEmptyTitle = document.getElementById("history-page-empty-title") as HTMLElement;
 const historyPageEmptyCopy = document.getElementById("history-page-empty-copy") as HTMLElement;
 
+const DEFAULT_GLASS_STYLE = "liquid-glass";
+const uiScaleSelect = document.getElementById("pref-ui-scale-select") as HTMLSelectElement;
+const uiScaleDropdown = enhanceNativeSelect(uiScaleSelect);
+const opacitySlider = document.getElementById("pref-browser-opacity") as HTMLInputElement;
+const opacityValue = document.getElementById("browser-opacity-value") as HTMLOutputElement;
+let opacityPreviewFrame = 0;
+let previewingOpacity = false;
 const settingsPageStage = document.getElementById("settings-page-stage") as HTMLElement;
 const settingsSavedPill = document.getElementById("settings-saved-pill") as HTMLElement;
 const settingsDlDirForm = document.getElementById("settings-dl-dir-form") as HTMLFormElement;
@@ -1442,7 +1451,8 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
 
   const activeChanged =
     latestSnapshot?.activeTab !== state.activeTab ||
-    latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs;
+    latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs ||
+    latestSnapshot.preferences.collapsedVerticalTabs !== state.preferences.collapsedVerticalTabs;
   const activeTabEl = tabItems.get(state.activeTab) ?? null;
   const activeWasNewlyCreated = Boolean(activeTabEl && newlyCreated.includes(activeTabEl));
 
@@ -3628,8 +3638,18 @@ function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): 
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-startup]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.prefStartup === prefs.startup));
   }
-  const uiScaleSelect = document.getElementById("pref-ui-scale-select") as HTMLSelectElement;
   uiScaleSelect.value = String(prefs.uiScalePercent ?? 100);
+  uiScaleDropdown.sync();
+  for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-control-style]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.controlStyle === (prefs.glassStyle ?? DEFAULT_GLASS_STYLE)));
+  }
+  document.getElementById("pref-prefer-dark-sites")!.setAttribute("aria-checked", String(!!prefs.preferDarkSites));
+  document.getElementById("pref-translucent-browser")!.setAttribute("aria-checked", String(!!prefs.translucentBrowser));
+  opacitySlider.disabled = !prefs.translucentBrowser;
+  if (!previewingOpacity) {
+    opacitySlider.value = String(prefs.browserOpacity ?? 88);
+    opacityValue.value = opacitySlider.value + "%";
+  }
   const previewsEnabled = prefs.tabHoverPreviews ?? true;
   const previewsToggle = document.getElementById("pref-tab-hover-previews") as HTMLButtonElement;
   const memoryToggle = document.getElementById("pref-tab-hover-preview-memory") as HTMLButtonElement;
@@ -3789,6 +3809,10 @@ async function patchPreferences(update: {
   tabHoverPreviews?: boolean;
   tabHoverPreviewMemory?: boolean;
   uiScalePercent?: number;
+  glassStyle?: UserPreferences["glassStyle"];
+  preferDarkSites?: boolean;
+  translucentBrowser?: boolean;
+  browserOpacity?: number;
 }): Promise<boolean> {
   try {
     settingsDlDirError.hidden = true;
@@ -4252,6 +4276,7 @@ function render(state: ShellSnapshot): void {
   const changedTab = latestSnapshot !== null && latestSnapshot.activeTab !== state.activeTab;
   const uiScaleChanged = previous?.preferences.uiScalePercent !== state.preferences.uiScalePercent;
   const tabGeometryChanged = !latestSnapshot || uiScaleChanged || state.preferences.verticalTabs !== latestSnapshot.preferences.verticalTabs
+    || state.preferences.collapsedVerticalTabs !== latestSnapshot.preferences.collapsedVerticalTabs
     || state.tabs.length !== latestSnapshot.tabs.length
     || state.tabs.some((tab, index) => latestSnapshot?.tabs[index]?.id !== tab.id || latestSnapshot.tabs[index].pinned !== tab.pinned);
   const changedWorkspace = latestSnapshot !== null
@@ -4264,6 +4289,13 @@ function render(state: ShellSnapshot): void {
   const sidebarMoved = latestSnapshot?.sidebarRect.x !== state.sidebarRect.x;
 
   setDatasetIfChanged(document.body, "tabLayout", state.preferences.verticalTabs ? "vertical" : "horizontal");
+  const collapsed = state.preferences.verticalTabs && !!state.preferences.collapsedVerticalTabs;
+  setDatasetIfChanged(document.body, "tabsCollapsed", String(collapsed));
+  if (tabGeometryChanged) {
+    toggleTabNames.title = collapsed ? "Show tab names" : "Hide tab names";
+    toggleTabNames.setAttribute("aria-label", toggleTabNames.title);
+    toggleTabNames.setAttribute("aria-expanded", String(!collapsed));
+  }
   const layoutChanged = latestSnapshot !== null && latestSnapshot.preferences.verticalTabs !== state.preferences.verticalTabs;
   renderTabs(state, !changedWorkspace && !layoutChanged);
   if (state.sidebarOpen) {
@@ -4306,6 +4338,7 @@ function render(state: ShellSnapshot): void {
   const nextShelf = centeredShelfCollapsed ? "collapsed" : "visible";
   const nextDockedStr = String(isDockedChrome);
   setDatasetIfChanged(document.documentElement, "appearance", nextAppearance);
+  setDatasetIfChanged(document.documentElement, "glassStyle", state.preferences.glassStyle ?? DEFAULT_GLASS_STYLE);
   extensionHost.syncAppearance(nextAppearance);
   setDatasetIfChanged(document.documentElement, "browserLayout", effectiveBrowserLayout);
   setDatasetIfChanged(document.documentElement, "dockedChrome", nextDockedStr);
@@ -4741,6 +4774,7 @@ async function triggerOverlay(overlay: ActiveOverlay): Promise<void> {
 async function init(): Promise<void> {
   mountIcons();
   useAddressIconFallback(addressLeadingIcon);
+  toggleTabNames.addEventListener("click", () => void runTabAction({ kind: "toggle-collapsed-tabs" }));
   newTabBtn.addEventListener("click", () => void runTabAction({ kind: "new" }));
   tabStrip.addEventListener("scroll", () => {
     tabHoverPreview.close();
@@ -5769,18 +5803,45 @@ async function init(): Promise<void> {
   });
 
   // Settings page controls
-  const uiScaleSelect = document.getElementById("pref-ui-scale-select") as HTMLSelectElement;
+  for (const button of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-control-style]")) {
+    button.addEventListener("click", () => {
+      void patchPreferences({ glassStyle: button.dataset.controlStyle as UserPreferences["glassStyle"] });
+    });
+  }
+  opacitySlider.addEventListener("input", () => {
+    previewingOpacity = true;
+    opacityValue.value = opacitySlider.value + "%";
+    if (opacityPreviewFrame) return;
+    opacityPreviewFrame = requestAnimationFrame(() => {
+      opacityPreviewFrame = 0;
+      void invoke("preview_browser_opacity", { percent: opacitySlider.valueAsNumber }).catch(showShellToast);
+    });
+  });
+  opacitySlider.addEventListener("change", async () => {
+    cancelAnimationFrame(opacityPreviewFrame);
+    opacityPreviewFrame = 0;
+    previewingOpacity = false;
+    if (!await patchPreferences({ browserOpacity: opacitySlider.valueAsNumber }) && latestSnapshot) {
+      const prefs = latestSnapshot.preferences;
+      renderSettingsPage(prefs, latestSnapshot.shields);
+      void invoke("preview_browser_opacity", { percent: prefs.translucentBrowser ? prefs.browserOpacity : 100 });
+    }
+  });
   uiScaleSelect.addEventListener("change", async () => {
     const percent = Number(uiScaleSelect.value);
     uiScaleSelect.disabled = true;
+    uiScaleDropdown.sync();
     try {
       const saved = await patchPreferences({ uiScalePercent: percent });
       if (!saved && latestSnapshot) uiScaleSelect.value = String(latestSnapshot.preferences.uiScalePercent ?? 100);
     } finally {
       uiScaleSelect.disabled = false;
+      uiScaleDropdown.sync();
     }
   });
   for (const [id, key] of [
+    ["pref-prefer-dark-sites", "preferDarkSites"],
+    ["pref-translucent-browser", "translucentBrowser"],
     ["pref-tab-hover-previews", "tabHoverPreviews"],
     ["pref-tab-hover-preview-memory", "tabHoverPreviewMemory"],
   ] as const) {
