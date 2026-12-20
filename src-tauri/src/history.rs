@@ -339,7 +339,7 @@ mod tests {
         ] {
             assert!(
                 !serialized.contains(secret),
-                "serialized history must not contain `{secret}`"
+                "serialized history must not contain synthetic sensitive marker"
             );
         }
         assert!(serialized.contains("https://app.example.test/oauth/callback?tab=home"));

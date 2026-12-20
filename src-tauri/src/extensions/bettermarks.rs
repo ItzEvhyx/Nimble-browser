@@ -1167,7 +1167,7 @@ mod tests {
         ] {
             assert!(
                 !raw.contains(secret),
-                "state.json must not contain secret marker `{secret}`"
+                "state.json must not contain synthetic sensitive marker"
             );
         }
 

@@ -408,7 +408,7 @@ mod tests {
         ] {
             assert!(
                 !serialized.contains(secret),
-                "serialized session must not contain `{secret}`"
+                "serialized session must not contain synthetic sensitive marker"
             );
         }
 

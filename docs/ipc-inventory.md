@@ -112,11 +112,11 @@ All 108 commands are declared in `src-tauri/build.rs`, granted exclusively to `[
 | Command | Direction | Privilege | Input Schema & Validation |
 | --- | --- | --- | --- |
 | `list_saved_logins` | Shell → Browser | `shell-regular` | `(none)` (returns summaries without plaintext passwords) |
-| `save_login_credential` | Shell → Browser | `shell-regular` | `origin: String` (HTTP/HTTPS origin), `username: String`, `email: Option<String>`, `site_name: Option<String>`, `password: String` |
+| `save_login_credential` | Shell → Browser | `shell-regular` | `origin: String` (HTTP/HTTPS origin), `username: String`, `email: Option<String>`, `site_name: Option<String>`, `credential_secret: String` |
 | `delete_saved_login` | Shell → Browser | `shell-regular` | `id: u64` |
 | `reveal_login_password` | Shell → Browser | `shell-regular` | `id: u64` |
 | `copy_login_password` | Shell → Browser | `shell-regular` | `id: u64` |
-| `respond_save_password_prompt` | Shell → Browser | `shell-regular` (on save/never) | `save: bool`, `never: Option<bool>`, `username: Option<String>`, `email: Option<String>`, `password: Option<String>`, `site_name: Option<String>` (preserves retry prompt on vault failure; rejects missing prompt) |
+| `respond_save_password_prompt` | Shell → Browser | `shell-regular` (on save/never) | `save: bool`, `never: Option<bool>`, `username: Option<String>`, `email: Option<String>`, `credential_secret: Option<String>`, `site_name: Option<String>` (preserves retry prompt on vault failure; rejects missing prompt) |
 | `autofill_active_tab` | Shell → Browser | `shell-regular` | `login_id: Option<u64>` (origin-matched against committed active tab URL) |
 
 ### Settings, Wallpapers, Tools, QR, Save Page, DevTools & System

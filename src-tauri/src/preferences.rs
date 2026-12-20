@@ -950,7 +950,7 @@ mod tests {
             for secret in secrets {
                 assert!(
                     !err.contains(secret),
-                    "error message must not echo sensitive marker `{secret}`"
+                    "error message must not echo synthetic sensitive marker"
                 );
             }
             // Existing endpoint and unrelated preferences stay intact (no silent redirect to Google).

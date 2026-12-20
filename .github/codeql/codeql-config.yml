@@ -11,6 +11,7 @@ paths-ignore:
   - node_modules
   - src-tauri/target
   - src-tauri/tests
+  - src-tauri/src/passwords_tests.rs
   - src-tauri/src/updater_tests.rs
   - src-tauri/src/phase11_parser_tests.rs
   - tests

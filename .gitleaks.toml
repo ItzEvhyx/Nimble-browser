@@ -37,7 +37,10 @@ regexes = [
 [[allowlists]]
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['''(?:^|/)src\-tauri/src/passwords\.rs$''']
+paths = [
+  '''(?:^|/)src\-tauri/src/passwords\.rs$''',
+  '''(?:^|/)src\-tauri/src/passwords_tests\.rs$''',
+]
 regexTarget = "secret"
 regexes = [
   '''^0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff$''',
@@ -48,6 +51,7 @@ regexes = [
   '''^444455556666777788889999aaaabbbbccccddddeeeeffff0000111122223333$''',
   '''^55556666777788889999aaaabbbbccccddddeeeeffff00001111222233334444$''',
   '''^6666777788889999aaaabbbbccccddddeeeeffff000011112222333344445555$''',
+  '''^77776666555544443333222211110000fedcba9876543210fedcba9876543210$''',
 ]
 
 [[allowlists]]

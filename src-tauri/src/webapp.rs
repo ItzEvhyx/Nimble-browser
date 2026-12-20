@@ -429,7 +429,7 @@ mod tests {
         for secret in ["alice", "fakeWebPass", "fake_tok_99", "fake_title_tok"] {
             assert!(
                 !entry.contains(secret),
-                "desktop entry must not contain `{secret}`"
+                "desktop entry must not contain synthetic sensitive marker"
             );
         }
 

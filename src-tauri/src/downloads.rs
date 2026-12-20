@@ -969,7 +969,7 @@ mod tests {
         ] {
             assert!(
                 !serialized.contains(secret),
-                "serialized downloads must not contain `{secret}`"
+                "serialized downloads must not contain synthetic sensitive marker"
             );
         }
         assert!(serialized.contains("https://cdn.example.test/releases/archive.zip?version=2.1"));
@@ -1016,7 +1016,7 @@ mod tests {
         ] {
             assert!(
                 !motw.contains(secret),
-                "Zone.Identifier must not contain `{secret}`"
+                "Zone.Identifier must not contain synthetic sensitive marker"
             );
         }
     }

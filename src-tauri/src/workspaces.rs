@@ -650,7 +650,7 @@ mod tests {
         ] {
             assert!(
                 !serialized.contains(secret),
-                "serialized workspace json must not contain `{secret}`"
+                "serialized workspace json must not contain synthetic sensitive marker"
             );
         }
 

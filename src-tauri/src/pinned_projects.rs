@@ -367,7 +367,7 @@ mod tests {
         ] {
             assert!(
                 !raw.contains(secret),
-                "pinned projects file must not contain secret `{secret}`"
+                "pinned projects file must not contain synthetic sensitive marker"
             );
         }
 

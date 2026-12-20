@@ -1808,7 +1808,7 @@ export function createPowerControls(options: PowerControlsOptions) {
         username: loginUserInput.value.trim(),
         email: loginEmailInput.value.trim() || null,
         siteName: null,
-        password: loginPassInput.value,
+        credentialSecret: loginPassInput.value,
       });
       loginOriginInput.value = "";
       loginUserInput.value = "";
@@ -1855,7 +1855,7 @@ export function createPowerControls(options: PowerControlsOptions) {
         never: false,
         username: savePwUsernameInput.value.trim() || null,
         email: savePwEmailInput.value.trim() || null,
-        password: savePwPasswordInput.value || null,
+        credentialSecret: savePwPasswordInput.value || null,
         siteName: null,
       });
       lastRenderedSavePromptKey = "";
@@ -1874,7 +1874,7 @@ export function createPowerControls(options: PowerControlsOptions) {
         never: true,
         username: null,
         email: null,
-        password: null,
+        credentialSecret: null,
         siteName: null,
       });
       lastRenderedSavePromptKey = "";
@@ -1896,7 +1896,7 @@ export function createPowerControls(options: PowerControlsOptions) {
         never: false,
         username: null,
         email: null,
-        password: null,
+        credentialSecret: null,
         siteName: null,
       });
       lastRenderedSavePromptKey = "";

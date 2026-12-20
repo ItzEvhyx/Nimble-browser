@@ -242,22 +242,64 @@ class BgCropController {
     this.frame.style.aspectRatio = `${this.preset.outputWidth} / ${this.preset.outputHeight}`;
     this.frame.style.borderRadius = `${this.preset.borderRadius}px`;
 
-    this.objectUrl = URL.createObjectURL(file);
-    this.imgEl.onload = () => {
-      this.imgNaturalW = this.imgEl.naturalWidth;
-      this.imgNaturalH = this.imgEl.naturalHeight;
-      this.frameW = this.preset.maxPreviewWidth;
-      this.frameH = Math.round((this.frameW * this.preset.outputHeight) / this.preset.outputWidth);
-      this.frame.style.width = `${this.frameW}px`;
-      this.frame.style.height = `${this.frameH}px`;
-      this.resetView();
-      this.showModal();
-    };
-    this.imgEl.onerror = () => {
+    const allowedRasterTypes = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/gif",
+      "image/avif",
+    ]);
+    if (file.type && !allowedRasterTypes.has(file.type.toLowerCase())) {
       this.cleanup();
       options.onCancel?.();
-    };
-    this.imgEl.src = this.objectUrl;
+      return;
+    }
+
+    // Decode into raw raster pixels via createImageBitmap and re-encode onto a canvas so
+    // untrusted SVG/HTML/polyglot file bytes are never passed directly to img.src.
+    void createImageBitmap(file)
+      .then((bitmap) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          bitmap.close();
+          throw new Error("2d context unavailable");
+        }
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        return new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob((blob) => {
+            if (blob) resolve(blob);
+            else reject(new Error("failed to encode sanitized raster blob"));
+          }, "image/png");
+        });
+      })
+      .then((sanitizedBlob) => {
+        this.objectUrl = URL.createObjectURL(sanitizedBlob);
+        this.imgEl.onload = () => {
+          this.imgNaturalW = this.imgEl.naturalWidth;
+          this.imgNaturalH = this.imgEl.naturalHeight;
+          this.frameW = this.preset.maxPreviewWidth;
+          this.frameH = Math.round(
+            (this.frameW * this.preset.outputHeight) / this.preset.outputWidth,
+          );
+          this.frame.style.width = `${this.frameW}px`;
+          this.frame.style.height = `${this.frameH}px`;
+          this.resetView();
+          this.showModal();
+        };
+        this.imgEl.onerror = () => {
+          this.cleanup();
+          options.onCancel?.();
+        };
+        this.imgEl.src = this.objectUrl;
+      })
+      .catch(() => {
+        this.cleanup();
+        options.onCancel?.();
+      });
   }
 }
 

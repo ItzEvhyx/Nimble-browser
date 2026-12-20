@@ -553,7 +553,12 @@ pub fn is_windows_dacl_sddl_private(sddl: &str, user_sid: &str, require_dir_inhe
         match ace_type {
             "A" => {
                 let is_system = trustee == "SY" || trustee == "S-1-5-18";
-                let is_user = trustee == user_sid || (user_sid == "S-1-5-18" && is_system);
+                let is_local_admin_alias = trustee == "LA"
+                    && user_sid.starts_with("S-1-5-21-")
+                    && user_sid.ends_with("-500");
+                let is_user = trustee == user_sid
+                    || (user_sid == "S-1-5-18" && is_system)
+                    || is_local_admin_alias;
                 if !is_system && !is_user {
                     return false;
                 }
@@ -570,7 +575,11 @@ pub fn is_windows_dacl_sddl_private(sddl: &str, user_sid: &str, require_dir_inhe
                 }
             }
             "D" => {
+                let is_local_admin_alias = trustee == "LA"
+                    && user_sid.starts_with("S-1-5-21-")
+                    && user_sid.ends_with("-500");
                 if trustee == user_sid
+                    || is_local_admin_alias
                     || trustee == "WD"
                     || trustee == "S-1-1-0"
                     || trustee == "AU"

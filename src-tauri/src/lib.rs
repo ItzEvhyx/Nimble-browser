@@ -20430,7 +20430,7 @@ fn save_login_credential(
     username: String,
     email: Option<String>,
     site_name: Option<String>,
-    password: String,
+    credential_secret: String,
     webview: Webview,
     app: AppHandle,
     state: State<'_, ShellState>,
@@ -20440,9 +20440,14 @@ fn save_login_credential(
     let now_ms = now_epoch_ms();
     let created = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
-        browser
-            .passwords
-            .upsert(origin, username, email, site_name, password, now_ms)?
+        browser.passwords.upsert(
+            origin,
+            username,
+            email,
+            site_name,
+            credential_secret,
+            now_ms,
+        )?
     };
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {});
     Ok(created)
@@ -20581,7 +20586,7 @@ fn respond_save_password_prompt(
     never: Option<bool>,
     username: Option<String>,
     email: Option<String>,
-    password: Option<String>,
+    credential_secret: Option<String>,
     site_name: Option<String>,
     webview: Webview,
     app: AppHandle,
@@ -20607,7 +20612,7 @@ fn respond_save_password_prompt(
             never,
             username,
             email,
-            password,
+            credential_secret,
             site_name,
             now_ms,
         )?;

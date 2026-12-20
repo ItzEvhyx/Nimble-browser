@@ -793,16 +793,32 @@ export function auditReleaseConfig({ rootDir = process.cwd(), extraConfigs = [] 
     auditPlistOrEntitlements(plistPath, resolvedRoot, findings);
   }
 
+  const readRegularFileUtf8 = (filePath) => {
+    let fd;
+    try {
+      fd = fs.openSync(filePath, "r");
+    } catch {
+      return null;
+    }
+    try {
+      if (!fs.fstatSync(fd).isFile()) return null;
+      return fs.readFileSync(fd, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+
   // Linux .desktop files
   const packagingDir = path.join(resolvedRoot, "packaging");
   if (fs.existsSync(packagingDir) && fs.statSync(packagingDir).isDirectory()) {
     for (const name of fs.readdirSync(packagingDir).sort()) {
       if (!name.endsWith(".desktop")) continue;
       const fullPath = path.join(packagingDir, name);
-      if (!fs.statSync(fullPath).isFile()) continue;
+      const rawDesktop = readRegularFileUtf8(fullPath);
+      if (rawDesktop === null) continue;
       const label = relPath(resolvedRoot, fullPath);
       auditedFiles.push(label);
-      scanTextForBannedFlags(fs.readFileSync(fullPath, "utf8"), label, findings);
+      scanTextForBannedFlags(rawDesktop, label, findings);
     }
   }
 
@@ -812,10 +828,11 @@ export function auditReleaseConfig({ rootDir = process.cwd(), extraConfigs = [] 
     for (const name of fs.readdirSync(winDir).sort()) {
       if (!/\.(nsh|wxs|nsi)$/i.test(name)) continue;
       const fullPath = path.join(winDir, name);
-      if (!fs.statSync(fullPath).isFile()) continue;
+      const rawWin = readRegularFileUtf8(fullPath);
+      if (rawWin === null) continue;
       const label = relPath(resolvedRoot, fullPath);
       auditedFiles.push(label);
-      scanTextForBannedFlags(fs.readFileSync(fullPath, "utf8"), label, findings);
+      scanTextForBannedFlags(rawWin, label, findings);
     }
   }
 
