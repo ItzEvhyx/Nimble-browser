@@ -85,22 +85,30 @@ require_symbol() {
 }
 
 find_test_binary() {
-  local deps_dir="$1"
+  local search_dir="$1"
   local prefix="$2"
   local candidate
   local found=""
 
   shopt -s nullglob
-  for candidate in "$deps_dir/${prefix}-"*; do
-    if [[ -f "$candidate" && -x "$candidate" ]]; then
+  for candidate in "$search_dir/deps/${prefix}-"* "$search_dir/${prefix}-"*; do
+    if [[ -f "$candidate" && -x "$candidate" && "$candidate" != *.d && "$candidate" != *.so && "$candidate" != *.rlib ]]; then
       found="$candidate"
       break
     fi
   done
   shopt -u nullglob
 
+  if [[ -z "$found" && -d "$search_dir" ]]; then
+    found="$(
+      find "$search_dir" -type f -perm -u+x -name "${prefix}-*" \
+        ! -name "*.d" ! -name "*.so" ! -name "*.rlib" ! -name "*.rmeta" \
+        | sort | head -n 1
+    )"
+  fi
+
   if [[ -z "$found" ]]; then
-    echo "ERROR: Could not locate compiled test binary matching ${prefix}-* in $deps_dir" >&2
+    echo "ERROR: Could not locate compiled test binary matching ${prefix}-* in $search_dir" >&2
     return 1
   fi
   printf '%s\n' "$found"
@@ -226,7 +234,7 @@ run_rust_asan() {
       --no-run
 
   local asan_test_bin
-  asan_test_bin="$(find_test_binary "$asan_target/$target_triple/debug/deps" 'phase11_service_and_ipc_contracts')"
+  asan_test_bin="$(find_test_binary "$asan_target/$target_triple/debug" 'phase11_service_and_ipc_contracts')"
   require_symbol "$asan_test_bin" '__asan_init' 'Rust ASan integration test binary'
 
   # System GTK/GLib/OpenSSL shared libraries loaded transitively by Tauri are uninstrumented,
@@ -256,7 +264,7 @@ run_rust_asan() {
       --no-run
 
   local asan_lib_bin
-  asan_lib_bin="$(find_test_binary "$asan_target/$target_triple/debug/deps" 'nimble_lib')"
+  asan_lib_bin="$(find_test_binary "$asan_target/$target_triple/debug" 'nimble_lib')"
   require_symbol "$asan_lib_bin" '__asan_init' 'Rust ASan library test binary'
 
   CARGO_TARGET_DIR="$asan_target" \
@@ -304,7 +312,7 @@ run_rust_tsan() {
       --no-run
 
   local tsan_test_bin
-  tsan_test_bin="$(find_test_binary "$tsan_target/$target_triple/debug/deps" 'phase11_service_and_ipc_contracts')"
+  tsan_test_bin="$(find_test_binary "$tsan_target/$target_triple/debug" 'phase11_service_and_ipc_contracts')"
   require_symbol "$tsan_test_bin" '__tsan_init' 'Rust TSan integration test binary'
 
   CARGO_TARGET_DIR="$tsan_target" \

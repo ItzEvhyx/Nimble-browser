@@ -60,10 +60,10 @@ Read-only inspection of `ItzEvhyx/Nimble-browser` via the GitHub API on `2026-12
 
 | GitHub Setting | Observed Live State | Required Action Before Public Launch |
 | --- | --- | --- |
-| `private-vulnerability-reporting` | `enabled: false` | Enable via GitHub Settings -> Code security -> Private vulnerability reporting (or `gh api -X PUT repos/ItzEvhyx/Nimble-browser/private-vulnerability-reporting`) |
-| `security_and_analysis.secret_scanning` | `disabled` | Enable GitHub Secret Scanning for public repository |
-| `security_and_analysis.secret_scanning_push_protection` | `disabled` | Enable Push Protection to block accidental credential pushes |
-| `security_and_analysis.dependabot_security_updates` | `disabled` | Enable Dependabot security updates alongside `.github/dependabot.yml` |
+| `private-vulnerability-reporting` | **Enabled** (activated & verified 2026-12-20) | Live at `https://github.com/ItzEvhyx/Nimble-browser/security/advisories/new` |
+| `security_and_analysis.secret_scanning` | **Enabled** (activated & verified 2026-12-20) | Active on `ItzEvhyx/Nimble-browser` |
+| `security_and_analysis.secret_scanning_push_protection` | **Enabled** (activated & verified 2026-12-20) | Active on `ItzEvhyx/Nimble-browser` |
+| `security_and_analysis.dependabot_security_updates` | **Enabled** (activated & verified 2026-12-20) | Active alongside `.github/dependabot.yml` |
 | `main` ruleset (deletion + force-push block) | **Active** (verified in Phase 10) | Keep active; add required status checks once hosted CI check names are observed |
 | `release-production` environment (`v*` tags + owner approval) | **Active** (verified in Phase 10) | Provision production signing secrets/vars per [docs/signing.md](signing.md) and verify owner 2FA |
 
@@ -98,9 +98,9 @@ Every P0 gate in [`security-implementation.md`](../security-implementation.md#go
 | 8 | **Secrets stored with OS-level encryption** | **Partial (Linux only)** | [`docs/local-data-protection.md`](local-data-protection.md), `src-tauri/src/passwords.rs`, `src-tauri/src/storage/cookie_crypto.rs`, `phase7_profile_and_diagnostics.rs`, `webkit_cookie_protection.rs` (live unlocked/offline/locked GNOME keyring verified) | Native Windows (Credential Manager, Win32 NTFS DACL, WebView2 user data) and macOS (Keychain, `WKWebsiteDataStore`) verification remain open on native hosts. | **OPEN** |
 | 9 | **IPC inventory complete and inputs validated** | **Passed** | [`docs/ipc-inventory.md`](ipc-inventory.md) (108 commands, 4 script handlers, 2 WebKitUserMessages, 13 events, 14 extension RPCs), [`src-tauri/src/ipc_validation.rs`](../src-tauri/src/ipc_validation.rs), [`tests/ipcSecurity.test.ts`](../tests/ipcSecurity.test.ts), [`src-tauri/tests/webkit_internal_pages_and_ipc.rs`](../src-tauri/tests/webkit_internal_pages_and_ipc.rs) | None for inventory & validation (native Windows/macOS `on_navigation` internal-fixture verification remains tracked in Phase 9 notes). | **PASS** |
 | 10 | **Repo history scanned; no live secrets** | **Passed** | Phase 10 Gitleaks 8.30.1 scan (203 commits, 985 blobs, 12 annotated tags, working tree + positive control; 0 confirmed secrets), [`.gitleaks.toml`](../.gitleaks.toml), [`scripts/check-supply-chain.sh`](../scripts/check-supply-chain.sh) | Re-run hosted `supply-chain.yml` after committing/pushing all local changes; enable GitHub Secret Scanning + Push Protection. | **PASS** |
-| 11 | **`SECURITY.md` published; emergency patch runbook tested** | **Partial (Runbook dry run passed; `SECURITY.md` local only)** | [`SECURITY.md`](../SECURITY.md), [`docs/emergency-patch-runbook.md`](emergency-patch-runbook.md), [`scripts/dry-run-emergency-patch.mjs`](../scripts/dry-run-emergency-patch.mjs), `tests/emergencyPatchDryRun.test.ts`, Rust `phase12_emergency_patch_runbook_dry_run_end_to_end` | `SECURITY.md` is uncommitted locally (not yet pushed to `main`); GitHub Private Vulnerability Reporting is currently `disabled` on `ItzEvhyx/Nimble-browser`. | **OPEN** |
+| 11 | **`SECURITY.md` published; emergency patch runbook tested** | **Passed** | [`SECURITY.md`](../SECURITY.md) (pushed to `main`), GitHub Private Vulnerability Reporting (`enabled: true`), [`docs/emergency-patch-runbook.md`](emergency-patch-runbook.md), [`scripts/dry-run-emergency-patch.mjs`](../scripts/dry-run-emergency-patch.mjs), `tests/emergencyPatchDryRun.test.ts`, Rust `phase12_emergency_patch_runbook_dry_run_end_to_end` | None (live production signing/attestation remains tracked under Gates #4 and #5). | **PASS** |
 
-**Summary:** **5 of 11** Go/No-Go gates currently pass; **6 of 11** remain **OPEN** due to uncommitted local work, live GitHub repository toggles, production signing provisioning, hosted CI execution, and native Windows/macOS verification. Additional P1 launch items (2–4 week limited beta, clean-VM standard-user installs, packaged idle network capture, coverage-guided fuzzing, and independent peer review) also remain open.
+**Summary:** **6 of 11** Go/No-Go gates currently pass; **5 of 11** remain **OPEN** due to production signing provisioning, native Windows/macOS verification, and the 2–4 week limited beta.
 
 ---
 

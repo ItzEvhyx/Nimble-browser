@@ -263,8 +263,7 @@ fn derive_subkey(master_key: &ZeroizingKey, kind: StoreKind) -> ZeroizingKey {
     hasher.update(kind.key_domain());
     hasher.update(master_key.as_bytes());
     let digest = hasher.finalize();
-    let mut key = [0u8; MASTER_KEY_BYTES];
-    key.copy_from_slice(&digest);
+    let key: [u8; MASTER_KEY_BYTES] = digest.into();
     ZeroizingKey::from_bytes(key)
 }
 

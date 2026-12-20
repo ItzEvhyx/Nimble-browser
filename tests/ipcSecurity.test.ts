@@ -155,14 +155,29 @@ test("internal-pages CSP: strict CSP on shell, fixture, and interstitials with z
     "src-tauri/src/new-tab.html",
   ]) {
     const html = readRepoFile(htmlFile);
-    const scripts = Array.from(html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi));
-    for (const [, attrs, body] of scripts) {
+    const lowerHtml = html.toLowerCase();
+    let cursor = 0;
+    while (true) {
+      const openIdx = lowerHtml.indexOf("<script", cursor);
+      if (openIdx === -1) break;
+      const nextCh = lowerHtml[openIdx + 7];
+      if (nextCh && !/[\s>]/.test(nextCh)) {
+        cursor = openIdx + 7;
+        continue;
+      }
+      const openEnd = html.indexOf(">", openIdx + 7);
+      assert.notEqual(openEnd, -1, `unclosed <script> tag found in ${htmlFile}`);
+      const attrs = html.slice(openIdx + 7, openEnd);
       assert.match(
         attrs,
         /\bsrc\s*=/i,
         `inline <script> without src attribute found in ${htmlFile}`,
       );
+      const closeIdx = lowerHtml.indexOf("</script", openEnd + 1);
+      assert.notEqual(closeIdx, -1, `missing closing script tag in ${htmlFile}`);
+      const body = html.slice(openEnd + 1, closeIdx);
       assert.equal(body.trim(), "", `non-empty inline <script> body found in ${htmlFile}`);
+      cursor = closeIdx + 8;
     }
   }
 

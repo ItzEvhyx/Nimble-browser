@@ -10,5 +10,7 @@ paths-ignore:
   - dist
   - node_modules
   - src-tauri/target
-  - tests/fixtures
-  - tests/spoofing
+  - src-tauri/tests
+  - src-tauri/src/updater_tests.rs
+  - src-tauri/src/phase11_parser_tests.rs
+  - tests

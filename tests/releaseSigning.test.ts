@@ -380,7 +380,7 @@ test("end-to-end publisher manifest, signing, rollout/halt/renewal, GPG, and fai
 
     let gpgOpts: { gpgPubkeyFile?: string; gpgFingerprint?: string } = {};
     let gpgHomeToStop: string | null = null;
-    if (hasCommand("gpg")) {
+    if (process.platform === "linux" && hasCommand("gpg")) {
       const gpg = generateDisposableGpgKey(dir);
       gpgHomeToStop = gpg.gnupgHome;
       const toSign = [

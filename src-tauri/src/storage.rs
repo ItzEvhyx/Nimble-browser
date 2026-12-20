@@ -51,7 +51,10 @@ pub fn load_session_cookies(profile_dir: &Path) -> Vec<PersistedSessionCookie> {
     match load_session_cookies_checked(profile_dir) {
         Ok(cookies) => cookies,
         Err(err) => {
-            eprintln!("nimble: unable to load encrypted session cookies: {err}");
+            eprintln!(
+                "nimble: unable to load encrypted session cookies: {}",
+                crate::diagnostics::redact_diagnostic_text(&err.to_string())
+            );
             Vec::new()
         }
     }
@@ -68,7 +71,10 @@ pub fn load_persistent_cookies(profile_dir: &Path) -> Vec<PersistedCookie> {
     match load_persistent_cookies_checked(profile_dir, now_unix_secs()) {
         Ok(cookies) => cookies,
         Err(err) => {
-            eprintln!("nimble: unable to load encrypted persistent cookies: {err}");
+            eprintln!(
+                "nimble: unable to load encrypted persistent cookies: {}",
+                crate::diagnostics::redact_diagnostic_text(&err.to_string())
+            );
             Vec::new()
         }
     }
@@ -88,7 +94,10 @@ pub fn clear_session_cookies_file(profile_dir: &Path) {
 
 pub fn remove_session_cookies_for_host(profile_dir: &Path, host: &str) {
     if let Err(err) = cookie_jar::remove_session_cookies_for_host_checked(profile_dir, host) {
-        eprintln!("nimble: unable to update encrypted session cookies for host removal: {err}");
+        eprintln!(
+            "nimble: unable to update encrypted session cookies for host removal: {}",
+            crate::diagnostics::redact_diagnostic_text(&err.to_string())
+        );
     }
 }
 
@@ -96,7 +105,10 @@ pub fn remove_persistent_cookies_for_host(profile_dir: &Path, host: &str) {
     if let Err(err) =
         cookie_jar::remove_persistent_cookies_for_host_checked(profile_dir, host, now_unix_secs())
     {
-        eprintln!("nimble: unable to update encrypted persistent cookies for host removal: {err}");
+        eprintln!(
+            "nimble: unable to update encrypted persistent cookies for host removal: {}",
+            crate::diagnostics::redact_diagnostic_text(&err.to_string())
+        );
     }
 }
 
@@ -511,13 +523,19 @@ pub mod linux {
         if save_persistent
             && let Err(err) = save_persistent_cookies_checked(profile_dir, &persistent, now_unix)
         {
-            eprintln!("nimble: failed to save encrypted persistent cookies: {err}");
+            eprintln!(
+                "nimble: failed to save encrypted persistent cookies: {}",
+                crate::diagnostics::redact_diagnostic_text(&err.to_string())
+            );
             first_err = Some(err);
         }
 
         if save_session {
             if let Err(err) = save_session_cookies_checked(profile_dir, &session) {
-                eprintln!("nimble: failed to save encrypted session cookies: {err}");
+                eprintln!(
+                    "nimble: failed to save encrypted session cookies: {}",
+                    crate::diagnostics::redact_diagnostic_text(&err.to_string())
+                );
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
@@ -553,7 +571,10 @@ pub mod linux {
                         expected_generation,
                     )
                 {
-                    eprintln!("nimble: failed to save encrypted persistent cookies: {err}");
+                    eprintln!(
+                        "nimble: failed to save encrypted persistent cookies: {}",
+                        crate::diagnostics::redact_diagnostic_text(&err.to_string())
+                    );
                 }
                 if save_session {
                     if let Err(err) = cookie_jar::save_session_cookies_if_generation_checked(
@@ -561,7 +582,10 @@ pub mod linux {
                         &session,
                         expected_generation,
                     ) {
-                        eprintln!("nimble: failed to save encrypted session cookies: {err}");
+                        eprintln!(
+                            "nimble: failed to save encrypted session cookies: {}",
+                            crate::diagnostics::redact_diagnostic_text(&err.to_string())
+                        );
                     }
                 } else if clear_session_when_disabled
                     && cookie_jar::current_snapshot_generation() == expected_generation
@@ -614,7 +638,8 @@ pub mod linux {
                 }
                 Err(err) => {
                     eprintln!(
-                        "nimble: skipping encrypted cookie snapshot after incomplete engine fetch: {err}"
+                        "nimble: skipping encrypted cookie snapshot after incomplete engine fetch: {}",
+                        crate::diagnostics::redact_diagnostic_text(&err)
                     );
                 }
             }
@@ -711,7 +736,10 @@ pub mod linux {
                     }
                 }
                 Err(err) => {
-                    eprintln!("nimble: unable to load persistent cookie store: {err}");
+                    eprintln!(
+                        "nimble: unable to load persistent cookie store: {}",
+                        crate::diagnostics::redact_diagnostic_text(&err.to_string())
+                    );
                     persistent_writable = false;
                 }
             }
@@ -724,7 +752,10 @@ pub mod linux {
                         }
                     }
                     Err(err) => {
-                        eprintln!("nimble: unable to load session cookie store: {err}");
+                        eprintln!(
+                            "nimble: unable to load session cookie store: {}",
+                            crate::diagnostics::redact_diagnostic_text(&err.to_string())
+                        );
                         session_writable = false;
                     }
                 }

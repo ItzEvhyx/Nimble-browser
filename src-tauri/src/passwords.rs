@@ -406,8 +406,7 @@ fn derive_aes_key(master_key: &str) -> [u8; 32] {
     hasher.update(b"nimble-vault-v2:");
     hasher.update(master_key.as_bytes());
     let digest = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
+    let key: [u8; 32] = digest.into();
     key
 }
 

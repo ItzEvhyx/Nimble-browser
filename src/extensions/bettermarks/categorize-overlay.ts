@@ -253,12 +253,6 @@ const CATEGORIZE_CSS = `
 .bm-overlay-toast.hide { animation: toastSlideDown 0.28s ease-in forwards; }
 `;
 
-function escapeHtml(str: string): string {
-  const div = document.createElement("div");
-  div.textContent = str;
-  return div.innerHTML;
-}
-
 export interface CategorizeOverlayOptions {
   url: string;
   title: string;
@@ -337,7 +331,7 @@ export class CategorizeOverlayController {
     card.innerHTML = `
       <span class="bm-overlay-logo-mask" role="img" aria-label="BetterMarks" style="-webkit-mask-image:url('${logoUrl}');mask-image:url('${logoUrl}');"></span>
       <div class="bm-overlay-title">Add to BetterMarks</div>
-      <div class="bm-overlay-subtitle">${escapeHtml(options.title || options.url)}</div>
+      <div class="bm-overlay-subtitle" id="bm-subtitle"></div>
       <div style="display:flex;flex-direction:column;gap:8px;position:relative;z-index:100;">
         <span class="bm-overlay-label">Choose Category</span>
         <div class="bm-overlay-select" id="bm-select">
@@ -359,6 +353,10 @@ export class CategorizeOverlayController {
         <span id="bm-toast-text">Saved!</span>
       </div>
     `;
+    const subtitleEl = card.querySelector<HTMLElement>("#bm-subtitle");
+    if (subtitleEl) {
+      subtitleEl.textContent = options.title || options.url;
+    }
     shadow.appendChild(card);
 
     const selectEl = card.querySelector<HTMLElement>("#bm-select")!;

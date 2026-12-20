@@ -85,6 +85,10 @@ function resolvePython3() {
 }
 
 function generateDisposableGpgKey(baseDir) {
+  // Detached GPG release signing is Linux-only (release.yml signs Linux targets on ubuntu-latest).
+  if (process.platform !== "linux") {
+    return null;
+  }
   const gpgCheck = spawnSync("gpg", ["--version"], { encoding: "utf8" });
   if (gpgCheck.status !== 0) {
     return null;

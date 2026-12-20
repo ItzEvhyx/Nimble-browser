@@ -8,8 +8,8 @@ Nimble Browser takes user security and privacy seriously. If you discover a secu
 
 Please use one of the following private channels:
 
-1. **Direct security contact (active now):** Email **[subayhvhan@gmail.com](mailto:subayhvhan@gmail.com)** with the subject prefix `[SECURITY]` and a concise description of the issue.
-2. **GitHub Private Vulnerability Reporting (planned before public launch):** Once enabled on the repository, submit a private draft advisory at [GitHub Security Advisories](https://github.com/ItzEvhyx/Nimble-browser/security/advisories/new). *(Maintainer note: live repository check on 2026-12-20 reported Private Vulnerability Reporting as disabled; enable it before public launch and treat email as the guaranteed active fallback.)*
+1. **GitHub Private Vulnerability Reporting (preferred — active):** Submit a private draft advisory at [GitHub Security Advisories](https://github.com/ItzEvhyx/Nimble-browser/security/advisories/new).
+2. **Direct security email (active):** Email **[subayhvhan@gmail.com](mailto:subayhvhan@gmail.com)** with the subject prefix `[SECURITY]` and a concise description of the issue.
 
 ### What to Include
 

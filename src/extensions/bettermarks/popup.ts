@@ -323,7 +323,10 @@ function appendFontOption(label: string, family: string, scrollIntoView = false)
   btn.className = "font-opt";
   btn.dataset.font = cssFamily;
   btn.style.fontFamily = cssFamily;
-  btn.innerHTML = `${escapeHtml(label)} <span style="font-size:10px;opacity:0.5;margin-left:4px">custom</span>`;
+  const customBadge = document.createElement("span");
+  customBadge.style.cssText = "font-size:10px;opacity:0.5;margin-left:4px";
+  customBadge.textContent = "custom";
+  btn.append(document.createTextNode(`${label} `), customBadge);
   btn.addEventListener("click", () => selectFont(btn, cssFamily));
   fontOptions.prepend(btn);
   if (scrollIntoView) btn.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -746,7 +749,11 @@ function renderSearchResults(query: string): void {
   if (!hasResults) {
     const msg = document.createElement("div");
     msg.className = "empty-state";
-    msg.innerHTML = `<p>No results for "<strong>${escapeHtml(query)}</strong>"</p>`;
+    const p = document.createElement("p");
+    const strong = document.createElement("strong");
+    strong.textContent = query;
+    p.append(document.createTextNode('No results for "'), strong, document.createTextNode('"'));
+    msg.appendChild(p);
     bookmarksList.appendChild(msg);
   }
 }
@@ -836,7 +843,8 @@ function deleteBookmark(catId: string, bmId: string): void {
 function addBookmark(catId: string, name: string, url: string): void {
   const cat = state.categories.find((c) => c.id === catId);
   if (!cat) return;
-  const normalizedUrl = url.startsWith("http") ? url : `https://${url}`;
+  const trimmed = url.trim();
+  const normalizedUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   cat.bookmarks.unshift({ id: "bm_" + Date.now(), name, url: normalizedUrl, pinned: false });
   void persistState();
   renderBookmarks();
@@ -2374,9 +2382,14 @@ function bindEvents(): void {
   });
   modalAbout.querySelectorAll<HTMLAnchorElement>(".about-social-icon").forEach((a) => {
     a.addEventListener("click", (e) => {
-      if (a.href.startsWith("http")) {
-        e.preventDefault();
-        openBookmarkUrl(a.href, true);
+      try {
+        const parsed = new URL(a.href);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          e.preventDefault();
+          openBookmarkUrl(parsed.toString(), true);
+        }
+      } catch {
+        // Ignore malformed links.
       }
     });
   });

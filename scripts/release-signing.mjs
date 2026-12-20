@@ -363,19 +363,39 @@ export function verifyMinisignBytes({ dataBytes, signatureBase64, pubkeyBase64, 
   };
 }
 
+function readRegularFileBytes(filePath, missingMessage) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+  } catch {
+    throw new Error(missingMessage);
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(missingMessage);
+    }
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function verifyMinisignFile({ filePath, sigPath, pubkeyBase64, expectedAppVersion }) {
-  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-    throw new Error(`Signed payload file does not exist: ${filePath}`);
-  }
-  const actualSigPath = sigPath ?? `${filePath}.sig`;
-  if (!fs.existsSync(actualSigPath) || !fs.statSync(actualSigPath).isFile()) {
-    throw new Error(`Signature file does not exist: ${actualSigPath}`);
-  }
-  const dataBytes = fs.readFileSync(filePath);
+  const dataBytes = readRegularFileBytes(
+    filePath,
+    `Signed payload file does not exist: ${filePath}`,
+  );
   if (dataBytes.length === 0) {
     throw new Error(`Signed payload file is empty: ${filePath}`);
   }
-  const signatureBase64 = fs.readFileSync(actualSigPath, "utf8").trim();
+  const actualSigPath = sigPath ?? `${filePath}.sig`;
+  const signatureBase64 = readRegularFileBytes(
+    actualSigPath,
+    `Signature file does not exist: ${actualSigPath}`,
+  )
+    .toString("utf8")
+    .trim();
   return verifyMinisignBytes({
     dataBytes,
     signatureBase64,
@@ -384,9 +404,9 @@ export function verifyMinisignFile({ filePath, sigPath, pubkeyBase64, expectedAp
   });
 }
 
-export function computeSha256File(filePath) {
+export function computeSha256File(filePath, missingMessage = `File does not exist: ${filePath}`) {
   const hash = crypto.createHash("sha256");
-  hash.update(fs.readFileSync(filePath));
+  hash.update(readRegularFileBytes(filePath, missingMessage));
   return hash.digest("hex");
 }
 
@@ -403,10 +423,10 @@ export function parseNonNegativeInt(value, label) {
 }
 
 export function readCargoLockBindings(cargoLockPath) {
-  if (!fs.existsSync(cargoLockPath) || !fs.statSync(cargoLockPath).isFile()) {
-    throw new Error(`Cargo.lock does not exist: ${cargoLockPath}`);
-  }
-  const text = fs.readFileSync(cargoLockPath, "utf8");
+  const text = readRegularFileBytes(
+    cargoLockPath,
+    `Cargo.lock does not exist: ${cargoLockPath}`,
+  ).toString("utf8");
   const wanted = new Set(TRACKED_CARGO_LOCK_BINDINGS);
   const found = {};
   for (const block of text.split("[[package]]").slice(1)) {
@@ -908,10 +928,12 @@ export function verifyReleaseArtifacts({
 
     const binPath = path.join(artDir, filename);
     const sigPath = path.join(artDir, `${filename}.sig`);
-    if (!fs.existsSync(sigPath)) {
-      throw new Error(`Missing detached signature file for ${filename}`);
-    }
-    const diskSig = fs.readFileSync(sigPath, "utf8").trim();
+    const diskSig = readRegularFileBytes(
+      sigPath,
+      `Missing detached signature file for ${filename}`,
+    )
+      .toString("utf8")
+      .trim();
     if (entry.signature !== diskSig) {
       throw new Error(`latest.json platforms.${key}.signature does not match ${filename}.sig`);
     }
@@ -974,10 +996,12 @@ export function verifyReleaseArtifacts({
     for (const target of REQUIRED_MATRIX_TARGETS) {
       const evidenceName = `engine-${target}.json`;
       const evidencePath = path.join(artDir, evidenceName);
-      if (!fs.existsSync(evidencePath) || !fs.statSync(evidencePath).isFile()) {
-        throw new Error(`Missing required engine evidence artifact: ${evidenceName}`);
-      }
-      const parsed = JSON.parse(fs.readFileSync(evidencePath, "utf8"));
+      const parsed = JSON.parse(
+        readRegularFileBytes(
+          evidencePath,
+          `Missing required engine evidence artifact: ${evidenceName}`,
+        ).toString("utf8"),
+      );
       validateEngineEvidence({
         evidence: parsed,
         target,
@@ -990,11 +1014,8 @@ export function verifyReleaseArtifacts({
   // 5. Verify SHA256SUMS.txt
   if (requireChecksums) {
     const sumsPath = path.join(artDir, "SHA256SUMS.txt");
-    if (!fs.existsSync(sumsPath) || !fs.statSync(sumsPath).isFile()) {
-      throw new Error("Missing required SHA256SUMS.txt");
-    }
-    const rawLines = fs
-      .readFileSync(sumsPath, "utf8")
+    const rawLines = readRegularFileBytes(sumsPath, "Missing required SHA256SUMS.txt")
+      .toString("utf8")
       .split(/\r?\n/)
       .filter((l) => l.length > 0);
     if (rawLines.length === 0) {
@@ -1012,10 +1033,10 @@ export function verifyReleaseArtifacts({
         throw new Error(`Duplicate entry in SHA256SUMS.txt: ${filename}`);
       }
       const full = path.join(artDir, filename);
-      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
-        throw new Error(`SHA256SUMS.txt references missing file: ${filename}`);
-      }
-      const actualHex = computeSha256File(full);
+      const actualHex = computeSha256File(
+        full,
+        `SHA256SUMS.txt references missing file: ${filename}`,
+      );
       if (actualHex !== expectedHex) {
         throw new Error(`SHA-256 mismatch for ${filename}: expected ${expectedHex}, got ${actualHex}`);
       }
