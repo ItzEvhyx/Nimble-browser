@@ -365,6 +365,7 @@ jobs:
           command -v gpg >/dev/null 2>&1 || { echo "ERROR: gpg is required for Linux package signing." >&2; exit 1; }
 
       - name: Preflight macOS signing, notarization credentials and tools
+        id: macos_signing
         if: matrix.platform == 'macos'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -379,8 +380,32 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: Missing required secret TAURI_SIGNING_PRIVATE_KEY in release-production environment. See docs/signing.md." >&2
+            exit 1
+          fi
+          any_apple=0
+          for var in \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_API_KEY \
+            APPLE_API_ISSUER \
+            APPLE_API_KEY_BASE64 \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID; do
+            if [ -n "${!var:-}" ]; then
+              any_apple=1
+              break
+            fi
+          done
+          if [ "$any_apple" -eq 0 ]; then
+            echo "NOTICE: Apple Developer signing/notarization secrets are not configured in release-production; continuing with Tauri updater minisign, SHA-256 checksums, SBOM, and GitHub attestations (unsigned macOS .app/.dmg)."
+            echo "apple_signing_enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           missing=()
-          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || missing+=(secrets.TAURI_SIGNING_PRIVATE_KEY)
           [ -n "${APPLE_CERTIFICATE:-}" ] || missing+=(secrets.APPLE_CERTIFICATE)
           [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] || missing+=(secrets.APPLE_CERTIFICATE_PASSWORD)
           [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || missing+=(secrets.APPLE_SIGNING_IDENTITY)
@@ -396,14 +421,16 @@ jobs:
             missing+=("notarization credentials (APPLE_API_KEY+APPLE_API_ISSUER+APPLE_API_KEY_BASE64 OR APPLE_ID+APPLE_PASSWORD+APPLE_TEAM_ID)")
           fi
           if [ "${#missing[@]}" -gt 0 ]; then
-            echo "ERROR: Missing required macOS signing/notarization configuration in release-production environment: ${missing[*]}. See docs/signing.md." >&2
+            echo "ERROR: Partially configured macOS signing/notarization in release-production environment; missing: ${missing[*]}. See docs/signing.md." >&2
             exit 1
           fi
           for tool in codesign spctl xcrun; do
             command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: Required macOS verification tool '$tool' is missing." >&2; exit 1; }
           done
+          echo "apple_signing_enabled=true" >> "$GITHUB_OUTPUT"
 
       - name: Preflight Windows Authenticode and updater signing credentials
+        id: windows_signing
         if: matrix.platform == 'windows'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -420,8 +447,30 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             throw "Missing required secret TAURI_SIGNING_PRIVATE_KEY in release-production environment. See docs/signing.md."
           }
+          $anyWindowsCert = $false
+          foreach ($varName in @(
+            "AZURE_TRUSTED_SIGNING_ENDPOINT",
+            "AZURE_TRUSTED_SIGNING_ACCOUNT",
+            "AZURE_TRUSTED_SIGNING_PROFILE",
+            "AZURE_CLIENT_ID",
+            "AZURE_TENANT_ID",
+            "AZURE_CLIENT_SECRET",
+            "WINDOWS_CERT_BASE64",
+            "WINDOWS_CERT_PASSWORD"
+          )) {
+            if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($varName))) {
+              $anyWindowsCert = $true
+              break
+            }
+          }
+          if (-not $anyWindowsCert) {
+            Write-Host "NOTICE: Windows Authenticode signing secrets are not configured in release-production; continuing with Tauri updater minisign, SHA-256 checksums, SBOM, and GitHub attestations (unsigned Windows .exe/.msi)."
+            "authenticode_enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
           & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 -Mode preflight
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "authenticode_enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build Nimble desktop bundles (Linux and macOS)
         if: matrix.platform != 'windows'
@@ -505,23 +554,26 @@ jobs:
         shell: pwsh
         run: |
           $scriptPath = (Resolve-Path "scripts/windows-authenticode.ps1").Path
+          $authenticodeEnabled = "${{ steps.windows_signing.outputs.authenticode_enabled }}" -eq "true"
           $ciConfig = @{
             bundle = @{
               createUpdaterArtifacts = $true
-              windows = @{
-                signCommand = @{
-                  cmd = "pwsh"
-                  args = @(
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-File",
-                    $scriptPath,
-                    "-Mode",
-                    "sign",
-                    "-TargetPath",
-                    "%1"
-                  )
-                }
+            }
+          }
+          if ($authenticodeEnabled) {
+            $ciConfig.bundle.windows = @{
+              signCommand = @{
+                cmd = "pwsh"
+                args = @(
+                  "-NoProfile",
+                  "-NonInteractive",
+                  "-File",
+                  $scriptPath,
+                  "-Mode",
+                  "sign",
+                  "-TargetPath",
+                  "%1"
+                )
               }
             }
           }
@@ -717,40 +769,42 @@ jobs:
             exit 1
           fi
 
-          # Ensure the DMG itself is signed with Developer ID, notarized, and stapled
-          if ! codesign --verify --strict "$DMG_FILE" >/dev/null 2>&1 || ! xcrun stapler validate "$DMG_FILE" >/dev/null 2>&1; then
-            TEMP_KEYCHAIN="${RUNNER_TEMP}/nimble-dmg-signing.keychain-db"
-            KEYCHAIN_PASS="$(openssl rand -hex 24)"
-            P12_FILE="${RUNNER_TEMP}/nimble-apple-cert.p12"
-            printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "$P12_FILE"
-            chmod 600 "$P12_FILE"
+          # Ensure the DMG itself is signed with Developer ID, notarized, and stapled when Apple signing is enabled
+          if [ "${{ steps.macos_signing.outputs.apple_signing_enabled }}" = "true" ]; then
+            if ! codesign --verify --strict "$DMG_FILE" >/dev/null 2>&1 || ! xcrun stapler validate "$DMG_FILE" >/dev/null 2>&1; then
+              TEMP_KEYCHAIN="${RUNNER_TEMP}/nimble-dmg-signing.keychain-db"
+              KEYCHAIN_PASS="$(openssl rand -hex 24)"
+              P12_FILE="${RUNNER_TEMP}/nimble-apple-cert.p12"
+              printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "$P12_FILE"
+              chmod 600 "$P12_FILE"
 
-            security create-keychain -p "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
-            security set-keychain-settings -lut 21600 "$TEMP_KEYCHAIN"
-            security unlock-keychain -p "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
-            security import "$P12_FILE" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "$TEMP_KEYCHAIN"
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
-            security list-keychains -d user -s "$TEMP_KEYCHAIN" login.keychain-db
+              security create-keychain -p "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
+              security set-keychain-settings -lut 21600 "$TEMP_KEYCHAIN"
+              security unlock-keychain -p "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
+              security import "$P12_FILE" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "$TEMP_KEYCHAIN"
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$TEMP_KEYCHAIN"
+              security list-keychains -d user -s "$TEMP_KEYCHAIN" login.keychain-db
 
-            codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "$DMG_FILE"
+              codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "$DMG_FILE"
 
-            if [ -n "${APPLE_API_KEY_BASE64:-}" ]; then
-              API_KEY_FILE="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
-              printf '%s' "${APPLE_API_KEY_BASE64}" | base64 --decode > "$API_KEY_FILE"
-              chmod 600 "$API_KEY_FILE"
-              xcrun notarytool submit "$DMG_FILE" \
-                --key "$API_KEY_FILE" \
-                --key-id "${APPLE_API_KEY}" \
-                --issuer "${APPLE_API_ISSUER}" \
-                --wait
-            else
-              xcrun notarytool submit "$DMG_FILE" \
-                --apple-id "${APPLE_ID}" \
-                --password "${APPLE_PASSWORD}" \
-                --team-id "${APPLE_TEAM_ID}" \
-                --wait
+              if [ -n "${APPLE_API_KEY_BASE64:-}" ]; then
+                API_KEY_FILE="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
+                printf '%s' "${APPLE_API_KEY_BASE64}" | base64 --decode > "$API_KEY_FILE"
+                chmod 600 "$API_KEY_FILE"
+                xcrun notarytool submit "$DMG_FILE" \
+                  --key "$API_KEY_FILE" \
+                  --key-id "${APPLE_API_KEY}" \
+                  --issuer "${APPLE_API_ISSUER}" \
+                  --wait
+              else
+                xcrun notarytool submit "$DMG_FILE" \
+                  --apple-id "${APPLE_ID}" \
+                  --password "${APPLE_PASSWORD}" \
+                  --team-id "${APPLE_TEAM_ID}" \
+                  --wait
+              fi
+              xcrun stapler staple "$DMG_FILE"
             fi
-            xcrun stapler staple "$DMG_FILE"
           fi
 
           cp "$DMG_FILE" dist-release/
@@ -764,42 +818,49 @@ jobs:
           set -euo pipefail
           APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Nimble.app"
 
-          # Verify app bundle signature, Developer ID authority, hardened runtime, and entitlements
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          SIGN_INFO="$(codesign -dvv "$APP" 2>&1)"
-          printf '%s\n' "$SIGN_INFO"
-          printf '%s\n' "$SIGN_INFO" | grep -q 'Authority=Developer ID Application:' || {
-            echo "ERROR: Nimble.app is not signed with a Developer ID Application certificate" >&2
-            exit 1
-          }
-          printf '%s\n' "$SIGN_INFO" | grep -Eq 'flags=.*runtime' || {
-            echo "ERROR: Nimble.app does not have Hardened Runtime enabled" >&2
-            exit 1
-          }
-
-          ENTITLEMENTS="$(codesign -d --entitlements :- "$APP" 2>/dev/null || true)"
-          for forbidden in \
-            com.apple.security.get-task-allow \
-            com.apple.security.cs.disable-library-validation \
-            com.apple.security.cs.allow-dyld-environment-variables \
-            com.apple.security.cs.disable-executable-page-protection \
-            com.apple.security.cs.allow-unsigned-executable-memory; do
-            if printf '%s' "$ENTITLEMENTS" | grep -q "$forbidden"; then
-              echo "ERROR: Forbidden macOS entitlement detected on Nimble.app: $forbidden" >&2
+          if [ "${{ steps.macos_signing.outputs.apple_signing_enabled }}" = "true" ]; then
+            # Verify app bundle signature, Developer ID authority, hardened runtime, and entitlements
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            SIGN_INFO="$(codesign -dvv "$APP" 2>&1)"
+            printf '%s\n' "$SIGN_INFO"
+            printf '%s\n' "$SIGN_INFO" | grep -q 'Authority=Developer ID Application:' || {
+              echo "ERROR: Nimble.app is not signed with a Developer ID Application certificate" >&2
               exit 1
-            fi
-          done
+            }
+            printf '%s\n' "$SIGN_INFO" | grep -Eq 'flags=.*runtime' || {
+              echo "ERROR: Nimble.app does not have Hardened Runtime enabled" >&2
+              exit 1
+            }
 
-          spctl -a -vv -t exec "$APP"
-          xcrun stapler validate "$APP"
+            ENTITLEMENTS="$(codesign -d --entitlements :- "$APP" 2>/dev/null || true)"
+            for forbidden in \
+              com.apple.security.get-task-allow \
+              com.apple.security.cs.disable-library-validation \
+              com.apple.security.cs.allow-dyld-environment-variables \
+              com.apple.security.cs.disable-executable-page-protection \
+              com.apple.security.cs.allow-unsigned-executable-memory; do
+              if printf '%s' "$ENTITLEMENTS" | grep -q "$forbidden"; then
+                echo "ERROR: Forbidden macOS entitlement detected on Nimble.app: $forbidden" >&2
+                exit 1
+              fi
+            done
 
-          # Verify every shipping DMG is signed, Gatekeeper-accepted, and stapled
-          for dmg in dist-release/*.dmg; do
-            [ -f "$dmg" ] || { echo "ERROR: No .dmg files found in dist-release/" >&2; exit 1; }
-            codesign --verify --strict --verbose=2 "$dmg"
-            spctl -a -vv -t open --context context:primary-signature "$dmg"
-            xcrun stapler validate "$dmg"
-          done
+            spctl -a -vv -t exec "$APP"
+            xcrun stapler validate "$APP"
+
+            # Verify every shipping DMG is signed, Gatekeeper-accepted, and stapled
+            for dmg in dist-release/*.dmg; do
+              [ -f "$dmg" ] || { echo "ERROR: No .dmg files found in dist-release/" >&2; exit 1; }
+              codesign --verify --strict --verbose=2 "$dmg"
+              spctl -a -vv -t open --context context:primary-signature "$dmg"
+              xcrun stapler validate "$dmg"
+            done
+          else
+            echo "NOTICE: Skipping Apple Developer ID / Gatekeeper verification (not configured); enforcing Tauri updater minisign and SHA-256 verification."
+            for dmg in dist-release/*.dmg; do
+              [ -f "$dmg" ] || { echo "ERROR: No .dmg files found in dist-release/" >&2; exit 1; }
+            done
+          fi
 
           if [ "${{ matrix.skip_tarball }}" != "true" ]; then
             node scripts/release-signing.mjs verify-minisign \
@@ -832,9 +893,11 @@ jobs:
           if (-not (Test-Path -LiteralPath $Bin)) {
             throw "Expected Windows executable not found: $Bin"
           }
-          # Ensure standalone nimble.exe in the portable zip archive is Authenticode-signed
-          & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 -Mode sign -TargetPath $Bin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Ensure standalone nimble.exe in the portable zip archive is Authenticode-signed when configured
+          if ("${{ steps.windows_signing.outputs.authenticode_enabled }}" -eq "true") {
+            & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 -Mode sign -TargetPath $Bin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
           $Archive = "dist-release/nimble-${{ steps.version.outputs.tag }}-${{ matrix.target }}.zip"
           Compress-Archive -Path $Bin -DestinationPath $Archive -Force
@@ -878,12 +941,16 @@ jobs:
           if ($Targets.Count -lt 3) {
             throw "Expected nimble.exe, NSIS setup .exe, and .msi installers for Authenticode verification"
           }
-          & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 `
-            -Mode verify `
-            -TargetPath $Targets `
-            -ExpectedThumbprint "$env:WINDOWS_SIGNING_THUMBPRINT" `
-            -ExpectedSubject "$env:WINDOWS_SIGNING_SUBJECT"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ("${{ steps.windows_signing.outputs.authenticode_enabled }}" -eq "true") {
+            & pwsh -NoProfile -NonInteractive -File scripts/windows-authenticode.ps1 `
+              -Mode verify `
+              -TargetPath $Targets `
+              -ExpectedThumbprint "$env:WINDOWS_SIGNING_THUMBPRINT" `
+              -ExpectedSubject "$env:WINDOWS_SIGNING_SUBJECT"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "NOTICE: Skipping Windows Authenticode verification (not configured); enforcing Tauri updater minisign and SHA-256 verification."
+          }
 
           # Verify Tauri updater and versioned zip archive .sig against embedded src-tauri/tauri.conf.json public key
           node scripts/release-signing.mjs verify-minisign `
