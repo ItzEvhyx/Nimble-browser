@@ -4,10 +4,12 @@ Include dev/build and optional packages. The OS WebViews and native libraries
 come from each target system and are outside this source lockfile inventory.
 """
 import base64
+import hashlib
 import json
 import re
 import sys
 import tomllib
+import uuid
 from pathlib import Path
 from urllib.parse import quote
 
@@ -77,7 +79,7 @@ def build(root):
                 if not spec.startswith("=") or f"pkg:cargo/{name}@{spec[1:]}" not in inventory:
                     raise ValueError(f"Pin the exact Cargo version of {name}")
 
-    return {
+    bom = {
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
         "metadata": {"component": {
             "type": "application", "name": app[0], "version": app[1],
@@ -85,6 +87,13 @@ def build(root):
         }},
         "components": [inventory[key] for key in sorted(inventory)],
     }
+    digest = bytearray(hashlib.sha256(
+        json.dumps(bom, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).digest()[:16])
+    digest[6] = (digest[6] & 0x0F) | 0x80
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    bom["serialNumber"] = f"urn:uuid:{uuid.UUID(bytes=bytes(digest))}"
+    return bom
 
 
 if __name__ == "__main__":

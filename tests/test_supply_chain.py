@@ -27,6 +27,10 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(bom, BUILD(ROOT))
         self.assertEqual(bom["bomFormat"], "CycloneDX")
         self.assertEqual(bom["specVersion"], "1.6")
+        self.assertRegex(
+            bom["serialNumber"],
+            r"^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        )
         refs = [c["purl"] for c in bom["components"]]
         self.assertEqual(refs, sorted(set(refs)))
         cargo = tomllib.loads((self.root / "src-tauri/Cargo.lock").read_text())["package"]
