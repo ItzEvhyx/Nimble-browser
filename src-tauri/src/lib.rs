@@ -4613,6 +4613,7 @@ fn recompute_layout_and_visibility(
     let content_bounds_changed = inner.snapshot.content_rect != next_content || inspector_changed;
 
     let prev_tools = inner.snapshot.tools_visible;
+    let prev_glass_style = inner.snapshot.preferences.glass_style;
     let prev_sidebar_surface = inner.snapshot.sidebar_surface_visible;
     let prev_popup_surface = inner.snapshot.popup_surface_visible;
     let prev_find_visible = inner.snapshot.find_in_page.visible;
@@ -4882,11 +4883,15 @@ fn recompute_layout_and_visibility(
         || inspector_changed;
 
     let backdrop_relevant_changed = prev_tools != tools_visible
+        || prev_glass_style != inner.snapshot.preferences.glass_style
         || prev_is_internal != next_is_internal
         || prev_sidebar_surface != inner.snapshot.sidebar_surface_visible
         || prev_popup_surface != inner.snapshot.popup_surface_visible
         || prev_find_visible != inner.snapshot.find_in_page.visible
         || prev_qr_visible != next_qr_visible
+        || prev_prompt_visible != next_prompt_visible
+        || prev_save_pw_visible != next_save_pw_visible
+        || prev_close_prompt_visible != next_close_prompt_visible
         || content_bounds_changed;
 
     SurfaceSyncPlan {
@@ -26090,13 +26095,34 @@ mod tests {
 
     #[test]
     fn pdf_worker_input_rejects_unrelated_and_oversized_files() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), b"unrelated data").unwrap();
-        assert!(read_pdf_bytes(file.path()).is_err());
-        std::fs::write(file.path(), b"%PDF-1.7").unwrap();
-        assert_eq!(read_pdf_bytes(file.path()).unwrap(), b"%PDF-1.7");
-        file.as_file().set_len(128 * 1024 * 1024 + 1).unwrap();
-        assert!(read_pdf_bytes(file.path()).is_err());
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nimble-pdf-worker-test-{}-{unique}.pdf",
+            std::process::id()
+        ));
+        let _guard = RemoveOnDrop(path.clone());
+
+        std::fs::write(&path, b"unrelated data").unwrap();
+        assert!(read_pdf_bytes(&path).is_err());
+        std::fs::write(&path, b"%PDF-1.7").unwrap();
+        assert_eq!(read_pdf_bytes(&path).unwrap(), b"%PDF-1.7");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(128 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(read_pdf_bytes(&path).is_err());
     }
 
     #[test]
