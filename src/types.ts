@@ -222,6 +222,7 @@ export interface FindInPageState {
 }
 
 export type FindAction =
+  | { kind: "pdf-results"; tab: number; query: string; count: number }
   | { kind: "open" }
   | { kind: "search"; query: string }
   | { kind: "next" }

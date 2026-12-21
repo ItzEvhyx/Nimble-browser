@@ -89,7 +89,7 @@ Configure **On startup**, **Appearance**, **Search engines**, **Shields & Custom
 - **Customizable Keyboard Shortcuts** — Remap browser shortcuts directly in **Settings → Shortcuts** with conflict detection, `Ctrl+Tab` / `Ctrl+Shift+Tab` fast tab cycling, instant Quick Settings hint sync, and one-click reset.
 - **Built-in BetterMarks** — Visual category-based bookmark manager with custom backgrounds, typography, JSON import/export, and remappable shortcuts.
 - **Local Spellcheck & Highlight Translation** — Built-in offline spellcheck with red squiggly underlines and top-of-context-menu spelling corrections, plus right-click translation for highlighted text (or your own local LibreTranslate endpoint).
-- **Persistent PDF Reader** — Built-in dark/light PDF viewer that remembers your exact page, scroll position, and zoom level when switching tabs.
+- **Persistent PDF Reader** — Built-in dark/light PDF viewer that remembers your exact page, scroll position, and zoom level when switching tabs. Use Ctrl+F (⌘F on Mac) to search embedded text, then Enter or Shift+Enter to move between results. Search runs locally on the first 2,000 pages of PDFs up to 128 MiB. Image-only scans require OCR.
 - **Encrypted Password Vault** — Local AES-256-GCM encryption. See the keyring and migration guidance below.
 - **Performance & Developer Tools** — Automatic idle tab sleeping with host exclusions, live CPU/RAM **Task Manager**, Split View, docked/detached **Web Inspector**, and first-class `localhost` / port support.
 

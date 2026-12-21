@@ -62,6 +62,7 @@
     "allow-open-pinned-project",
     "allow-render-pdf-page",
     "allow-extract-pdf-page-text",
+    "allow-read-active-pdf",
     "allow-update-site-shields",
     "allow-update-shields-defaults",
     "allow-update-shields-custom-rules",

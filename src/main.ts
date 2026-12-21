@@ -2,6 +2,7 @@ import "@fontsource/dm-sans/latin-400.css";
 import "@fontsource/rubik/latin-700.css";
 import { version as appVersion } from "../package.json";
 import "./styles.css";
+import { createPdfSearch } from "./pdfSearchController";
 import { binaryPayloadLength, imageSrcFromBytes } from "./binaryImage";
 import { computeInlineAutocomplete, type InlineAutocompleteMatch } from "./addressAutocomplete";
 import {
@@ -41,7 +42,6 @@ import {
   BASE_PDF_DISPLAY_DPI,
   clampPdfZoom,
   computeAnchoredScrollPosition,
-  computePdfPageRenderOrder,
   computePdfVisibleWindowOrder,
   computePdfRenderDpi,
   computePinchZoomPercent,
@@ -591,6 +591,7 @@ interface PdfCachedDom {
   slots: PdfPageSlot[];
   defaultBaseWidth: number;
   defaultBaseHeight: number;
+  fallbackCount?: number;
 }
 
 interface PdfPinchSession {
@@ -627,7 +628,29 @@ let pdfCurrentPage = 1;
 let activePdfTabId: number | null = null;
 let activePdfPath: string | null = null;
 let activePdfPageCount = 1;
+let pdfSearch: ReturnType<typeof createPdfSearch> | null = null;
+
+function revealPdfHit(page: number, mark: HTMLElement): void {
+  if (latestSnapshot?.activePage.kind !== "pdf-viewer") return;
+  cancelPdfScrollRestore();
+  pdfCurrentPage = page;
+  updatePdfToolbar(activePdfPageCount);
+  guardPdfProgrammaticScroll();
+  mark.scrollIntoView({ block: "center", inline: "nearest" });
+  const { path, filename } = latestSnapshot.activePage;
+  void renderPdfDocument(latestSnapshot.activeTab, path, filename, activePdfPageCount, true);
+}
+
+function syncPdfSearch(): void {
+  if (!pdfSearch || !latestSnapshot || !mountedPdfEntry) return;
+  const status = pdfSearch.sync(latestSnapshot.findInPage, mountedPdfEntry.container.slots);
+  if (status) {
+    findCountEl.textContent = status;
+    findCountEl.classList.toggle("is-empty", status !== "Searching…");
+  }
+}
 let mountedPdfEntry: PdfRenderCacheEntry<PdfCachedDom> | null = null;
+let renderingPdfFocus = 0;
 let renderingPdfEntry: PdfRenderCacheEntry<PdfCachedDom> | null = null;
 let pdfRenderSeq = 0;
 let pdfZoomRerenderTimer: number | undefined;
@@ -2474,7 +2497,7 @@ function loadPdfSlotTextLayer(
     page: slot.page,
   })
     .then((layer) => {
-      if (!slot.frame.isConnected && mountedPdfEntry !== entry) return;
+      if (!slot.img || !entry.container.root.contains(slot.frame)) return;
       const el = buildPdfTextLayerElement(layer);
       if (!el) return;
       if (slot.textLayer) {
@@ -2815,7 +2838,8 @@ function applyPdfZoomValue(
 ): void {
   if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
   const tabId = latestSnapshot.activeTab;
-  const { path, filename, pageCount } = latestSnapshot.activePage;
+  const { path, filename } = latestSnapshot.activePage;
+  const pageCount = activePdfPageCount;
   const clampedZoom = clampPdfZoom(nextZoom);
 
   // Cancel any background PDF render in flight so zoom layout isn't competing with decode.
@@ -3036,7 +3060,7 @@ async function renderPdfDocument(
   pdfViewerFilename.title = path;
   updatePdfToolbar(pageCount);
 
-  const targetPages = Math.min(pageCount, MAX_PDF_RENDER_PAGES);
+  let targetPages = Math.min(pageCount, MAX_PDF_RENDER_PAGES);
   let entry = pdfRenderCache.get(tabId, path);
   if (!entry) {
     const root = document.createElement("div");
@@ -3095,14 +3119,23 @@ async function renderPdfDocument(
       ? pdfPendingRestore.page
       : pdfCurrentPage;
 
-  // When zoomed in above 105% (or re-rendering after zoom/scroll), only rasterize the
-  // visible page window (±2 pages) at high DPI instead of spawning 40 high-DPI renders.
-  // Off-screen pages keep their scaled bitmap until scrolled into view.
-  const isHighZoomWindowed =
-    entry.container.slots.length > 0 && (forceRerender || pdfZoomPercent > 105);
-  const renderOrder = isHighZoomWindowed
-    ? computePdfVisibleWindowOrder(targetPages, focusPage, 2)
-    : computePdfPageRenderOrder(targetPages, focusPage);
+  // Keep searchable page anchors, but only retain nearby decoded bitmaps.
+  const renderOrder = computePdfVisibleWindowOrder(targetPages, focusPage, 2);
+  for (const slot of entry.container.slots) {
+    if (!slot.img || Math.abs(slot.page - focusPage) <= 3) continue;
+    slot.img.remove();
+    slot.img = null;
+    slot.renderedDpi = 0;
+    slot.frame.classList.add("is-placeholder");
+    slot.textLayer?.remove();
+    slot.textLayer = null;
+    slot.textLoaded = false;
+    if (slot.objectUrl) {
+      URL.revokeObjectURL(slot.objectUrl);
+      entry.objectUrls = entry.objectUrls.filter(url => url !== slot.objectUrl);
+      slot.objectUrl = null;
+    }
+  }
 
   const needsRender =
     entry.container.slots.length === 0 ||
@@ -3126,12 +3159,13 @@ async function renderPdfDocument(
     return;
   }
 
-  if (renderingPdfEntry === entry && !forceRerender) {
+  if (renderingPdfEntry === entry && !forceRerender && renderingPdfFocus === focusPage) {
     return;
   }
 
   const seq = ++pdfRenderSeq;
   renderingPdfEntry = entry;
+  renderingPdfFocus = focusPage;
 
   try {
     for (const page of renderOrder) {
@@ -3141,11 +3175,21 @@ async function renderPdfDocument(
         continue;
       }
       try {
-        const bytes = await invoke<ArrayBuffer | Uint8Array | number[]>("render_pdf_page", {
-          path,
-          page,
-          dpi: desiredDpi,
-        });
+        let bytes: ArrayBuffer | Uint8Array | number[] | null = null;
+        if (!entry.container.fallbackCount) {
+          bytes = await invoke<ArrayBuffer>("render_pdf_page", { path, page, dpi: desiredDpi })
+            .catch(() => null);
+        }
+        if (!bytes) {
+          if (!pdfSearch || seq !== pdfRenderSeq) return;
+          const fallback = await pdfSearch.renderPage(page, desiredDpi);
+          if (seq !== pdfRenderSeq) return;
+          entry.container.fallbackCount = fallback.count;
+          bytes = fallback.bytes;
+          activePdfPageCount = pageCount = fallback.count;
+          entry.targetPages = targetPages = Math.min(pageCount, MAX_PDF_RENDER_PAGES);
+          updatePdfToolbar(pageCount);
+        }
         if (seq !== pdfRenderSeq) return;
         if (binaryPayloadLength(bytes) === 0) {
           continue;
@@ -3217,13 +3261,14 @@ async function renderPdfDocument(
         } else if (slot.textLayer && slot.textLayer.parentElement === slot.frame) {
           slot.frame.insertBefore(img, slot.textLayer);
         } else {
-          slot.frame.replaceChildren(img);
+          slot.frame.prepend(img);
         }
         slot.frame.classList.remove("is-placeholder");
         slot.img = img;
         slot.renderedDpi = desiredDpi;
         slot.objectUrl = isObjectUrl ? url : null;
-        loadPdfSlotTextLayer(slot, path, entry);
+        if (!entry.container.fallbackCount) loadPdfSlotTextLayer(slot, path, entry);
+        syncPdfSearch();
         if (isObjectUrl) {
           entry.objectUrls.push(url);
         }
@@ -4390,6 +4435,8 @@ function render(state: ShellSnapshot): void {
 
   if (leavingCurrentPdfView && outgoingPdfTabId !== null && outgoingPdfPath !== null) {
     captureCurrentPdfPosition(outgoingPdfTabId, outgoingPdfPath);
+    pdfSearch?.destroy();
+    pdfSearch = null;
   }
 
   const openTabIds = new Set(state.tabs.map((tab) => tab.id));
@@ -4417,13 +4464,17 @@ function render(state: ShellSnapshot): void {
 
   if (state.activePage.kind === "pdf-viewer") {
     const tabId = state.activeTab;
-    const { path, filename, pageCount } = state.activePage;
+    const { path, filename } = state.activePage;
+    const pageCount = pdfRenderCache.get(tabId, path)?.container.fallbackCount ?? state.activePage.pageCount;
     const enteredPdfView = activePdfTabId !== tabId || activePdfPath !== path;
     activePdfTabId = tabId;
     activePdfPath = path;
     activePdfPageCount = pageCount;
 
     if (enteredPdfView) {
+      pdfSearch = createPdfSearch(tabId, (query, count) => {
+        void runFindAction({ kind: "pdf-results", tab: tabId, query, count });
+      }, revealPdfHit);
       clearPdfZoomRerenderTimer();
       pdfActivePinch = null;
       pdfTouchPinchStartDist = null;
@@ -4619,6 +4670,8 @@ function render(state: ShellSnapshot): void {
     renderQuickSettingsMenu(state);
   }
   const findVisibilityChanged = renderFindBar(state.findInPage);
+  syncPdfSearch();
+  if (pdfSearch && findVisibilityChanged && state.findInPage.visible) focusFindInput();
   const permissionChanged = privacyControls.renderPermissionPrompt(state.permissionPrompt ?? null);
   const passwordChanged = powerControls.renderSavePasswordPrompt(state.savePasswordPrompt ?? null);
   const closeChanged = renderCloseConfirmDialog(state.closeWindowPrompt ?? null);
@@ -4914,7 +4967,7 @@ async function init(): Promise<void> {
     if (pdfCurrentPage > 1) {
       cancelPdfScrollRestore();
       pdfCurrentPage -= 1;
-      updatePdfToolbar(latestSnapshot.activePage.pageCount);
+      updatePdfToolbar(activePdfPageCount);
       scrollToPdfPage(pdfCurrentPage);
       pdfSessionStore.save(
         latestSnapshot.activeTab,
@@ -4927,24 +4980,24 @@ async function init(): Promise<void> {
           zoomPercent: pdfZoomPercent,
           viewportWidth: pdfViewport.clientWidth,
         },
-        latestSnapshot.activePage.pageCount,
+        activePdfPageCount,
       );
       void renderPdfDocument(
         latestSnapshot.activeTab,
         latestSnapshot.activePage.path,
         latestSnapshot.activePage.filename,
-        latestSnapshot.activePage.pageCount,
+        activePdfPageCount,
       );
     }
   });
 
   pdfNextPageBtn.addEventListener("click", () => {
     if (!latestSnapshot || latestSnapshot.activePage.kind !== "pdf-viewer") return;
-    const maxNavPage = Math.max(1, Math.min(latestSnapshot.activePage.pageCount, MAX_PDF_RENDER_PAGES));
+    const maxNavPage = Math.max(1, Math.min(activePdfPageCount, MAX_PDF_RENDER_PAGES));
     if (pdfCurrentPage < maxNavPage) {
       cancelPdfScrollRestore();
       pdfCurrentPage += 1;
-      updatePdfToolbar(latestSnapshot.activePage.pageCount);
+      updatePdfToolbar(activePdfPageCount);
       scrollToPdfPage(pdfCurrentPage);
       pdfSessionStore.save(
         latestSnapshot.activeTab,
@@ -4957,13 +5010,13 @@ async function init(): Promise<void> {
           zoomPercent: pdfZoomPercent,
           viewportWidth: pdfViewport.clientWidth,
         },
-        latestSnapshot.activePage.pageCount,
+        activePdfPageCount,
       );
       void renderPdfDocument(
         latestSnapshot.activeTab,
         latestSnapshot.activePage.path,
         latestSnapshot.activePage.filename,
-        latestSnapshot.activePage.pageCount,
+        activePdfPageCount,
       );
     }
   });
@@ -5076,7 +5129,7 @@ async function init(): Promise<void> {
         const pageChanged = visible.page !== pdfCurrentPage;
         if (pageChanged) {
           pdfCurrentPage = visible.page;
-          updatePdfToolbar(latestSnapshot.activePage.pageCount);
+          updatePdfToolbar(activePdfPageCount);
         }
         pdfSessionStore.save(
           latestSnapshot.activeTab,
@@ -5089,13 +5142,13 @@ async function init(): Promise<void> {
             zoomPercent: pdfZoomPercent,
             viewportWidth: pdfViewport.clientWidth,
           },
-          latestSnapshot.activePage.pageCount,
+          activePdfPageCount,
         );
         // Lazily sharpen newly visible pages when zoomed in or scrolled past initial window.
         if (mountedPdfEntry && pdfActivePinch === null) {
           const desiredDpi = computePdfRenderDpi(pdfZoomPercent, window.devicePixelRatio || 1);
           const windowPages = computePdfVisibleWindowOrder(
-            Math.min(latestSnapshot.activePage.pageCount, MAX_PDF_RENDER_PAGES),
+            Math.min(activePdfPageCount, MAX_PDF_RENDER_PAGES),
             visible.page,
             1,
           );
@@ -5108,7 +5161,8 @@ async function init(): Promise<void> {
               window.clearTimeout(pdfScrollRerenderTimer);
             }
             const tabId = latestSnapshot.activeTab;
-            const { path, filename, pageCount } = latestSnapshot.activePage;
+            const { path, filename } = latestSnapshot.activePage;
+            const pageCount = activePdfPageCount;
             pdfScrollRerenderTimer = window.setTimeout(() => {
               pdfScrollRerenderTimer = undefined;
               if (

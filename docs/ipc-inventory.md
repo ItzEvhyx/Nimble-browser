@@ -89,6 +89,7 @@ All 109 commands are declared in `src-tauri/build.rs`, granted exclusively to `[
 | `open_download_externally` | Shell → Browser | `shell-trusted` | `path: String` (`browser.can_access_document(&win, &target)` authorization required) |
 | `show_download_in_folder` | Shell → Browser | `shell-trusted` | `id: u64` |
 | `render_pdf_page` | Shell → Browser | `shell-trusted` | `path: String` (`can_access_document` + `.pdf` check), `page: u32` (`>= 1`), `dpi: u32` (clamped `72..=300`) |
+| `read_active_pdf` | Shell → Browser | `shell-trusted` | Active PDF tab in caller window only, no path parameter, regular PDF file up to 128 MiB |
 | `extract_pdf_page_text` | Shell → Browser | `shell-trusted` | `path: String` (`can_access_document` + `.pdf` check), `page: u32` (`>= 1`) |
 
 ### Privacy, Site Permissions, Shields & Browsing Data

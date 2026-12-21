@@ -11771,3 +11771,17 @@ body[data-tab-layout="vertical"] .default-browser-card {
 .fullscreen-exit-btn:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+
+.pdf-hit {
+  position: absolute;
+  pointer-events: none;
+  z-index: 3;
+  background: rgba(255, 220, 0, 0.45);
+}
+.pdf-hit.is-current {
+  background: rgba(255, 142, 0, 0.6);
+  outline: 1px solid #c66000;
+}
+body[data-page-kind="pdf-viewer"] .find-bar {
+  top: calc(var(--chrome-page-top, var(--tab-strip-height)) + 56px);
+}

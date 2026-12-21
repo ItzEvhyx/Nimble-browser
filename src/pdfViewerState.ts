@@ -5,7 +5,7 @@ export const DEFAULT_PDF_ZOOM = 100;
 export const BASE_PDF_DISPLAY_DPI = 112;
 export const MIN_PDF_RENDER_DPI = 72;
 export const MAX_PDF_RENDER_DPI = 300;
-export const MAX_PDF_RENDER_PAGES = 40;
+export const MAX_PDF_RENDER_PAGES = 2000;
 export const MAX_CACHED_PDF_DOCS = 4;
 export const MAX_PDF_PATH_HISTORY = 64;
 

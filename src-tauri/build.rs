@@ -136,6 +136,7 @@ fn main() {
             "open_pinned_project",
             "render_pdf_page",
             "extract_pdf_page_text",
+            "read_active_pdf",
             "update_site_shields",
             "update_shields_defaults",
             "update_shields_custom_rules",

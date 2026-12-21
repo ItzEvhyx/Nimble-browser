@@ -548,6 +548,10 @@ impl ShellPage {
         !matches!(self, Self::Web)
     }
 
+    fn supports_find(&self) -> bool {
+        matches!(self, Self::Web | Self::PdfViewer { .. })
+    }
+
     fn kind_str(&self) -> &'static str {
         match self {
             Self::NewTab => "new-tab",
@@ -576,6 +580,7 @@ pub struct FindInPageState {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum FindAction {
     Open,
+    PdfResults { tab: u64, query: String, count: u32 },
     Search { query: String },
     Next,
     Previous,
@@ -2865,7 +2870,7 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         return true;
     }
 
-    if matches_action("find-in-page") && !active_is_internal {
+    if matches_action("find-in-page") && (!active_is_internal || active_is_pdf) {
         let app_h = app.clone();
         let w = win.to_string();
         tauri::async_runtime::spawn(async move {
@@ -4623,7 +4628,7 @@ fn recompute_layout_and_visibility(
         inner.pending_qr_png = None;
     }
 
-    let next_find_visible = inner.find_requested && !next_is_internal;
+    let next_find_visible = inner.find_requested && next_active_page.supports_find();
     if !next_find_visible {
         inner.find_requested = false;
         inner.snapshot.find_in_page = FindInPageState::default();
@@ -22112,7 +22117,7 @@ fn apply_find_in_page(
     win: &str,
     action: FindAction,
 ) -> Result<ShellSnapshot, String> {
-    let (active_tab, is_internal, current_query) = {
+    let (active_tab, page, current_query) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let inner = browser
             .windows
@@ -22120,18 +22125,36 @@ fn apply_find_in_page(
             .ok_or_else(|| "window is unavailable".to_string())?;
         (
             inner.snapshot.active_tab,
-            inner.snapshot.active_page.is_internal(),
+            inner.snapshot.active_page.clone(),
             inner.snapshot.find_in_page.query.clone(),
         )
     };
 
-    if is_internal && !matches!(action, FindAction::Close) {
+    let pdf = matches!(page, ShellPage::PdfViewer { .. });
+    if !page.supports_find() && !matches!(action, FindAction::Close) {
         return state
             .snapshot_for(win)
             .ok_or_else(|| "window is unavailable".to_string());
     }
 
     match action {
+        FindAction::PdfResults { tab, query, count } => {
+            // Text extraction is asynchronous. A late response must never reopen
+            // Find or change results for another tab or a newer query.
+            sync_shell_after_mutation(app, state, win, |inner| {
+                let snap = &mut inner.snapshot;
+                if snap.active_tab == tab
+                    && matches!(snap.active_page, ShellPage::PdfViewer { .. })
+                    && snap.find_in_page.visible
+                    && snap.find_in_page.query == query
+                {
+                    snap.find_in_page.match_count = count.min(1000);
+                    snap.find_in_page.active_match = u32::from(count != 0);
+                    snap.find_in_page.failed = count == 0;
+                }
+            })
+            .ok_or_else(|| "window is unavailable".to_string())
+        }
         FindAction::Open => {
             let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
                 inner.tools_requested = false;
@@ -22155,7 +22178,7 @@ fn apply_find_in_page(
                 },
             );
 
-            if !current_query.is_empty() {
+            if !pdf && !current_query.is_empty() {
                 #[cfg(target_os = "linux")]
                 {
                     let q = current_query;
@@ -22184,9 +22207,12 @@ fn apply_find_in_page(
             let is_empty = normalized.is_empty();
             let snapshot = sync_shell_after_mutation(app, state, win, |inner| {
                 inner.find_requested = true;
+                if pdf && inner.snapshot.find_in_page.query == normalized {
+                    return;
+                }
                 inner.snapshot.find_in_page.query = normalized.clone();
                 inner.snapshot.find_in_page.failed = false;
-                if is_empty {
+                if is_empty || pdf {
                     inner.snapshot.find_in_page.match_count = 0;
                     inner.snapshot.find_in_page.active_match = 0;
                 } else {
@@ -22195,6 +22221,9 @@ fn apply_find_in_page(
             })
             .ok_or_else(|| "window is unavailable".to_string())?;
 
+            if pdf {
+                return Ok(snapshot);
+            }
             #[cfg(target_os = "linux")]
             {
                 with_linux_content_tab(app, win, active_tab, move |wv| {
@@ -22238,7 +22267,7 @@ fn apply_find_in_page(
             })
             .ok_or_else(|| "window is unavailable".to_string())?;
 
-            if !current_query.is_empty() {
+            if !pdf && !current_query.is_empty() {
                 #[cfg(target_os = "linux")]
                 with_linux_content_tab(app, win, active_tab, move |wv| {
                     use webkit2gtk::{FindControllerExt, WebViewExt};
@@ -22266,7 +22295,7 @@ fn apply_find_in_page(
             })
             .ok_or_else(|| "window is unavailable".to_string())?;
 
-            if !current_query.is_empty() {
+            if !pdf && !current_query.is_empty() {
                 #[cfg(target_os = "linux")]
                 with_linux_content_tab(app, win, active_tab, move |wv| {
                     use webkit2gtk::{FindControllerExt, WebViewExt};
@@ -22287,6 +22316,9 @@ fn apply_find_in_page(
             })
             .ok_or_else(|| "window is unavailable".to_string())?;
 
+            if pdf {
+                return Ok(snapshot);
+            }
             #[cfg(target_os = "linux")]
             with_linux_content_tab(app, win, active_tab, move |wv| {
                 use webkit2gtk::{FindControllerExt, WebViewExt};
@@ -22701,6 +22733,57 @@ fn parse_pdftotext_bbox_xml(xml: &str) -> PdfPageTextLayer {
     }
 
     layer
+}
+
+// PDF.js runs locally in the shell. Only return the currently displayed
+// document, never a caller-specified file or a different window's downloads.
+#[tauri::command]
+async fn read_active_pdf(
+    tab: u64,
+    webview: Webview,
+    state: State<'_, ShellState>,
+) -> Result<tauri::ipc::Response, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    let target = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let snapshot = &browser
+            .windows
+            .get(&win)
+            .ok_or("window is unavailable")?
+            .snapshot;
+        match &snapshot.active_page {
+            ShellPage::PdfViewer { path, .. }
+                if snapshot.active_tab == tab && is_pdf_path(Path::new(path)) =>
+            {
+                PathBuf::from(path)
+            }
+            _ => return Err("PDF document is unavailable".into()),
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || read_pdf_bytes(&target))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(tauri::ipc::Response::new)
+}
+
+fn read_pdf_bytes(target: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let unavailable = "PDF document is unavailable";
+    let meta = target.symlink_metadata().map_err(|_| unavailable)?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err("PDF must be a regular file up to 128 MiB".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(target)
+        .map_err(|_| unavailable)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unavailable)?;
+    if bytes.len() > LIMIT as usize || !bytes.starts_with(b"%PDF-") {
+        return Err(unavailable.into());
+    }
+    Ok(bytes)
 }
 
 #[tauri::command]
@@ -24974,6 +25057,7 @@ pub fn run() {
             open_pinned_project,
             render_pdf_page,
             extract_pdf_page_text,
+            read_active_pdf,
             update_site_shields,
             update_shields_defaults,
             update_shields_custom_rules,
@@ -25976,13 +26060,35 @@ mod tests {
             );
         }
 
-        // Switching the active tab to an internal page clears Find in Page automatically.
+        inner.tab_pages.insert(
+            0,
+            ShellPage::PdfViewer {
+                path: "/test/guide.pdf".into(),
+                filename: "guide.pdf".into(),
+                page_count: 144,
+            },
+        );
+        test_recompute(&mut inner, home);
+        assert!(inner.snapshot.find_in_page.visible);
+
+        // Non-searchable internal pages clear Find automatically.
         inner.tab_pages.insert(0, ShellPage::Settings);
         test_recompute(&mut inner, home);
         assert!(!inner.find_requested);
         assert!(!inner.snapshot.find_in_page.visible);
         assert!(inner.snapshot.find_in_page.query.is_empty());
         assert_eq!(inner.snapshot.find_in_page.match_count, 0);
+    }
+
+    #[test]
+    fn pdf_worker_input_rejects_unrelated_and_oversized_files() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"unrelated data").unwrap();
+        assert!(read_pdf_bytes(file.path()).is_err());
+        std::fs::write(file.path(), b"%PDF-1.7").unwrap();
+        assert_eq!(read_pdf_bytes(file.path()).unwrap(), b"%PDF-1.7");
+        file.as_file().set_len(128 * 1024 * 1024 + 1).unwrap();
+        assert!(read_pdf_bytes(file.path()).is_err());
     }
 
     #[test]

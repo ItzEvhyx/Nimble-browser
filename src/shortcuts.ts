@@ -126,7 +126,7 @@ export const BROWSER_SHORTCUT_DEFS: ReadonlyArray<BrowserShortcutDef> = [
     id: "find-in-page",
     group: "Navigation & Page",
     label: "Find in page",
-    description: "Search text on the current webpage",
+    description: "Search text on the current webpage or PDF",
     defaultCombo: "Ctrl+F",
   },
   {
