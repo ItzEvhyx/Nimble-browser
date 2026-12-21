@@ -19964,31 +19964,39 @@ fn reset_preferences_to_defaults(
     Ok(snapshot)
 }
 
+// Desktop helpers (xdg-settings, defaults) and dictionary scans can block
+// on other services or slow filesystems. Keep them off the window event loop.
 #[tauri::command]
-fn get_default_browser_status(
+async fn get_default_browser_status(
     webview: Webview,
     state: State<'_, ShellState>,
 ) -> Result<system_integration::DefaultBrowserStatus, String> {
     let _win = trusted_caller_window(&webview, &state)?;
-    Ok(system_integration::get_default_browser_status())
+    tauri::async_runtime::spawn_blocking(system_integration::get_default_browser_status)
+        .await
+        .map_err(|err| format!("System integration worker failed: {err}"))
 }
 
 #[tauri::command]
-fn get_spellcheck_status(
+async fn get_spellcheck_status(
     webview: Webview,
     state: State<'_, ShellState>,
 ) -> Result<system_integration::SpellcheckStatus, String> {
     let _win = trusted_caller_window(&webview, &state)?;
-    Ok(system_integration::detect_spellcheck_status())
+    tauri::async_runtime::spawn_blocking(system_integration::detect_spellcheck_status)
+        .await
+        .map_err(|err| format!("System integration worker failed: {err}"))
 }
 
 #[tauri::command]
-fn set_as_default_browser(
+async fn set_as_default_browser(
     webview: Webview,
     state: State<'_, ShellState>,
 ) -> Result<system_integration::DefaultBrowserStatus, String> {
     let _win = trusted_caller_window(&webview, &state)?;
-    system_integration::set_nimble_as_default_browser()
+    tauri::async_runtime::spawn_blocking(system_integration::set_nimble_as_default_browser)
+        .await
+        .map_err(|err| format!("System integration worker failed: {err}"))?
 }
 
 #[tauri::command]
