@@ -293,8 +293,7 @@ impl AdblockRuntime {
         }
 
         let (custom_norm, custom_rule_count) = normalize_custom_rules_for_adblock(custom_rules);
-        let fingerprint =
-            compute_fingerprint(&normalized_enabled, &loaded_hashes, &custom_norm);
+        let fingerprint = compute_fingerprint(&normalized_enabled, &loaded_hashes, &custom_norm);
         let resources = filter_lists::load_bundled_resources();
 
         let supp_std = supplemental_standard_rules();
@@ -391,13 +390,12 @@ impl AdblockRuntime {
             return NetworkDecision::Allow;
         }
 
-        let effective_source = if source_url.starts_with("http://")
-            || source_url.starts_with("https://")
-        {
-            source_url
-        } else {
-            "https://nimble.invalid/"
-        };
+        let effective_source =
+            if source_url.starts_with("http://") || source_url.starts_with("https://") {
+                source_url
+            } else {
+                "https://nimble.invalid/"
+            };
 
         let Ok(req) = Request::new(resource_url, effective_source, request_type, "get") else {
             return NetworkDecision::Allow;
@@ -407,8 +405,8 @@ impl AdblockRuntime {
             return NetworkDecision::Allow;
         }
 
-        let matched_domain = shields::host_from_url(resource_url)
-            .unwrap_or_else(|| "tracker".to_string());
+        let matched_domain =
+            shields::host_from_url(resource_url).unwrap_or_else(|| "tracker".to_string());
         if let Some(data_url) = result.redirect
             && data_url.starts_with("data:")
         {
@@ -507,7 +505,10 @@ fn escape_ascii_regex(literal: &str) -> String {
 fn captcha_and_brand_exemption_cb_rules() -> Vec<CbRule> {
     let mut rules = Vec::new();
     for domain in CAPTCHA_CHALLENGE_DOMAINS {
-        let url_filter = format!("^https?://([a-z0-9-]+\\.)*{}[:/?#]", escape_ascii_regex(domain));
+        let url_filter = format!(
+            "^https?://([a-z0-9-]+\\.)*{}[:/?#]",
+            escape_ascii_regex(domain)
+        );
         rules.push(CbRule {
             trigger: CbTrigger {
                 url_filter,
@@ -685,10 +686,8 @@ pub fn build_webkit_content_blocker_chunks(
 
     for id in &normalized_enabled {
         if let Some((text, _)) = filter_lists::load_list_text_and_hash(lists_dir, id) {
-            filter_set.add_filter_list(
-                preprocess_list_for_webkit_content_blocking(&text),
-                net_opts,
-            );
+            filter_set
+                .add_filter_list(preprocess_list_for_webkit_content_blocking(&text), net_opts);
         }
     }
     filter_set.add_filter_list(
@@ -701,10 +700,8 @@ pub fn build_webkit_content_blocker_chunks(
             if !enabled_set.contains(spec.id)
                 && let Some((text, _)) = filter_lists::load_list_text_and_hash(lists_dir, spec.id)
             {
-                filter_set.add_filter_list(
-                    preprocess_list_for_webkit_content_blocking(&text),
-                    net_opts,
-                );
+                filter_set
+                    .add_filter_list(preprocess_list_for_webkit_content_blocking(&text), net_opts);
             }
         }
         filter_set.add_filter_list(
@@ -1004,8 +1001,10 @@ mod tests {
         );
 
         // YouTube gets uBO cosmetic selectors & scriptlets from EasyList/uAssets.
-        let yt_cosmetic =
-            rt2.plan_cosmetic_for_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", BlockingLevel::Standard);
+        let yt_cosmetic = rt2.plan_cosmetic_for_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            BlockingLevel::Standard,
+        );
         assert!(
             !yt_cosmetic.hide_selectors.is_empty(),
             "expected YouTube cosmetic hide selectors from EasyList/uBO"

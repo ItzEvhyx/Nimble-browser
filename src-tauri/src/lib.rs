@@ -2047,10 +2047,9 @@ pub(crate) fn is_windows_shields_enabled_fast(tab_id: u64) -> bool {
     let Ok(guard) = windows_shields_fast_state().read() else {
         return false;
     };
-    guard
-        .tabs
-        .get(&tab_id)
-        .is_some_and(|(cfg, _)| cfg.enabled && (cfg.level != shields::BlockingLevel::Off || cfg.block_scripts))
+    guard.tabs.get(&tab_id).is_some_and(|(cfg, _)| {
+        cfg.enabled && (cfg.level != shields::BlockingLevel::Off || cfg.block_scripts)
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -2068,10 +2067,7 @@ pub(crate) fn evaluate_windows_shields_request_fast(
     if !cfg.enabled {
         return adblock_engine::NetworkDecision::Allow;
     }
-    if cfg.block_scripts
-        && req_type == "script"
-        && !shields::is_captcha_or_challenge_url(req_uri)
-    {
+    if cfg.block_scripts && req_type == "script" && !shields::is_captcha_or_challenge_url(req_uri) {
         return adblock_engine::NetworkDecision::Block {
             matched_domain: host_from_url(req_uri).unwrap_or_else(|| "script".to_string()),
         };
@@ -2181,10 +2177,8 @@ pub(crate) fn handle_windows_shields_message(app: &AppHandle, win: &str, tab_id:
             let Some(runtime) = adblock_engine::current_runtime() else {
                 return;
             };
-            let Some((level, page_url)) = windows_shields_fast_state()
-                .read()
-                .ok()
-                .and_then(|guard| {
+            let Some((level, page_url)) =
+                windows_shields_fast_state().read().ok().and_then(|guard| {
                     guard.tabs.get(&tab_id).and_then(|(cfg, url)| {
                         let lvl = if cfg.enabled {
                             cfg.level
@@ -12294,8 +12288,7 @@ fn create_content_with_session(
                 #[cfg(target_os = "windows")]
                 if matches!(target_url.scheme(), "http" | "https") {
                     let nav_url_str = target_url.as_str().to_string();
-                    let level =
-                        sync_windows_tab_shields_fast_state(&app_nav, id, &nav_url_str);
+                    let level = sync_windows_tab_shields_fast_state(&app_nav, id, &nav_url_str);
                     let app_s = app_nav.clone();
                     let label = content_label(id);
                     tauri::async_runtime::spawn(async move {
@@ -21634,7 +21627,8 @@ fn broadcast_all_window_snapshots(app: &AppHandle) {
         let win_labels: Vec<String> = browser.windows.keys().cloned().collect();
         let mut out = Vec::with_capacity(win_labels.len());
         for w in win_labels {
-            if let Some((snap, _)) = recompute_window_in_browser(&mut browser, &w, &state.home_url) {
+            if let Some((snap, _)) = recompute_window_in_browser(&mut browser, &w, &state.home_url)
+            {
                 out.push((w, snap));
             }
         }

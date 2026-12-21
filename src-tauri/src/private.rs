@@ -191,16 +191,20 @@ mod search_isolation_tests {
 
     #[test]
     fn private_session_defaults_account_gated_search_providers_to_duckduckgo() {
-        let mut google_prefs = UserPreferences::default();
-        google_prefs.search_provider = SearchProvider::Google;
+        let google_prefs = UserPreferences {
+            search_provider: SearchProvider::Google,
+            ..Default::default()
+        };
         let private_from_google = PrivateSession::new(1, google_prefs);
         assert_eq!(
             private_from_google.preferences.search_provider,
             SearchProvider::DuckDuckGo
         );
 
-        let mut brave_prefs = UserPreferences::default();
-        brave_prefs.search_provider = SearchProvider::Brave;
+        let brave_prefs = UserPreferences {
+            search_provider: SearchProvider::Brave,
+            ..Default::default()
+        };
         let private_from_brave = PrivateSession::new(2, brave_prefs);
         assert_eq!(
             private_from_brave.preferences.search_provider,

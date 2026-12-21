@@ -325,8 +325,7 @@ impl ShieldsStore {
                 filter_lists
                     .iter()
                     .filter(|l| {
-                        l.enabled
-                            || (effective.level == BlockingLevel::Strict && l.strict_auto)
+                        l.enabled || (effective.level == BlockingLevel::Strict && l.strict_auto)
                     })
                     .map(|l| l.rule_count)
                     .sum::<usize>()
@@ -2724,9 +2723,11 @@ pub mod linux {
         selection_style: UserStyleSheet,
     }
 
+    type OnChunksReadyCallback = Box<dyn Fn(bool)>;
+
     thread_local! {
         static ENGINE: RefCell<Option<CompiledShieldsEngine>> = const { RefCell::new(None) };
-        static ON_CHUNKS_READY: RefCell<Option<Box<dyn Fn(bool)>>> = RefCell::new(None);
+        static ON_CHUNKS_READY: RefCell<Option<OnChunksReadyCallback>> = const { RefCell::new(None) };
     }
 
     pub fn set_on_chunks_ready_callback(cb: impl Fn(bool) + 'static) {
@@ -2758,7 +2759,7 @@ pub mod linux {
                 Some((mtime, fp, entry.path()))
             })
             .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, fp, _) in candidates {
             if let Some(loaded) = try_load_cached_chunks(store, store_dir, level_tag, &fp) {
                 return Some((fp, loaded));
@@ -2768,7 +2769,9 @@ pub mod linux {
     }
 
     fn chunk_index_path(store_dir: &Path, level_tag: &str, fp: &str) -> PathBuf {
-        store_dir.join(format!("nimble-chunks-{CHUNK_INDEX_SCHEMA}-{level_tag}-{fp}.json"))
+        store_dir.join(format!(
+            "nimble-chunks-{CHUNK_INDEX_SCHEMA}-{level_tag}-{fp}.json"
+        ))
     }
 
     fn prune_stale_webkit_chunks(store_dir: &Path, level_tag: &str, active_fp: &str) {
@@ -2849,9 +2852,7 @@ pub mod linux {
                 prune_stale_webkit_chunks(&store_dir, level_tag, &fp);
                 let installed = ENGINE.with(|slot| {
                     let mut borrow = slot.borrow_mut();
-                    let Some(engine) = borrow.as_mut() else {
-                        return None;
-                    };
+                    let engine = borrow.as_mut()?;
                     match level {
                         BlockingLevel::Standard => {
                             if engine.compiling_standard_fp.as_deref() == Some(fp.as_str()) {
@@ -2896,13 +2897,7 @@ pub mod linux {
                 saved_ids.push(chunk_id);
             }
             save_chunks_sequentially(
-                store_next,
-                store_dir,
-                level,
-                fp,
-                pending,
-                compiled,
-                saved_ids,
+                store_next, store_dir, level, fp, pending, compiled, saved_ids,
             );
         });
     }
@@ -3394,8 +3389,7 @@ pub mod linux {
             let borrow = slot.borrow();
             match borrow.as_ref() {
                 Some(engine) if engine.store_dir == store_dir => {
-                    if engine.custom_source != custom_rules
-                        || engine.enabled_lists != enabled_lists
+                    if engine.custom_source != custom_rules || engine.enabled_lists != enabled_lists
                     {
                         Action::UpdateRules
                     } else {

@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use gtk::cairo::ImageSurface;
 use gtk::prelude::*;
 use nimble_lib::adblock_engine;
 use nimble_lib::filter_lists;
 use nimble_lib::ipc_validation::{self, ValidatedShieldsMsg};
 use nimble_lib::shields::{self, BlockingLevel, SiteShieldsConfig};
-use gtk::cairo::ImageSurface;
 use webkit2gtk::{
     LoadEvent, SnapshotOptions, SnapshotRegion, UserContentManager, UserContentManagerExt,
     WebContext, WebView, WebViewExt,
@@ -112,10 +112,8 @@ fn live_visual_e2e_adblock_benchmarks() {
         .unwrap_or_else(|_| std::env::temp_dir().join("nimble-adblock-e2e"));
     fs::create_dir_all(&out_dir).expect("create output dir");
 
-    let profile_dir = std::env::temp_dir().join(format!(
-        "nimble-adblock-e2e-prof-{}",
-        std::process::id()
-    ));
+    let profile_dir =
+        std::env::temp_dir().join(format!("nimble-adblock-e2e-prof-{}", std::process::id()));
     let _ = fs::remove_dir_all(&profile_dir);
     let filters_dir = profile_dir.join("content-filters");
     let lists_dir = profile_dir.join("shields-lists");
@@ -250,7 +248,10 @@ fn live_visual_e2e_adblock_benchmarks() {
     pump_for(Duration::from_secs(7));
 
     let shot_top = out_dir.join(format!("turtlecute-{tag}-top.png"));
-    assert!(capture_png(&view, &shot_top), "failed to capture top screenshot");
+    assert!(
+        capture_png(&view, &shot_top),
+        "failed to capture top screenshot"
+    );
     println!("[E2E] Saved screenshot: {}", shot_top.display());
 
     let report_js = r#"

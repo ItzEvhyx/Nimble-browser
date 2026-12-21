@@ -544,10 +544,8 @@ mod tests {
 
     #[test]
     fn stale_pre_schema_cached_list_is_pruned_in_favor_of_bundled_snapshot() {
-        let dir = std::env::temp_dir().join(format!(
-            "nimble-filter-schema-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nimble-filter-schema-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

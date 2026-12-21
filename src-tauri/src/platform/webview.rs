@@ -650,11 +650,10 @@ pub mod windows {
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
-        GetAvailableCoreWebView2BrowserVersionString,
-        ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19,
-        ICoreWebView2Deferral, ICoreWebView2PermissionRequestedEventArgs,
-        ICoreWebView2PermissionRequestedEventArgs2, ICoreWebView2PermissionRequestedEventArgs3,
-        ICoreWebView2Profile4, ICoreWebView2Settings2,
+        GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2_2, ICoreWebView2_8,
+        ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2Deferral,
+        ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs2,
+        ICoreWebView2PermissionRequestedEventArgs3, ICoreWebView2Profile4, ICoreWebView2Settings2,
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -2454,10 +2453,13 @@ pub mod macos {
         });
     }
 
+    type MacosCompiledRuleCache = (String, Vec<Retained<objc2_web_kit::WKContentRuleList>>);
+    type MacosChunkCompileAcc = (usize, Vec<Retained<objc2_web_kit::WKContentRuleList>>);
+
     thread_local! {
-        static MACOS_COMPILED_STD: RefCell<(String, Vec<Retained<objc2_web_kit::WKContentRuleList>>)> =
+        static MACOS_COMPILED_STD: RefCell<MacosCompiledRuleCache> =
             const { RefCell::new((String::new(), Vec::new())) };
-        static MACOS_COMPILED_STRICT: RefCell<(String, Vec<Retained<objc2_web_kit::WKContentRuleList>>)> =
+        static MACOS_COMPILED_STRICT: RefCell<MacosCompiledRuleCache> =
             const { RefCell::new((String::new(), Vec::new())) };
         static MACOS_COMPILING_STD: RefCell<Option<String>> = const { RefCell::new(None) };
         static MACOS_COMPILING_STRICT: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -2493,7 +2495,7 @@ pub mod macos {
                     return;
                 };
                 let total = chunks.len();
-                let acc: std::rc::Rc<RefCell<(usize, Vec<Retained<WKContentRuleList>>)>> =
+                let acc: std::rc::Rc<RefCell<MacosChunkCompileAcc>> =
                     std::rc::Rc::new(RefCell::new((0, Vec::with_capacity(total))));
                 for chunk in chunks {
                     let Ok(json_str) = String::from_utf8(chunk.json) else {
@@ -2511,10 +2513,11 @@ pub mod macos {
                             {
                                 let mut state = acc_cb.borrow_mut();
                                 state.0 += 1;
-                                if let Some(nn) = NonNull::new(list_ptr) {
-                                    if let Some(retained) = unsafe { Retained::retain(nn.as_ptr()) } {
-                                        state.1.push(retained);
-                                    }
+                                if let Some(nn) = NonNull::new(list_ptr)
+                                    && let Some(retained) =
+                                        unsafe { Retained::retain(nn.as_ptr()) }
+                                {
+                                    state.1.push(retained);
                                 }
                                 if state.0 >= total {
                                     finished = true;
@@ -2566,7 +2569,10 @@ pub mod macos {
             crate::shields::BlockingLevel::Off
         };
         let rt = crate::adblock_engine::current_runtime();
-        let fp = rt.as_ref().map(|r| r.fingerprint.clone()).unwrap_or_default();
+        let fp = rt
+            .as_ref()
+            .map(|r| r.fingerprint.clone())
+            .unwrap_or_default();
 
         if !fp.is_empty() && effective_level != crate::shields::BlockingLevel::Off {
             let needs_compile = match effective_level {
@@ -2576,7 +2582,8 @@ pub mod macos {
                 }
                 crate::shields::BlockingLevel::Strict => {
                     MACOS_COMPILED_STRICT.with(|c| c.borrow().0 != fp)
-                        && MACOS_COMPILING_STRICT.with(|c| c.borrow().as_deref() != Some(fp.as_str()))
+                        && MACOS_COMPILING_STRICT
+                            .with(|c| c.borrow().as_deref() != Some(fp.as_str()))
                 }
                 crate::shields::BlockingLevel::Off => false,
             };
@@ -2666,24 +2673,26 @@ pub mod macos {
             }
             if !scriptlet_js.is_empty() {
                 let ns_src = NSString::from_str(&scriptlet_js);
-                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                    WKUserScript::alloc(mtm),
-                    &ns_src,
-                    WKUserScriptInjectionTime::AtDocumentStart,
-                    false,
-                    &WKContentWorld::pageWorld(mtm),
-                );
+                let script =
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                        WKUserScript::alloc(mtm),
+                        &ns_src,
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        false,
+                        &WKContentWorld::pageWorld(mtm),
+                    );
                 ucc.addUserScript(&script);
             }
             if !runner_js.is_empty() {
                 let ns_src = NSString::from_str(&runner_js);
-                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                    WKUserScript::alloc(mtm),
-                    &ns_src,
-                    WKUserScriptInjectionTime::AtDocumentStart,
-                    false,
-                    &WKContentWorld::defaultClientWorld(mtm),
-                );
+                let script =
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                        WKUserScript::alloc(mtm),
+                        &ns_src,
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        false,
+                        &WKContentWorld::defaultClientWorld(mtm),
+                    );
                 ucc.addUserScript(&script);
             }
         });
