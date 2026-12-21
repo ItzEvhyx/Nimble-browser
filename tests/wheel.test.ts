@@ -24,7 +24,9 @@ function harness() {
   const deltas: number[] = [];
   const env = {
     window: { addEventListener: listen },
-    document: { scrollingElement: root, hidden: false, addEventListener: listen },
+    document: {
+      scrollingElement: root, documentElement: { className: "" }, hidden: false, addEventListener: listen,
+    },
     Element, getComputedStyle: (el: Element) => el, matchMedia: () => reduced,
     performance: { now: () => now },
     scrollY: 0,
@@ -147,6 +149,39 @@ test("switching tabs, clicking and page position changes stop outstanding motion
     assert.equal(h.env.scrollY, y);
     assert.ok(h.idle());
   }
+});
+
+test("pages with their own smooth scrolling keep the wheel", () => {
+  const h = harness();
+  h.env.document.documentElement.className = "lenis lenis-smooth";
+  assert.equal(h.wheel(), false);
+  assert.ok(h.idle());
+});
+
+test("a script that keeps rewriting the scroll position takes over the wheel", () => {
+  const h = harness();
+  for (let i = 0; i < 2; i++) {
+    assert.ok(h.wheel());
+    h.tick(16);
+    h.env.scrollY += 7; // e.g. Lenis lerping the same document
+    h.tick(16);
+    assert.ok(h.idle());
+  }
+  assert.equal(h.wheel(), false);
+});
+
+test("stopping at the end of the page does not count as a conflict", () => {
+  const h = harness();
+  h.root.scrollHeight = 905;
+  let y = 0;
+  Object.defineProperty(h.env, "scrollY", { get: () => y, set: (v: number) => { y = Math.min(5, v); } });
+  for (let i = 0; i < 3; i++) {
+    y = 0;
+    assert.ok(h.wheel());
+    h.tick(24, 3);
+    assert.ok(h.idle());
+  }
+  assert.ok(h.wheel());
 });
 
 test("zoom, page controls, precision input, scroll snapping and reduced motion stay native", () => {

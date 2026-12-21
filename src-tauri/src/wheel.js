@@ -8,6 +8,17 @@
   let expectedY;
   let missedFrame = false;
   let nativeUntil = 0;
+  // Pages such as trythocci.app animate the document scroll themselves
+  // (Lenis, Locomotive, GSAP). Animating the same position from here makes
+  // both writers fight every frame, so leave the wheel to the page.
+  let conflicts = 0;
+  const smoothScrollClass = /(?:^|\s)(?:lenis|lenis-smooth|has-scroll-smooth)(?:\s|$)/;
+
+  function pageAnimatesScroll() {
+    if (conflicts >= 2) return true;
+    const html = document.documentElement;
+    return Boolean(html && smoothScrollClass.test(String(html.className)));
+  }
 
   function cancel() {
     if (frame) cancelAnimationFrame(frame);
@@ -20,7 +31,14 @@
     frame = 0;
     if (document.hidden || reduced.matches) return cancel();
     const y = scrollY;
-    if (Math.abs(y - expectedY) > 1) return cancel();
+    if (Math.abs(y - expectedY) > 1) {
+      // A clamped edge is our own motion. Any other mismatch means another
+      // script wrote scrollTop; input that moves it has already cancelled.
+      const root = document.scrollingElement;
+      const max = root ? root.scrollHeight - root.clientHeight : 0;
+      if (y > 1 && y < max - 1) conflicts++;
+      return cancel();
+    }
     // A single late frame is common during loading. At sustained <20 fps,
     // capping every frame to 24 ms queues seconds of wheel motion behind
     // the pointer. Finish claimed notches and let WebKit handle this burst.
@@ -74,7 +92,7 @@
         event.ctrlKey || event.shiftKey || event.altKey || event.metaKey ||
         event.deltaMode !== 0 || event.deltaX || Math.abs(distance) < 80 ||
         distance % 40 !== 0 || Math.abs(event.deltaY - distance) > 0.001 ||
-        reduced.matches || document.hidden) return cancel();
+        reduced.matches || document.hidden || pageAnimatesScroll()) return cancel();
     const now = performance.now();
     if (now < nativeUntil) {
       nativeUntil = now + 500;
