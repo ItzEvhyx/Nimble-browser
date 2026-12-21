@@ -14,6 +14,14 @@ pub(super) struct PrivateSession {
 impl PrivateSession {
     pub fn new(id: u64, mut preferences: UserPreferences) -> Self {
         preferences.muted_origins.clear();
+        // Keep Private windows isolated from account-gated search engines (Google/Bing) that
+        // redirect signed-out private searches to SafeSearch / age-verification sign-in walls.
+        if matches!(
+            preferences.search_provider,
+            SearchProvider::Google | SearchProvider::Bing
+        ) {
+            preferences.search_provider = SearchProvider::DuckDuckGo;
+        }
         Self {
             id,
             block_third_party_cookies: true,
@@ -175,6 +183,30 @@ pub(super) fn set_cookie_policy(
     })?;
     sync_shared_mutation_and_broadcast(app, state, win, |_| {});
     Ok(())
+}
+
+#[cfg(test)]
+mod search_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn private_session_defaults_account_gated_search_providers_to_duckduckgo() {
+        let mut google_prefs = UserPreferences::default();
+        google_prefs.search_provider = SearchProvider::Google;
+        let private_from_google = PrivateSession::new(1, google_prefs);
+        assert_eq!(
+            private_from_google.preferences.search_provider,
+            SearchProvider::DuckDuckGo
+        );
+
+        let mut brave_prefs = UserPreferences::default();
+        brave_prefs.search_provider = SearchProvider::Brave;
+        let private_from_brave = PrivateSession::new(2, brave_prefs);
+        assert_eq!(
+            private_from_brave.preferences.search_provider,
+            SearchProvider::Brave
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

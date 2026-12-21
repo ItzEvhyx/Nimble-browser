@@ -8927,12 +8927,21 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
         url,
     );
     if changed {
-        if !view.context().is_some_and(|c| c.is_ephemeral()) {
+        let is_ephemeral = view.context().is_some_and(|c| c.is_ephemeral());
+        if !is_ephemeral {
             manager.add_script(&nimble_auth_user_script());
         }
         let prefs = {
             let browser = state.browser.lock().expect("shell state lock poisoned");
-            browser.preferences.clone()
+            if is_ephemeral {
+                browser
+                    .private_session
+                    .as_ref()
+                    .map_or(&browser.preferences, |s| &s.preferences)
+                    .clone()
+            } else {
+                browser.preferences.clone()
+            }
         };
         manager.add_script(&nimble_spell_and_a11y_user_script(
             prefs.spellcheck_enabled,
@@ -14218,7 +14227,13 @@ fn open_browser_window(
             None
         };
         let mut nav = new_tab_navigation();
-        nav.search_provider = browser.preferences.search_provider;
+        nav.search_provider = browser
+            .private_session
+            .as_ref()
+            .filter(|_| private_mode)
+            .map_or(browser.preferences.search_provider, |session| {
+                session.preferences.search_provider
+            });
         nav.title = match &page {
             ShellPage::NewTab => "New tab".to_string(),
             ShellPage::Downloads => "Downloads".to_string(),

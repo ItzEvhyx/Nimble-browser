@@ -644,7 +644,13 @@ pub mod windows {
         COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
         COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, GetAvailableCoreWebView2BrowserVersionString,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+        GetAvailableCoreWebView2BrowserVersionString,
         ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19,
         ICoreWebView2Deferral, ICoreWebView2PermissionRequestedEventArgs,
         ICoreWebView2PermissionRequestedEventArgs2, ICoreWebView2PermissionRequestedEventArgs3,
@@ -1542,10 +1548,10 @@ pub mod windows {
                                     if let Some((mime, body)) =
                                         crate::adblock_engine::decode_redirect_data_url(&data_url)
                                     {
-                                        let stream = windows::Win32::UI::Shell::SHCreateMemStream(
-                                            Some(body.as_ptr()),
-                                            body.len() as u32,
-                                        );
+                                        let stream =
+                                            windows::Win32::UI::Shell::SHCreateMemStream(Some(
+                                                &body,
+                                            ));
                                         let headers = HSTRING::from(format!(
                                             "Content-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\n"
                                         ));
@@ -2621,9 +2627,12 @@ pub mod macos {
         };
 
         let _ = webview.with_webview(move |platform| unsafe {
-            use objc2::AnyThread;
+            use objc2::MainThreadOnly;
             use objc2_foundation::NSString;
             use objc2_web_kit::{WKContentWorld, WKUserScript, WKUserScriptInjectionTime};
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
             let wk: &WKWebView = &*(platform.inner() as *const WKWebView);
             let ucc = wk.configuration().userContentController();
             ucc.removeAllContentRuleLists();
@@ -2632,11 +2641,11 @@ pub mod macos {
             let sel_src = NSString::from_str(crate::shields::TEXT_SELECTION_HIGHLIGHT_JS);
             let sel_script =
                 WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                    WKUserScript::alloc(),
+                    WKUserScript::alloc(mtm),
                     &sel_src,
                     WKUserScriptInjectionTime::AtDocumentStart,
                     false,
-                    &WKContentWorld::defaultClientWorld(),
+                    &WKContentWorld::defaultClientWorld(mtm),
                 );
             ucc.addUserScript(&sel_script);
 
@@ -2658,22 +2667,22 @@ pub mod macos {
             if !scriptlet_js.is_empty() {
                 let ns_src = NSString::from_str(&scriptlet_js);
                 let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                    WKUserScript::alloc(),
+                    WKUserScript::alloc(mtm),
                     &ns_src,
                     WKUserScriptInjectionTime::AtDocumentStart,
                     false,
-                    &WKContentWorld::pageWorld(),
+                    &WKContentWorld::pageWorld(mtm),
                 );
                 ucc.addUserScript(&script);
             }
             if !runner_js.is_empty() {
                 let ns_src = NSString::from_str(&runner_js);
                 let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                    WKUserScript::alloc(),
+                    WKUserScript::alloc(mtm),
                     &ns_src,
                     WKUserScriptInjectionTime::AtDocumentStart,
                     false,
-                    &WKContentWorld::defaultClientWorld(),
+                    &WKContentWorld::defaultClientWorld(mtm),
                 );
                 ucc.addUserScript(&script);
             }
