@@ -679,7 +679,7 @@ pub mod windows {
 
     #[derive(Debug, Default, Clone)]
     struct ShieldsScriptEntry {
-        level: Option<crate::shields::BlockingLevel>,
+        cache_key: Option<(crate::shields::BlockingLevel, String, String)>,
         script_id: Option<String>,
     }
 
@@ -1073,33 +1073,40 @@ pub mod windows {
         }
     }
 
-    /// Synchronizes Nimble Shields' DocumentStart scriptlet + cosmetic CSS injection on a Windows
-    /// WebView2 content tab so YouTube/adblock/anti-popunder rules match CachyOS Linux 1:1.
+    /// Synchronizes Nimble Shields' DocumentStart scriptlet + Brave `adblock-rust` Pass 1/2
+    /// cosmetic CSS & procedural runner on a Windows WebView2 content tab.
     pub fn sync_shields_script(
         webview: &Webview,
         label: &str,
+        url: &str,
         level: crate::shields::BlockingLevel,
     ) {
+        let host_key = crate::shields::host_from_url(url).unwrap_or_default();
+        let fp = crate::adblock_engine::current_runtime()
+            .map(|r| r.fingerprint.clone())
+            .unwrap_or_default();
+        let next_key = (level, host_key, fp);
+
         let prev_id = {
             let Ok(mut map) = shields_script_cache().lock() else {
                 return;
             };
             let entry = map.entry(label.to_string()).or_default();
-            if entry.level == Some(level) {
+            if entry.cache_key.as_ref() == Some(&next_key) {
                 return;
             }
-            entry.level = Some(level);
+            entry.cache_key = Some(next_key.clone());
             entry.script_id.take()
         };
 
         let label_owned = label.to_string();
         let script_src = if level == crate::shields::BlockingLevel::Off {
-            None
+            Some(crate::shields::TEXT_SELECTION_HIGHLIGHT_JS.to_string())
         } else {
-            let mut combined = crate::shields::build_cosmetic_style_js(level);
-            combined.push('\n');
-            combined.push_str(crate::shields::COSMETIC_AND_VIDEO_ADBLOCK_JS);
-            Some(combined)
+            let mut js = crate::shields::TEXT_SELECTION_HIGHLIGHT_JS.to_string();
+            js.push('\n');
+            js.push_str(&crate::shields::build_windows_document_start_js(url, level));
+            Some(js)
         };
 
         let _ = webview.with_webview(move |platform| unsafe {
@@ -1113,14 +1120,14 @@ pub mod windows {
             if let Some(js) = script_src {
                 let wide_js = HSTRING::from(js);
                 let label_cb = label_owned.clone();
-                let expected_level = level;
+                let expected_key = next_key.clone();
                 let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
                     Box::new(move |err_code, id| {
                         if err_code.is_ok()
                             && !id.is_empty()
                             && let Ok(mut map) = shields_script_cache().lock()
                             && let Some(entry) = map.get_mut(&label_cb)
-                            && entry.level == Some(expected_level)
+                            && entry.cache_key.as_ref() == Some(&expected_key)
                         {
                             entry.script_id = Some(id);
                         }
@@ -1131,6 +1138,20 @@ pub mod windows {
                     core.AddScriptToExecuteOnDocumentCreated(PCWSTR(wide_js.as_ptr()), &handler);
             }
         });
+    }
+
+    /// Delivers Pass 2 dynamic generic cosmetic CSS selectors to a Windows WebView2 tab.
+    pub fn apply_cosmetic_selectors(webview: &Webview, selectors: &[String]) {
+        if selectors.is_empty() {
+            return;
+        }
+        let Ok(json) = serde_json::to_string(selectors) else {
+            return;
+        };
+        let js = format!(
+            "if(window.__nimbleApplyCosmeticSelectors)window.__nimbleApplyCosmeticSelectors({json});"
+        );
+        let _ = webview.eval(&js);
     }
 
     unsafe fn take_com_pwstr(ptr: PWSTR) -> Option<String> {
@@ -1477,9 +1498,8 @@ pub mod windows {
                             return Ok(());
                         };
                         let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
-                        if args.ResourceContext(&mut ctx).is_ok()
-                            && ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                        {
+                        let _ = args.ResourceContext(&mut ctx);
+                        if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
                             return Ok(());
                         }
                         // Fast-path skip COM Request/Uri calls entirely when Shields is off for this tab.
@@ -1496,30 +1516,90 @@ pub mod windows {
                         let Some(req_uri) = take_com_pwstr(uri_ptr) else {
                             return Ok(());
                         };
-                        if let Some(blocked_domain) =
-                            crate::check_windows_shields_block_fast(tab_id, &req_uri)
-                        {
-                            if let Ok(core2) = core_for_resp.cast::<ICoreWebView2_2>()
-                                && let Ok(env) = core2.Environment()
-                                && let Ok(resp) = env.CreateWebResourceResponse(
-                                    None,
-                                    403,
-                                    w!("Blocked"),
-                                    w!("Content-Type: text/plain\r\n"),
-                                )
-                            {
-                                let _ = args.SetResponse(&resp);
+                        let req_type = match ctx {
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+                            _ => "other",
+                        };
+                        match crate::evaluate_windows_shields_request_fast(
+                            tab_id, &req_uri, req_type,
+                        ) {
+                            crate::adblock_engine::NetworkDecision::Allow => {}
+                            crate::adblock_engine::NetworkDecision::Redirect {
+                                matched_domain,
+                                data_url,
+                            } => {
+                                if let Ok(core2) = core_for_resp.cast::<ICoreWebView2_2>()
+                                    && let Ok(env) = core2.Environment()
+                                {
+                                    if let Some((mime, body)) =
+                                        crate::adblock_engine::decode_redirect_data_url(&data_url)
+                                    {
+                                        let stream = windows::Win32::UI::Shell::SHCreateMemStream(
+                                            Some(body.as_ptr()),
+                                            body.len() as u32,
+                                        );
+                                        let headers = HSTRING::from(format!(
+                                            "Content-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\n"
+                                        ));
+                                        if let Ok(resp) = env.CreateWebResourceResponse(
+                                            stream.as_ref(),
+                                            200,
+                                            w!("OK"),
+                                            PCWSTR(headers.as_ptr()),
+                                        ) {
+                                            let _ = args.SetResponse(&resp);
+                                        }
+                                    } else if let Ok(resp) = env.CreateWebResourceResponse(
+                                        None,
+                                        403,
+                                        w!("Blocked"),
+                                        w!("Content-Type: text/plain\r\n"),
+                                    ) {
+                                        let _ = args.SetResponse(&resp);
+                                    }
+                                }
+                                let app_h = app_req.clone();
+                                let win_l = win_req.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    crate::record_non_linux_tab_shields_block(
+                                        &app_h,
+                                        &win_l,
+                                        tab_id,
+                                        &matched_domain,
+                                    );
+                                });
                             }
-                            let app_h = app_req.clone();
-                            let win_l = win_req.clone();
-                            tauri::async_runtime::spawn(async move {
-                                crate::record_non_linux_tab_shields_block(
-                                    &app_h,
-                                    &win_l,
-                                    tab_id,
-                                    &blocked_domain,
-                                );
-                            });
+                            crate::adblock_engine::NetworkDecision::Block { matched_domain } => {
+                                if let Ok(core2) = core_for_resp.cast::<ICoreWebView2_2>()
+                                    && let Ok(env) = core2.Environment()
+                                    && let Ok(resp) = env.CreateWebResourceResponse(
+                                        None,
+                                        403,
+                                        w!("Blocked"),
+                                        w!("Content-Type: text/plain\r\n"),
+                                    )
+                                {
+                                    let _ = args.SetResponse(&resp);
+                                }
+                                let app_h = app_req.clone();
+                                let win_l = win_req.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    crate::record_non_linux_tab_shields_block(
+                                        &app_h,
+                                        &win_l,
+                                        tab_id,
+                                        &matched_domain,
+                                    );
+                                });
+                            }
                         }
                         Ok(())
                     }));
@@ -2364,6 +2444,238 @@ pub mod macos {
                 );
                 // Keep the process-wide monitor alive for the lifetime of the application.
                 std::mem::forget(monitor);
+            }
+        });
+    }
+
+    thread_local! {
+        static MACOS_COMPILED_STD: RefCell<(String, Vec<Retained<objc2_web_kit::WKContentRuleList>>)> =
+            const { RefCell::new((String::new(), Vec::new())) };
+        static MACOS_COMPILED_STRICT: RefCell<(String, Vec<Retained<objc2_web_kit::WKContentRuleList>>)> =
+            const { RefCell::new((String::new(), Vec::new())) };
+        static MACOS_COMPILING_STD: RefCell<Option<String>> = const { RefCell::new(None) };
+        static MACOS_COMPILING_STRICT: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    fn compile_macos_chunks_async(
+        lists_dir: std::path::PathBuf,
+        enabled_lists: Vec<String>,
+        custom_rules: String,
+        level: crate::shields::BlockingLevel,
+        fp: String,
+        app: AppHandle,
+    ) {
+        std::thread::spawn(move || {
+            let chunks = crate::adblock_engine::build_webkit_content_blocker_chunks(
+                Some(&lists_dir),
+                &enabled_lists,
+                &custom_rules,
+                level,
+                &fp,
+            );
+            if chunks.is_empty() {
+                return;
+            }
+            let app_ui = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                use objc2_foundation::NSString;
+                use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore};
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm) }) else {
+                    return;
+                };
+                let total = chunks.len();
+                let acc: std::rc::Rc<RefCell<(usize, Vec<Retained<WKContentRuleList>>)>> =
+                    std::rc::Rc::new(RefCell::new((0, Vec::with_capacity(total))));
+                for chunk in chunks {
+                    let Ok(json_str) = String::from_utf8(chunk.json) else {
+                        continue;
+                    };
+                    let ns_id = NSString::from_str(&chunk.identifier);
+                    let ns_json = NSString::from_str(&json_str);
+                    let acc_cb = std::rc::Rc::clone(&acc);
+                    let fp_cb = fp.clone();
+                    let app_cb = app_ui.clone();
+                    let handler = RcBlock::new(
+                        move |list_ptr: *mut WKContentRuleList, _err: *mut objc2_foundation::NSError| {
+                            let mut finished = false;
+                            let mut collected = Vec::new();
+                            {
+                                let mut state = acc_cb.borrow_mut();
+                                state.0 += 1;
+                                if let Some(nn) = NonNull::new(list_ptr) {
+                                    if let Some(retained) = unsafe { Retained::retain(nn.as_ptr()) } {
+                                        state.1.push(retained);
+                                    }
+                                }
+                                if state.0 >= total {
+                                    finished = true;
+                                    collected = std::mem::take(&mut state.1);
+                                }
+                            }
+                            if finished && !collected.is_empty() {
+                                match level {
+                                    crate::shields::BlockingLevel::Standard => {
+                                        MACOS_COMPILED_STD.with(|c| *c.borrow_mut() = (fp_cb.clone(), collected));
+                                        MACOS_COMPILING_STD.with(|c| *c.borrow_mut() = None);
+                                    }
+                                    crate::shields::BlockingLevel::Strict => {
+                                        MACOS_COMPILED_STRICT.with(|c| *c.borrow_mut() = (fp_cb.clone(), collected));
+                                        MACOS_COMPILING_STRICT.with(|c| *c.borrow_mut() = None);
+                                    }
+                                    crate::shields::BlockingLevel::Off => {}
+                                }
+                                crate::reapply_macos_shields_to_open_tabs(&app_cb, None, None);
+                            }
+                        },
+                    );
+                    unsafe {
+                        store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+                            Some(&ns_id),
+                            Some(&ns_json),
+                            Some(&handler),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    /// Synchronizes Brave `adblock-rust` `WKContentRuleList` chunks + per-URL cosmetic/procedural
+    /// scripts & scriptlets on a macOS `WKWebView` tab.
+    pub fn sync_shields_for_webview(
+        app: &AppHandle,
+        webview: &Webview,
+        url: &str,
+        config: &crate::shields::SiteShieldsConfig,
+        lists_dir: &std::path::Path,
+        enabled_lists: &[String],
+        custom_rules: &str,
+    ) {
+        let effective_level = if config.enabled {
+            config.level
+        } else {
+            crate::shields::BlockingLevel::Off
+        };
+        let rt = crate::adblock_engine::current_runtime();
+        let fp = rt.as_ref().map(|r| r.fingerprint.clone()).unwrap_or_default();
+
+        if !fp.is_empty() && effective_level != crate::shields::BlockingLevel::Off {
+            let needs_compile = match effective_level {
+                crate::shields::BlockingLevel::Standard => {
+                    MACOS_COMPILED_STD.with(|c| c.borrow().0 != fp)
+                        && MACOS_COMPILING_STD.with(|c| c.borrow().as_deref() != Some(fp.as_str()))
+                }
+                crate::shields::BlockingLevel::Strict => {
+                    MACOS_COMPILED_STRICT.with(|c| c.borrow().0 != fp)
+                        && MACOS_COMPILING_STRICT.with(|c| c.borrow().as_deref() != Some(fp.as_str()))
+                }
+                crate::shields::BlockingLevel::Off => false,
+            };
+            if needs_compile {
+                match effective_level {
+                    crate::shields::BlockingLevel::Standard => {
+                        MACOS_COMPILING_STD.with(|c| *c.borrow_mut() = Some(fp.clone()));
+                    }
+                    crate::shields::BlockingLevel::Strict => {
+                        MACOS_COMPILING_STRICT.with(|c| *c.borrow_mut() = Some(fp.clone()));
+                    }
+                    crate::shields::BlockingLevel::Off => {}
+                }
+                compile_macos_chunks_async(
+                    lists_dir.to_path_buf(),
+                    enabled_lists.to_vec(),
+                    custom_rules.to_string(),
+                    effective_level,
+                    fp.clone(),
+                    app.clone(),
+                );
+            }
+        }
+
+        let plan = rt
+            .as_ref()
+            .filter(|_| effective_level != crate::shields::BlockingLevel::Off)
+            .map(|r| r.plan_cosmetic_for_url(url, effective_level))
+            .unwrap_or_default();
+        let runner_js = if effective_level == crate::shields::BlockingLevel::Off {
+            String::new()
+        } else {
+            let mut s = crate::shields::build_cosmetic_runner_js(&plan, effective_level, true);
+            s.push('\n');
+            s.push_str(crate::shields::COSMETIC_AND_VIDEO_ADBLOCK_JS);
+            s
+        };
+        let scriptlet_js = if effective_level != crate::shields::BlockingLevel::Off
+            && !plan.injected_script.is_empty()
+            && !crate::shields::is_captcha_or_challenge_url(url)
+        {
+            format!(
+                "(function(){{try{{\n{}\n}}catch(_){{}}}})();",
+                plan.injected_script
+            )
+        } else {
+            String::new()
+        };
+
+        let _ = webview.with_webview(move |platform| unsafe {
+            use objc2::AnyThread;
+            use objc2_foundation::NSString;
+            use objc2_web_kit::{WKContentWorld, WKUserScript, WKUserScriptInjectionTime};
+            let wk: &WKWebView = &*(platform.inner() as *const WKWebView);
+            let ucc = wk.configuration().userContentController();
+            ucc.removeAllContentRuleLists();
+            ucc.removeAllUserScripts();
+
+            let sel_src = NSString::from_str(crate::shields::TEXT_SELECTION_HIGHLIGHT_JS);
+            let sel_script =
+                WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                    WKUserScript::alloc(),
+                    &sel_src,
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                    &WKContentWorld::defaultClientWorld(),
+                );
+            ucc.addUserScript(&sel_script);
+
+            if effective_level == crate::shields::BlockingLevel::Off {
+                return;
+            }
+            let active_lists = match effective_level {
+                crate::shields::BlockingLevel::Standard => {
+                    MACOS_COMPILED_STD.with(|c| c.borrow().1.clone())
+                }
+                crate::shields::BlockingLevel::Strict => {
+                    MACOS_COMPILED_STRICT.with(|c| c.borrow().1.clone())
+                }
+                crate::shields::BlockingLevel::Off => Vec::new(),
+            };
+            for rule_list in &active_lists {
+                ucc.addContentRuleList(rule_list);
+            }
+            if !scriptlet_js.is_empty() {
+                let ns_src = NSString::from_str(&scriptlet_js);
+                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                    WKUserScript::alloc(),
+                    &ns_src,
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                    &WKContentWorld::pageWorld(),
+                );
+                ucc.addUserScript(&script);
+            }
+            if !runner_js.is_empty() {
+                let ns_src = NSString::from_str(&runner_js);
+                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                    WKUserScript::alloc(),
+                    &ns_src,
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                    &WKContentWorld::defaultClientWorld(),
+                );
+                ucc.addUserScript(&script);
             }
         });
     }

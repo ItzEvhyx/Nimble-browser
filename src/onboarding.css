@@ -11,6 +11,11 @@
   padding: 0;
 }
 
+::selection {
+  background-color: #2563EB;
+  color: #ffffff;
+}
+
 :root {
   color-scheme: dark;
   --ob-bg: #141418;

@@ -314,7 +314,9 @@ fn verifies_captcha_challenge_subframes_clean_fingerprint_and_cookie_redirect_fl
     //   about:srcdoc and blob:null/)
     // -------------------------------------------------------------------------
     let filter_dir = unique_temp_dir("filters");
-    let engine = CompiledShieldsEngine::build(&filter_dir, "")
+    let lists_dir = unique_temp_dir("lists");
+    let enabled_lists = nimble_lib::filter_lists::default_enabled_list_ids();
+    let engine = CompiledShieldsEngine::build(&filter_dir, &lists_dir, &enabled_lists, "")
         .expect("compiled shields engine must build cleanly");
 
     // Verify 3p-cookie filter JSON with CAPTCHA exemptions compiles cleanly in WebKitGTK.
@@ -325,9 +327,12 @@ fn verifies_captcha_challenge_subframes_clean_fingerprint_and_cookie_redirect_fl
     };
     let applied_3p = nimble_lib::shields::linux::apply_site_config_to_manager(
         &filter_dir,
+        &lists_dir,
+        &enabled_lists,
         "",
         &ucm_cookie_check,
         &cfg_3p,
+        "https://challenges.cloudflare.com/",
     );
     assert!(
         applied_3p,
@@ -335,7 +340,11 @@ fn verifies_captcha_challenge_subframes_clean_fingerprint_and_cookie_redirect_fl
     );
 
     let ucm = UserContentManager::new();
-    engine.apply_to_manager(&ucm, &SiteShieldsConfig::default());
+    engine.apply_to_manager(
+        &ucm,
+        &SiteShieldsConfig::default(),
+        "https://challenges.cloudflare.com/",
+    );
     assert!(ucm.register_script_message_handler_in_world("nimbleShields", NIMBLE_INTERNAL_WORLD));
     assert!(ucm.register_script_message_handler_in_world("nimbleZoom", NIMBLE_INTERNAL_WORLD));
     assert!(ucm.register_script_message_handler_in_world("nimbleAuth", NIMBLE_INTERNAL_WORLD));

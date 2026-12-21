@@ -314,6 +314,12 @@ const shieldsSettingsBtn = document.getElementById("btn-shields-settings") as HT
 const prefShieldsHttpsBtn = document.getElementById("pref-shields-https") as HTMLButtonElement;
 const prefShields3pCookiesBtn = document.getElementById("pref-shields-3p-cookies") as HTMLButtonElement;
 const prefShieldsScriptsBtn = document.getElementById("pref-shields-scripts") as HTMLButtonElement;
+const prefShieldsAutoUpdateBtn = document.getElementById("pref-shields-auto-update") as HTMLButtonElement;
+const shieldsActiveRulesEl = document.getElementById("settings-shields-active-rules") as HTMLElement;
+const shieldsLastUpdatedEl = document.getElementById("settings-shields-last-updated") as HTMLElement;
+const updateFilterListsBtn = document.getElementById("btn-update-filter-lists") as HTMLButtonElement;
+const filterListsErrorEl = document.getElementById("settings-filter-lists-error") as HTMLElement;
+const filterListsContainerEl = document.getElementById("settings-filter-lists-container") as HTMLElement;
 const settingsCustomFiltersForm = document.getElementById("settings-custom-filters-form") as HTMLFormElement;
 const settingsCustomFiltersInput = document.getElementById("settings-custom-filters-input") as HTMLTextAreaElement;
 const settingsCustomFiltersCount = document.getElementById("settings-custom-filters-count") as HTMLElement;
@@ -3660,6 +3666,86 @@ function openLayoutRestartSafeguardDialog(activeDownloads: number, privateWindow
   }
 }
 
+let lastRenderedFilterListsKey = "";
+
+function formatFilterListsUpdatedLabel(tsMs: number | null | undefined): string {
+  if (!tsMs) return "Bundled snapshot";
+  try {
+    return `Updated ${new Date(tsMs).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+  } catch {
+    return "Updated";
+  }
+}
+
+function renderFilterLists(shields: ShieldsSnapshot): void {
+  const activeCount = shields.activeRuleCount ?? 0;
+  shieldsActiveRulesEl.textContent = `${activeCount.toLocaleString()} active rules`;
+  shieldsLastUpdatedEl.textContent = formatFilterListsUpdatedLabel(shields.lastListsUpdateMs);
+  prefShieldsAutoUpdateBtn.setAttribute("aria-checked", String(shields.autoUpdateLists ?? true));
+
+  const lists = shields.filterLists ?? [];
+  const key = JSON.stringify(lists);
+  if (key === lastRenderedFilterListsKey) return;
+  lastRenderedFilterListsKey = key;
+
+  filterListsContainerEl.replaceChildren(
+    ...lists.map((entry) => {
+      const row = document.createElement("div");
+      row.className = "settings-filter-list-row";
+
+      const meta = document.createElement("div");
+      meta.className = "settings-filter-list-meta";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "settings-filter-list-title-row";
+
+      const title = document.createElement("span");
+      title.className = "settings-filter-list-title";
+      title.textContent = entry.title;
+
+      const countBadge = document.createElement("span");
+      countBadge.className = "settings-filter-list-badge";
+      countBadge.textContent = `${entry.ruleCount.toLocaleString()} rules`;
+
+      titleRow.append(title, countBadge);
+
+      const desc = document.createElement("p");
+      desc.className = "settings-filter-list-desc";
+      desc.textContent = entry.description;
+
+      meta.append(titleRow, desc);
+
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "nimble-switch is-compact";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-checked", String(entry.enabled));
+      toggle.setAttribute("aria-label", `Toggle ${entry.title}`);
+      const knob = document.createElement("span");
+      knob.setAttribute("aria-hidden", "true");
+      toggle.append(knob);
+      toggle.addEventListener("click", async () => {
+        toggle.disabled = true;
+        try {
+          const next = await invoke<ShellSnapshot>("toggle_shields_filter_list", {
+            listId: entry.id,
+            enabled: !entry.enabled,
+          });
+          render(next);
+          flashSettingsSaved("Filter lists updated");
+        } catch (err) {
+          logDiagnosticWarn("toggle_shields_filter_list failed", err);
+        } finally {
+          toggle.disabled = false;
+        }
+      });
+
+      row.append(meta, toggle);
+      return row;
+    }),
+  );
+}
+
 function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): void {
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-pref-appearance]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.prefAppearance === prefs.appearance));
@@ -3705,6 +3791,7 @@ function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): 
     if (document.activeElement !== settingsCustomFiltersInput) {
       settingsCustomFiltersInput.value = shields.customRules;
     }
+    renderFilterLists(shields);
   }
 }
 
@@ -5916,6 +6003,35 @@ async function init(): Promise<void> {
   prefShieldsScriptsBtn.addEventListener("click", () => {
     const on = prefShieldsScriptsBtn.getAttribute("aria-checked") === "true";
     void patchDefaultShields({ blockScripts: !on });
+  });
+  prefShieldsAutoUpdateBtn.addEventListener("click", async () => {
+    const on = prefShieldsAutoUpdateBtn.getAttribute("aria-checked") === "true";
+    try {
+      const next = await invoke<ShellSnapshot>("set_shields_auto_update", { enabled: !on });
+      render(next);
+      flashSettingsSaved();
+    } catch (err) {
+      logDiagnosticWarn("set_shields_auto_update failed", err);
+    }
+  });
+  updateFilterListsBtn.addEventListener("click", async () => {
+    filterListsErrorEl.hidden = true;
+    filterListsErrorEl.textContent = "";
+    updateFilterListsBtn.disabled = true;
+    const prevLabel = updateFilterListsBtn.textContent ?? "Update lists now";
+    updateFilterListsBtn.textContent = "Updating…";
+    try {
+      const next = await invoke<ShellSnapshot>("update_shields_filter_lists");
+      render(next);
+      flashSettingsSaved("Filter lists refreshed");
+    } catch (err) {
+      filterListsErrorEl.hidden = false;
+      filterListsErrorEl.textContent = String(err);
+      logDiagnosticWarn("update_shields_filter_lists failed", err);
+    } finally {
+      updateFilterListsBtn.disabled = false;
+      updateFilterListsBtn.textContent = prevLabel;
+    }
   });
   customFiltersHelpBtn.addEventListener("click", () => {
     const nextOpen = Boolean(customFiltersGuide.hidden);

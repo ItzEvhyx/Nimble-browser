@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-const SHIELDS_VERSION: u32 = 1;
+const SHIELDS_VERSION: u32 = 2;
 const MAX_CUSTOM_RULES: usize = 2000;
 const MAX_BLOCKED_DOMAINS_PER_TAB: usize = 32;
 
@@ -80,6 +80,12 @@ pub struct ShieldsStore {
     pub custom_rules: String,
     #[serde(default)]
     pub total_blocked: u64,
+    #[serde(default = "crate::filter_lists::default_enabled_list_ids")]
+    pub enabled_lists: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_update_lists: bool,
+    #[serde(default)]
+    pub last_lists_update_ms: Option<u64>,
 }
 
 fn default_version() -> u32 {
@@ -94,6 +100,9 @@ impl Default for ShieldsStore {
             sites: HashMap::new(),
             custom_rules: String::new(),
             total_blocked: 0,
+            enabled_lists: crate::filter_lists::default_enabled_list_ids(),
+            auto_update_lists: true,
+            last_lists_update_ms: None,
         }
     }
 }
@@ -134,6 +143,10 @@ pub struct ShieldsSnapshot {
     pub total_blocked: u64,
     pub custom_rules: String,
     pub custom_rule_count: usize,
+    pub filter_lists: Vec<crate::filter_lists::FilterListEntry>,
+    pub active_rule_count: usize,
+    pub auto_update_lists: bool,
+    pub last_lists_update_ms: Option<u64>,
 }
 
 pub fn normalize_host(raw: &str) -> String {
@@ -152,14 +165,40 @@ pub fn host_from_url(raw_url: &str) -> Option<String> {
     (!norm.is_empty()).then_some(norm)
 }
 
+pub const TEXT_SELECTION_HIGHLIGHT_CSS: &str =
+    "::selection { background-color: #2563EB !important; color: #ffffff !important; }\n";
+
+/// Lightweight DocumentStart style injector for Windows WebView2 and macOS WKWebView so
+/// highlighted text on web pages uses Nimble's crisp `#2563EB` selection highlight.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub const TEXT_SELECTION_HIGHLIGHT_JS: &str = r#"(function(){
+  const host = (location.hostname || '').toLowerCase();
+  if (/(?:^|\.)(?:challenges\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|captcha-delivery\.com|datadome\.co|awswaf\.com|geetest\.com|mtcaptcha\.com|friendlycaptcha\.(?:com|eu))$/.test(host)) return;
+  function inject() {
+    if (document.getElementById('__nimble-selection-style')) return;
+    const root = document.head || document.documentElement;
+    if (!root) return;
+    const el = document.createElement('style');
+    el.id = '__nimble-selection-style';
+    el.textContent = '::selection { background-color: #2563EB !important; color: #ffffff !important; }';
+    root.appendChild(el);
+  }
+  inject();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', inject, { once: true });
+  }
+})();"#;
+
 impl ShieldsStore {
-    pub fn load_from_path(path: &Path) -> Self {
+    pub fn load_from_path_with_migrated(path: &Path) -> (Self, bool) {
         let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+            return (Self::default(), false);
         };
         let Ok(mut store) = serde_json::from_str::<Self>(&raw) else {
-            return Self::default();
+            return (Self::default(), false);
         };
+        let prev_version = store.version;
+        let migrated = prev_version < SHIELDS_VERSION;
         store.version = SHIELDS_VERSION;
         let normalized_sites = store
             .sites
@@ -170,7 +209,22 @@ impl ShieldsStore {
             })
             .collect();
         store.sites = normalized_sites;
-        store
+        if prev_version < 2
+            && !store
+                .enabled_lists
+                .iter()
+                .any(|id| id == crate::filter_lists::LIST_ID_OISD_SMALL)
+        {
+            store
+                .enabled_lists
+                .push(crate::filter_lists::LIST_ID_OISD_SMALL.to_string());
+        }
+        store.enabled_lists = crate::filter_lists::normalize_enabled_list_ids(&store.enabled_lists);
+        (store, migrated)
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        Self::load_from_path_with_migrated(path).0
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
@@ -217,7 +271,36 @@ impl ShieldsStore {
 
     pub fn set_custom_rules(&mut self, raw: String) -> usize {
         self.custom_rules = raw;
-        compile_custom_rules_json(&self.custom_rules).rule_count
+        crate::adblock_engine::normalize_custom_rules_for_adblock(&self.custom_rules).1
+    }
+
+    pub fn toggle_filter_list(&mut self, list_id: &str, enabled: bool) -> bool {
+        if !crate::filter_lists::is_known_list_id(list_id) {
+            return false;
+        }
+        let mut next: Vec<String> = self
+            .enabled_lists
+            .iter()
+            .filter(|id| id.as_str() != list_id)
+            .cloned()
+            .collect();
+        if enabled {
+            next.push(list_id.to_string());
+        }
+        let normalized = crate::filter_lists::normalize_enabled_list_ids(&next);
+        if normalized == self.enabled_lists {
+            return false;
+        }
+        self.enabled_lists = normalized;
+        true
+    }
+
+    pub fn set_auto_update_lists(&mut self, enabled: bool) {
+        self.auto_update_lists = enabled;
+    }
+
+    pub fn record_lists_updated(&mut self, updated_at_ms: u64) {
+        self.last_lists_update_ms = Some(updated_at_ms);
     }
 
     pub fn snapshot_for(
@@ -230,7 +313,31 @@ impl ShieldsStore {
             .as_deref()
             .is_some_and(|h| self.sites.contains_key(h));
         let effective = self.effective_for_host(normalized_host.as_deref());
-        let custom_rule_count = compile_custom_rules_json(&self.custom_rules).rule_count;
+        let custom_rule_count =
+            crate::adblock_engine::normalize_custom_rules_for_adblock(&self.custom_rules).1;
+        let runtime = crate::adblock_engine::current_runtime();
+        let filter_lists = crate::filter_lists::catalog_entries(
+            &self.enabled_lists,
+            runtime.as_ref().map(|r| &r.list_rule_counts),
+        );
+        let active_rule_count = runtime.as_ref().map_or_else(
+            || {
+                filter_lists
+                    .iter()
+                    .filter(|l| {
+                        l.enabled
+                            || (effective.level == BlockingLevel::Strict && l.strict_auto)
+                    })
+                    .map(|l| l.rule_count)
+                    .sum::<usize>()
+                    + custom_rule_count
+            },
+            |r| match effective.level {
+                BlockingLevel::Strict => r.strict_rule_count,
+                BlockingLevel::Standard => r.standard_rule_count,
+                BlockingLevel::Off => 0,
+            },
+        );
         ShieldsSnapshot {
             host: normalized_host,
             effective,
@@ -241,6 +348,10 @@ impl ShieldsStore {
             total_blocked: self.total_blocked,
             custom_rules: self.custom_rules.clone(),
             custom_rule_count,
+            filter_lists,
+            active_rule_count,
+            auto_update_lists: self.auto_update_lists,
+            last_lists_update_ms: self.last_lists_update_ms,
         }
     }
 }
@@ -1112,6 +1223,22 @@ pub fn matched_blocked_domain_for_page(
     if is_captcha_or_challenge_url(resource_url) {
         return None;
     }
+
+    // Prefer the full Brave `adblock-rust` runtime when initialized (covers ~160k-220k rules,
+    // full ABP/uBO syntax, exceptions, and custom rules).
+    if let Some(runtime) = crate::adblock_engine::current_runtime() {
+        let source_url = page_host
+            .map(|h| format!("https://{h}/"))
+            .unwrap_or_else(|| "https://nimble.invalid/".to_string());
+        match runtime.evaluate_network_request(resource_url, &source_url, "other", level) {
+            crate::adblock_engine::NetworkDecision::Block { matched_domain }
+            | crate::adblock_engine::NetworkDecision::Redirect { matched_domain, .. } => {
+                return Some(matched_domain);
+            }
+            crate::adblock_engine::NetworkDecision::Allow => {}
+        }
+    }
+
     let parsed = Url::parse(resource_url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
 
@@ -1478,6 +1605,83 @@ pub fn should_block_child_popup_navigation(
         return Some(target_host);
     }
     None
+}
+
+/// Builds a pure CSS stylesheet string from an `adblock-rust` Pass 1 `PageCosmeticPlan`.
+pub fn build_cosmetic_css_from_plan(plan: &crate::adblock_engine::PageCosmeticPlan) -> String {
+    let mut css = String::new();
+    const CHUNK: usize = 40;
+    for chunk in plan.hide_selectors.chunks(CHUNK) {
+        if !chunk.is_empty() {
+            css.push_str(&chunk.join(","));
+            css.push_str("{display:none !important;}\n");
+        }
+    }
+    if !plan.raw_css.is_empty() {
+        css.push_str(&plan.raw_css);
+        if !css.ends_with('\n') {
+            css.push('\n');
+        }
+    }
+    css
+}
+
+/// Wraps `cosmeticRunner.js` with the serialized per-URL cosmetic/procedural configuration.
+/// When `include_static_css` is `false` (Linux WebKitGTK), static CSS is injected natively via
+/// `UserStyleSheet` so `cosmeticRunner.js` handles only procedural filters and Pass 2 dynamic
+/// `hidden_class_id_selectors`.
+pub fn build_cosmetic_runner_js(
+    plan: &crate::adblock_engine::PageCosmeticPlan,
+    level: BlockingLevel,
+    include_static_css: bool,
+) -> String {
+    if level == BlockingLevel::Off {
+        return String::new();
+    }
+    let payload = serde_json::json!({
+        "hideSelectors": if include_static_css { &plan.hide_selectors[..] } else { &[][..] },
+        "rawCss": if include_static_css { plan.raw_css.as_str() } else { "" },
+        "proceduralActions": &plan.procedural_actions,
+        "generichide": plan.generichide,
+        "dynamicGeneric": !plan.generichide,
+    });
+    let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "{}({json});",
+        include_str!("cosmeticRunner.js")
+            .trim_end()
+            .trim_end_matches(';')
+    )
+}
+
+/// Builds the full DocumentStart JS bundle for Windows WebView2 combining:
+/// 1. Main-world `adblock-rust` scriptlets (`plan.injected_script`, suppressed on CAPTCHA)
+/// 2. Pass 1 static CSS + procedural cosmetic runner + Pass 2 dynamic class/id MutationObserver
+/// 3. Existing anti-popunder / click-trap / YouTube & Pinterest fallback script
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn build_windows_document_start_js(url: &str, level: BlockingLevel) -> String {
+    if level == BlockingLevel::Off {
+        return String::new();
+    }
+    let mut out = String::new();
+    if let Some(runtime) = crate::adblock_engine::current_runtime() {
+        let plan = runtime.plan_cosmetic_for_url(url, level);
+        if !plan.injected_script.is_empty() && !is_captcha_or_challenge_url(url) {
+            out.push_str("(function(){try{\n");
+            out.push_str(&plan.injected_script);
+            out.push_str("\n}catch(_){}})();\n");
+        }
+        let runner = build_cosmetic_runner_js(&plan, level, true);
+        if !runner.is_empty() {
+            out.push_str(&runner);
+            out.push('\n');
+        }
+    } else {
+        out.push_str(&build_cosmetic_style_js(level));
+        out.push('\n');
+    }
+    out.push_str(COSMETIC_AND_VIDEO_ADBLOCK_JS);
+    out
 }
 
 /// Builds a lightweight DocumentStart script that injects matching cosmetic `display: none`
@@ -2227,7 +2431,7 @@ pub mod linux {
     use std::time::Duration;
     use webkit2gtk::{
         UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
-        UserScriptInjectionTime, ffi,
+        UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, ffi,
     };
 
     const FILTER_STORE_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2277,6 +2481,16 @@ pub mod linux {
 
     /// Safe wrapper around `WebKitUserContentFilterStore`.
     pub struct ContentFilterStore(NonNull<ffi::WebKitUserContentFilterStore>);
+
+    impl Clone for ContentFilterStore {
+        fn clone(&self) -> Self {
+            unsafe {
+                let ptr = glib::gobject_ffi::g_object_ref(self.0.as_ptr() as *mut _)
+                    as *mut ffi::WebKitUserContentFilterStore;
+                Self(NonNull::new(ptr).expect("g_object_ref returned null"))
+            }
+        }
+    }
 
     impl Drop for ContentFilterStore {
         fn drop(&mut self) {
@@ -2409,6 +2623,59 @@ pub mod linux {
             self.load_sync(identifier)
                 .or_else(|_| self.save_sync(identifier, json_bytes))
         }
+
+        /// Non-blocking async compile & save into `WebKitUserContentFilterStore` (never spins
+        /// a nested GLib main loop or freezes the UI thread on large EasyList/uBO chunks).
+        pub fn save_async(
+            &self,
+            identifier: &str,
+            json_bytes: &[u8],
+            on_done: impl FnOnce(Result<ContentFilter, String>) + 'static,
+        ) {
+            let Ok(c_id) = CString::new(identifier) else {
+                on_done(Err("invalid filter identifier".to_string()));
+                return;
+            };
+            let gbytes = glib::Bytes::from(json_bytes);
+            type BoxedCb = Box<dyn FnOnce(Result<ContentFilter, String>)>;
+            let user_data = Box::into_raw(Box::new(Box::new(on_done) as BoxedCb));
+
+            unsafe extern "C" fn on_save_async_ready(
+                source: *mut glib::gobject_ffi::GObject,
+                res: *mut gio::ffi::GAsyncResult,
+                user_data: glib::ffi::gpointer,
+            ) {
+                let cb = unsafe { Box::from_raw(user_data as *mut BoxedCb) };
+                let mut err: *mut glib::ffi::GError = ptr::null_mut();
+                let filter_ptr = unsafe {
+                    ffi::webkit_user_content_filter_store_save_finish(
+                        source as *mut ffi::WebKitUserContentFilterStore,
+                        res,
+                        &mut err,
+                    )
+                };
+                let outcome = if !err.is_null() {
+                    let gerr = unsafe { glib::Error::from_glib_full(err) };
+                    Err(gerr.to_string())
+                } else if let Some(nn) = NonNull::new(filter_ptr) {
+                    Ok(ContentFilter(nn))
+                } else {
+                    Err("save_finish returned null filter".to_string())
+                };
+                cb(outcome);
+            }
+
+            unsafe {
+                ffi::webkit_user_content_filter_store_save(
+                    self.0.as_ptr(),
+                    c_id.as_ptr(),
+                    gbytes.to_glib_none().0,
+                    ptr::null_mut(),
+                    Some(on_save_async_ready),
+                    user_data as glib::ffi::gpointer,
+                );
+            }
+        }
     }
 
     pub fn add_filter_to_manager(manager: &UserContentManager, filter: &ContentFilter) {
@@ -2434,30 +2701,278 @@ pub mod linux {
 
     pub struct CompiledShieldsEngine {
         store_dir: PathBuf,
+        lists_dir: PathBuf,
         store: ContentFilterStore,
-        standard: ContentFilter,
-        strict: Option<ContentFilter>,
+        standard_fallback: ContentFilter,
+        standard_chunks: Vec<ContentFilter>,
+        standard_chunks_fp: String,
+        compiling_standard_fp: Option<String>,
+        strict_fallback: Option<ContentFilter>,
+        strict_chunks: Vec<ContentFilter>,
+        strict_chunks_fp: String,
+        compiling_strict_fp: Option<String>,
         https_upgrade: Option<ContentFilter>,
         block_scripts: Option<ContentFilter>,
         block_3p_cookies: Option<ContentFilter>,
         custom: Option<ContentFilter>,
         custom_domains: HashSet<String>,
         custom_source: String,
+        enabled_lists: Vec<String>,
+        generation: u64,
         isolated_script: UserScript,
         youtube_main_script: UserScript,
+        selection_style: UserStyleSheet,
     }
 
     thread_local! {
         static ENGINE: RefCell<Option<CompiledShieldsEngine>> = const { RefCell::new(None) };
+        static ON_CHUNKS_READY: RefCell<Option<Box<dyn Fn(bool)>>> = RefCell::new(None);
+    }
+
+    pub fn set_on_chunks_ready_callback(cb: impl Fn(bool) + 'static) {
+        ON_CHUNKS_READY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(cb));
+        });
+    }
+
+    const CHUNK_INDEX_SCHEMA: &str = "v2";
+
+    fn try_load_newest_cached_chunks(
+        store: &ContentFilterStore,
+        store_dir: &Path,
+        level_tag: &str,
+    ) -> Option<(String, Vec<ContentFilter>)> {
+        let prefix = format!("nimble-chunks-{CHUNK_INDEX_SCHEMA}-{level_tag}-");
+        let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = fs::read_dir(store_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let s = name.to_str()?;
+                let fp = s.strip_prefix(&prefix)?.strip_suffix(".json")?.to_string();
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, fp, entry.path()))
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, fp, _) in candidates {
+            if let Some(loaded) = try_load_cached_chunks(store, store_dir, level_tag, &fp) {
+                return Some((fp, loaded));
+            }
+        }
+        None
+    }
+
+    fn chunk_index_path(store_dir: &Path, level_tag: &str, fp: &str) -> PathBuf {
+        store_dir.join(format!("nimble-chunks-{CHUNK_INDEX_SCHEMA}-{level_tag}-{fp}.json"))
+    }
+
+    fn prune_stale_webkit_chunks(store_dir: &Path, level_tag: &str, active_fp: &str) {
+        let Ok(entries) = fs::read_dir(store_dir) else {
+            return;
+        };
+        let active_idx = format!("nimble-chunks-{CHUNK_INDEX_SCHEMA}-{level_tag}-{active_fp}.json");
+        let active_rule_prefix = format!("ContentRuleList-nimble-ab-{level_tag}-{active_fp}-");
+        let any_level_rule_prefix = format!("ContentRuleList-nimble-ab-{level_tag}-");
+        let legacy_idx_prefix = format!("nimble-chunks-{level_tag}-");
+        let v2_idx_prefix = format!("nimble-chunks-{CHUNK_INDEX_SCHEMA}-{level_tag}-");
+
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            let is_stale_idx = (s.starts_with(&legacy_idx_prefix) || s.starts_with(&v2_idx_prefix))
+                && s.ends_with(".json")
+                && s != active_idx;
+            let is_stale_rule =
+                s.starts_with(&any_level_rule_prefix) && !s.starts_with(&active_rule_prefix);
+            let is_ancient_fallback = matches!(
+                s,
+                "ContentRuleList-nimble-shields-standard-v1"
+                    | "ContentRuleList-nimble-shields-standard-v2"
+                    | "ContentRuleList-nimble-shields-standard-v3"
+                    | "ContentRuleList-nimble-shields-strict-v1"
+            );
+            if is_stale_idx || is_stale_rule || is_ancient_fallback {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn try_load_cached_chunks(
+        store: &ContentFilterStore,
+        store_dir: &Path,
+        level_tag: &str,
+        fp: &str,
+    ) -> Option<Vec<ContentFilter>> {
+        let idx_path = chunk_index_path(store_dir, level_tag, fp);
+        let raw = fs::read_to_string(&idx_path).ok()?;
+        let ids: Vec<String> = serde_json::from_str(&raw).ok()?;
+        if ids.is_empty() {
+            return None;
+        }
+        let mut loaded = Vec::with_capacity(ids.len());
+        for id in ids {
+            let filter = store.load_sync(&id).ok()?;
+            loaded.push(filter);
+        }
+        Some(loaded)
+    }
+
+    fn save_chunks_sequentially(
+        store: ContentFilterStore,
+        store_dir: PathBuf,
+        level: BlockingLevel,
+        fp: String,
+        mut pending: std::collections::VecDeque<crate::adblock_engine::WebKitFilterChunk>,
+        mut compiled: Vec<ContentFilter>,
+        mut saved_ids: Vec<String>,
+    ) {
+        let level_tag = match level {
+            BlockingLevel::Standard => "std",
+            BlockingLevel::Strict => "strict",
+            BlockingLevel::Off => return,
+        };
+        let Some(chunk) = pending.pop_front() else {
+            if !compiled.is_empty() {
+                if let Ok(idx_json) = serde_json::to_vec(&saved_ids) {
+                    let _ = crate::platform::paths::write_private_file_atomic(
+                        &chunk_index_path(&store_dir, level_tag, &fp),
+                        &idx_json,
+                    );
+                }
+                prune_stale_webkit_chunks(&store_dir, level_tag, &fp);
+                let installed = ENGINE.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let Some(engine) = borrow.as_mut() else {
+                        return None;
+                    };
+                    match level {
+                        BlockingLevel::Standard => {
+                            if engine.compiling_standard_fp.as_deref() == Some(fp.as_str()) {
+                                let was_fallback = engine.standard_chunks.is_empty();
+                                engine.standard_chunks = compiled;
+                                engine.standard_chunks_fp = fp.clone();
+                                engine.compiling_standard_fp = None;
+                                engine.generation = engine.generation.wrapping_add(1);
+                                return Some(was_fallback);
+                            }
+                        }
+                        BlockingLevel::Strict => {
+                            if engine.compiling_strict_fp.as_deref() == Some(fp.as_str()) {
+                                let was_fallback = engine.strict_chunks.is_empty();
+                                engine.strict_chunks = compiled;
+                                engine.strict_chunks_fp = fp.clone();
+                                engine.compiling_strict_fp = None;
+                                engine.generation = engine.generation.wrapping_add(1);
+                                return Some(was_fallback);
+                            }
+                        }
+                        BlockingLevel::Off => {}
+                    }
+                    None
+                });
+                if let Some(was_fallback) = installed {
+                    ON_CHUNKS_READY.with(|cb_slot| {
+                        if let Some(cb) = cb_slot.borrow().as_ref() {
+                            cb(was_fallback);
+                        }
+                    });
+                }
+            }
+            return;
+        };
+
+        let store_next = store.clone();
+        let chunk_id = chunk.identifier.clone();
+        store.save_async(&chunk.identifier, &chunk.json, move |res| {
+            if let Ok(filter) = res {
+                compiled.push(filter);
+                saved_ids.push(chunk_id);
+            }
+            save_chunks_sequentially(
+                store_next,
+                store_dir,
+                level,
+                fp,
+                pending,
+                compiled,
+                saved_ids,
+            );
+        });
+    }
+
+    fn schedule_async_chunks_compile(
+        store_dir: PathBuf,
+        lists_dir: PathBuf,
+        enabled_lists: Vec<String>,
+        custom_rules: String,
+        level: BlockingLevel,
+        fp: String,
+    ) {
+        std::thread::spawn(move || {
+            let chunks = crate::adblock_engine::build_webkit_content_blocker_chunks(
+                Some(&lists_dir),
+                &enabled_lists,
+                &custom_rules,
+                level,
+                &fp,
+            );
+            glib::idle_add_once(move || {
+                let store_opt = ENGINE.with(|slot| slot.borrow().as_ref().map(|e| e.store.clone()));
+                let Some(store) = store_opt else {
+                    return;
+                };
+                let queue = std::collections::VecDeque::from(chunks);
+                save_chunks_sequentially(
+                    store,
+                    store_dir,
+                    level,
+                    fp,
+                    queue,
+                    Vec::new(),
+                    Vec::new(),
+                );
+            });
+        });
+    }
+
+    fn host_allow_patterns(url: &str) -> Vec<String> {
+        let Ok(parsed) = Url::parse(url) else {
+            return Vec::new();
+        };
+        let Some(raw_host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+            return Vec::new();
+        };
+        let base = raw_host.strip_prefix("www.").unwrap_or(&raw_host);
+        let mut out = vec![
+            format!("https://{raw_host}/*"),
+            format!("http://{raw_host}/*"),
+        ];
+        if base != raw_host {
+            out.push(format!("https://{base}/*"));
+            out.push(format!("http://{base}/*"));
+        }
+        out.push(format!("https://*.{base}/*"));
+        out.push(format!("http://*.{base}/*"));
+        out
     }
 
     impl CompiledShieldsEngine {
-        pub fn build(store_dir: &Path, custom_rules: &str) -> Result<Self, String> {
+        pub fn build(
+            store_dir: &Path,
+            lists_dir: &Path,
+            enabled_lists: &[String],
+            custom_rules: &str,
+        ) -> Result<Self, String> {
             let store = ContentFilterStore::new(store_dir)?;
-            // Only load/compile the default Standard filter eagerly; optional filters
-            // (Strict, HTTPS upgrade, Block Scripts, Block 3P Cookies) compile lazily on
-            // first use to avoid UI-process heap/JSC overhead when unused.
-            let standard = store.load_or_save_sync(FILTER_ID_STANDARD, &standard_filter_json())?;
+            let standard_fallback =
+                store.load_or_save_sync(FILTER_ID_STANDARD, &standard_filter_json())?;
 
             let compiled_custom = compile_custom_rules_json(custom_rules);
             let custom = if compiled_custom.rule_count > 0 {
@@ -2483,20 +2998,68 @@ pub mod linux {
                 &["https://youtube.com/*", "https://*.youtube.com/*"],
                 &[],
             );
+            let selection_style = UserStyleSheet::new(
+                TEXT_SELECTION_HIGHLIGHT_CSS,
+                UserContentInjectedFrames::AllFrames,
+                UserStyleLevel::User,
+                &["https://*/*", "http://*/*"],
+                &[],
+            );
+
+            let fp = crate::adblock_engine::current_runtime()
+                .map(|r| r.fingerprint.clone())
+                .unwrap_or_default();
+            let (standard_chunks, standard_chunks_fp, compiling_standard_fp) = if !fp.is_empty() {
+                if let Some(cached) = try_load_cached_chunks(&store, store_dir, "std", &fp) {
+                    (cached, fp.clone(), None)
+                } else {
+                    schedule_async_chunks_compile(
+                        store_dir.to_path_buf(),
+                        lists_dir.to_path_buf(),
+                        enabled_lists.to_vec(),
+                        custom_rules.to_string(),
+                        BlockingLevel::Standard,
+                        fp.clone(),
+                    );
+                    if let Some((prev_fp, prev_chunks)) =
+                        try_load_newest_cached_chunks(&store, store_dir, "std")
+                    {
+                        (prev_chunks, prev_fp, Some(fp))
+                    } else {
+                        (Vec::new(), String::new(), Some(fp))
+                    }
+                }
+            } else if let Some((prev_fp, prev_chunks)) =
+                try_load_newest_cached_chunks(&store, store_dir, "std")
+            {
+                (prev_chunks, prev_fp, None)
+            } else {
+                (Vec::new(), String::new(), None)
+            };
 
             Ok(Self {
                 store_dir: store_dir.to_path_buf(),
+                lists_dir: lists_dir.to_path_buf(),
                 store,
-                standard,
-                strict: None,
+                standard_fallback,
+                standard_chunks,
+                standard_chunks_fp,
+                compiling_standard_fp,
+                strict_fallback: None,
+                strict_chunks: Vec::new(),
+                strict_chunks_fp: String::new(),
+                compiling_strict_fp: None,
                 https_upgrade: None,
                 block_scripts: None,
                 block_3p_cookies: None,
                 custom,
                 custom_domains: compiled_custom.blocked_domains,
                 custom_source: custom_rules.to_string(),
+                enabled_lists: enabled_lists.to_vec(),
+                generation: 1,
                 isolated_script,
                 youtube_main_script,
+                selection_style,
             })
         }
 
@@ -2504,7 +3067,21 @@ pub mod linux {
             if !config.enabled {
                 return false;
             }
-            (config.level == BlockingLevel::Strict && self.strict.is_none())
+            let rt_fp = crate::adblock_engine::current_runtime()
+                .map(|r| r.fingerprint.clone())
+                .unwrap_or_default();
+            let needs_std_chunks = !rt_fp.is_empty()
+                && config.level != BlockingLevel::Off
+                && self.standard_chunks_fp != rt_fp
+                && self.compiling_standard_fp.as_deref() != Some(rt_fp.as_str());
+            let needs_strict_chunks = !rt_fp.is_empty()
+                && config.level == BlockingLevel::Strict
+                && self.strict_chunks_fp != rt_fp
+                && self.compiling_strict_fp.as_deref() != Some(rt_fp.as_str());
+
+            needs_std_chunks
+                || needs_strict_chunks
+                || (config.level == BlockingLevel::Strict && self.strict_fallback.is_none())
                 || (config.https_upgrade && self.https_upgrade.is_none())
                 || (config.block_scripts && self.block_scripts.is_none())
                 || (config.block_third_party_cookies && self.block_3p_cookies.is_none())
@@ -2514,11 +3091,61 @@ pub mod linux {
             if !config.enabled {
                 return;
             }
-            if config.level == BlockingLevel::Strict && self.strict.is_none() {
-                self.strict = self
-                    .store
-                    .load_or_save_sync(FILTER_ID_STRICT, &strict_filter_json())
-                    .ok();
+            let rt_fp = crate::adblock_engine::current_runtime()
+                .map(|r| r.fingerprint.clone())
+                .unwrap_or_default();
+            if !rt_fp.is_empty()
+                && config.level != BlockingLevel::Off
+                && self.standard_chunks_fp != rt_fp
+                && self.compiling_standard_fp.as_deref() != Some(rt_fp.as_str())
+            {
+                if let Some(cached) =
+                    try_load_cached_chunks(&self.store, &self.store_dir, "std", &rt_fp)
+                {
+                    self.standard_chunks = cached;
+                    self.standard_chunks_fp = rt_fp.clone();
+                    self.generation = self.generation.wrapping_add(1);
+                } else {
+                    self.compiling_standard_fp = Some(rt_fp.clone());
+                    schedule_async_chunks_compile(
+                        self.store_dir.clone(),
+                        self.lists_dir.clone(),
+                        self.enabled_lists.clone(),
+                        self.custom_source.clone(),
+                        BlockingLevel::Standard,
+                        rt_fp.clone(),
+                    );
+                }
+            }
+            if config.level == BlockingLevel::Strict {
+                if self.strict_fallback.is_none() {
+                    self.strict_fallback = self
+                        .store
+                        .load_or_save_sync(FILTER_ID_STRICT, &strict_filter_json())
+                        .ok();
+                }
+                if !rt_fp.is_empty()
+                    && self.strict_chunks_fp != rt_fp
+                    && self.compiling_strict_fp.as_deref() != Some(rt_fp.as_str())
+                {
+                    if let Some(cached) =
+                        try_load_cached_chunks(&self.store, &self.store_dir, "strict", &rt_fp)
+                    {
+                        self.strict_chunks = cached;
+                        self.strict_chunks_fp = rt_fp.clone();
+                        self.generation = self.generation.wrapping_add(1);
+                    } else {
+                        self.compiling_strict_fp = Some(rt_fp.clone());
+                        schedule_async_chunks_compile(
+                            self.store_dir.clone(),
+                            self.lists_dir.clone(),
+                            self.enabled_lists.clone(),
+                            self.custom_source.clone(),
+                            BlockingLevel::Strict,
+                            rt_fp,
+                        );
+                    }
+                }
             }
             if config.https_upgrade && self.https_upgrade.is_none() {
                 self.https_upgrade = self
@@ -2540,23 +3167,51 @@ pub mod linux {
             }
         }
 
-        pub fn update_custom_rules(&mut self, custom_rules: &str) -> Result<usize, String> {
+        pub fn update_rules_and_lists(
+            &mut self,
+            enabled_lists: &[String],
+            custom_rules: &str,
+        ) -> Result<usize, String> {
             let compiled = compile_custom_rules_json(custom_rules);
             self.custom_source = custom_rules.to_string();
+            self.enabled_lists = enabled_lists.to_vec();
             self.custom_domains = compiled.blocked_domains;
             if compiled.rule_count > 0 {
-                let filter = self.store.save_sync(FILTER_ID_CUSTOM, &compiled.json)?;
-                self.custom = Some(filter);
+                self.custom = self.store.save_sync(FILTER_ID_CUSTOM, &compiled.json).ok();
             } else {
                 self.custom = None;
             }
-            Ok(compiled.rule_count)
+            self.generation = self.generation.wrapping_add(1);
+            if let Some(rt) = crate::adblock_engine::current_runtime() {
+                let fp = rt.fingerprint.clone();
+                if self.standard_chunks_fp != fp {
+                    if let Some(cached) =
+                        try_load_cached_chunks(&self.store, &self.store_dir, "std", &fp)
+                    {
+                        self.standard_chunks = cached;
+                        self.standard_chunks_fp = fp.clone();
+                        self.compiling_standard_fp = None;
+                    } else {
+                        self.compiling_standard_fp = Some(fp.clone());
+                        schedule_async_chunks_compile(
+                            self.store_dir.clone(),
+                            self.lists_dir.clone(),
+                            self.enabled_lists.clone(),
+                            self.custom_source.clone(),
+                            BlockingLevel::Standard,
+                            fp,
+                        );
+                    }
+                }
+            }
+            Ok(crate::adblock_engine::normalize_custom_rules_for_adblock(custom_rules).1)
         }
 
         pub fn apply_to_manager(
             &self,
             manager: &UserContentManager,
             config: &SiteShieldsConfig,
+            url: &str,
         ) -> bool {
             use glib::object::ObjectType;
             use std::collections::hash_map::DefaultHasher;
@@ -2567,14 +3222,20 @@ pub mod linux {
                     RefCell::new(HashMap::new());
             }
 
+            let url_host_key = host_from_url(url).unwrap_or_default();
             let mut hasher = DefaultHasher::new();
             self.custom_source.hash(&mut hasher);
-            let custom_hash = hasher.finish();
+            self.enabled_lists.hash(&mut hasher);
+            self.generation.hash(&mut hasher);
+            self.standard_chunks_fp.hash(&mut hasher);
+            self.strict_chunks_fp.hash(&mut hasher);
+            url_host_key.hash(&mut hasher);
+            let state_hash = hasher.finish();
             let ptr = manager.as_ptr() as usize;
 
             let already_synced = APPLIED_STATE.with(|map| {
                 map.borrow().get(&ptr).is_some_and(|(prev_cfg, prev_hash)| {
-                    prev_cfg == config && *prev_hash == custom_hash
+                    prev_cfg == config && *prev_hash == state_hash
                 })
             });
             if already_synced {
@@ -2583,13 +3244,15 @@ pub mod linux {
 
             manager.remove_all_filters();
             manager.remove_all_scripts();
+            manager.remove_all_style_sheets();
+            manager.add_style_sheet(&self.selection_style);
 
             APPLIED_STATE.with(|map| {
                 let mut m = map.borrow_mut();
                 if m.len() > 256 {
                     m.clear();
                 }
-                m.insert(ptr, (config.clone(), custom_hash));
+                m.insert(ptr, (config.clone(), state_hash));
             });
 
             if !config.enabled {
@@ -2603,23 +3266,92 @@ pub mod linux {
                     }
                 }
                 BlockingLevel::Standard => {
-                    add_filter_to_manager(manager, &self.standard);
-                    if let Some(ref custom) = self.custom {
-                        add_filter_to_manager(manager, custom);
+                    if !self.standard_chunks.is_empty() {
+                        for chunk in &self.standard_chunks {
+                            add_filter_to_manager(manager, chunk);
+                        }
+                    } else {
+                        add_filter_to_manager(manager, &self.standard_fallback);
+                        if let Some(ref custom) = self.custom {
+                            add_filter_to_manager(manager, custom);
+                        }
                     }
                     manager.add_script(&self.isolated_script);
                     manager.add_script(&self.youtube_main_script);
                 }
                 BlockingLevel::Strict => {
-                    add_filter_to_manager(manager, &self.standard);
-                    if let Some(ref strict) = self.strict {
-                        add_filter_to_manager(manager, strict);
-                    }
-                    if let Some(ref custom) = self.custom {
-                        add_filter_to_manager(manager, custom);
+                    if !self.strict_chunks.is_empty() {
+                        for chunk in &self.strict_chunks {
+                            add_filter_to_manager(manager, chunk);
+                        }
+                    } else if !self.standard_chunks.is_empty() {
+                        for chunk in &self.standard_chunks {
+                            add_filter_to_manager(manager, chunk);
+                        }
+                        if let Some(ref strict) = self.strict_fallback {
+                            add_filter_to_manager(manager, strict);
+                        }
+                    } else {
+                        add_filter_to_manager(manager, &self.standard_fallback);
+                        if let Some(ref strict) = self.strict_fallback {
+                            add_filter_to_manager(manager, strict);
+                        }
+                        if let Some(ref custom) = self.custom {
+                            add_filter_to_manager(manager, custom);
+                        }
                     }
                     manager.add_script(&self.isolated_script);
                     manager.add_script(&self.youtube_main_script);
+                }
+            }
+
+            // Pass 1 & Pass 2 Brave `adblock-rust` cosmetic CSS, procedural rules & scriptlets.
+            if config.level != BlockingLevel::Off
+                && !url.is_empty()
+                && !is_captcha_or_challenge_url(url)
+                && let Some(runtime) = crate::adblock_engine::current_runtime()
+            {
+                let allow_owned = host_allow_patterns(url);
+                let allow_refs: Vec<&str> = allow_owned.iter().map(String::as_str).collect();
+                if !allow_refs.is_empty() {
+                    let plan = runtime.plan_cosmetic_for_url(url, config.level);
+                    let css = build_cosmetic_css_from_plan(&plan);
+                    if !css.is_empty() {
+                        let sheet = UserStyleSheet::new(
+                            &css,
+                            UserContentInjectedFrames::AllFrames,
+                            UserStyleLevel::User,
+                            &allow_refs,
+                            &[],
+                        );
+                        manager.add_style_sheet(&sheet);
+                    }
+                    if !plan.injected_script.is_empty() {
+                        let wrapped = format!(
+                            "(function(){{try{{\n{}\n}}catch(_){{}}}})();",
+                            plan.injected_script
+                        );
+                        let scriptlet = UserScript::new(
+                            &wrapped,
+                            UserContentInjectedFrames::AllFrames,
+                            UserScriptInjectionTime::Start,
+                            &allow_refs,
+                            &[],
+                        );
+                        manager.add_script(&scriptlet);
+                    }
+                    let runner_js = build_cosmetic_runner_js(&plan, config.level, false);
+                    if !runner_js.is_empty() {
+                        let runner_script = UserScript::for_world(
+                            &runner_js,
+                            UserContentInjectedFrames::AllFrames,
+                            UserScriptInjectionTime::Start,
+                            crate::NIMBLE_INTERNAL_WORLD,
+                            &allow_refs,
+                            &[],
+                        );
+                        manager.add_script(&runner_script);
+                    }
                 }
             }
 
@@ -2646,10 +3378,15 @@ pub mod linux {
         static ENGINE_BUSY: Cell<bool> = const { Cell::new(false) };
     }
 
-    pub fn ensure_engine(store_dir: &Path, custom_rules: &str) -> Result<(), String> {
+    pub fn ensure_engine(
+        store_dir: &Path,
+        lists_dir: &Path,
+        enabled_lists: &[String],
+        custom_rules: &str,
+    ) -> Result<(), String> {
         enum Action {
             Ready,
-            UpdateCustom,
+            UpdateRules,
             Build,
         }
 
@@ -2657,8 +3394,10 @@ pub mod linux {
             let borrow = slot.borrow();
             match borrow.as_ref() {
                 Some(engine) if engine.store_dir == store_dir => {
-                    if engine.custom_source != custom_rules {
-                        Action::UpdateCustom
+                    if engine.custom_source != custom_rules
+                        || engine.enabled_lists != enabled_lists
+                    {
+                        Action::UpdateRules
                     } else {
                         Action::Ready
                     }
@@ -2669,13 +3408,13 @@ pub mod linux {
 
         match action {
             Action::Ready => Ok(()),
-            Action::UpdateCustom => {
+            Action::UpdateRules => {
                 if ENGINE_BUSY.with(|busy| busy.replace(true)) {
                     return Err("shields engine busy".to_string());
                 }
                 let taken = ENGINE.with(|slot| slot.borrow_mut().take());
                 let res = if let Some(mut engine) = taken {
-                    let update_res = engine.update_custom_rules(custom_rules);
+                    let update_res = engine.update_rules_and_lists(enabled_lists, custom_rules);
                     ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
                     update_res.map(|_| ())
                 } else {
@@ -2688,7 +3427,8 @@ pub mod linux {
                 if ENGINE_BUSY.with(|busy| busy.replace(true)) {
                     return Err("shields engine busy".to_string());
                 }
-                let built = CompiledShieldsEngine::build(store_dir, custom_rules);
+                let built =
+                    CompiledShieldsEngine::build(store_dir, lists_dir, enabled_lists, custom_rules);
                 ENGINE_BUSY.with(|busy| busy.set(false));
                 let engine = built?;
                 ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
@@ -2699,11 +3439,14 @@ pub mod linux {
 
     pub fn apply_site_config_to_manager(
         store_dir: &Path,
+        lists_dir: &Path,
+        enabled_lists: &[String],
         custom_rules: &str,
         manager: &UserContentManager,
         config: &SiteShieldsConfig,
+        url: &str,
     ) -> bool {
-        if ensure_engine(store_dir, custom_rules).is_err() {
+        if ensure_engine(store_dir, lists_dir, enabled_lists, custom_rules).is_err() {
             return false;
         }
         let needs_lazy = ENGINE.with(|slot| {
@@ -2721,24 +3464,26 @@ pub mod linux {
         }
         ENGINE.with(|slot| {
             if let Some(engine) = slot.borrow().as_ref() {
-                engine.apply_to_manager(manager, config)
+                engine.apply_to_manager(manager, config, url)
             } else {
                 false
             }
         })
     }
 
-    pub fn update_custom_rules_in_engine(
+    pub fn update_rules_in_engine(
         store_dir: &Path,
+        lists_dir: &Path,
+        enabled_lists: &[String],
         custom_rules: &str,
     ) -> Result<usize, String> {
-        ensure_engine(store_dir, custom_rules)?;
+        ensure_engine(store_dir, lists_dir, enabled_lists, custom_rules)?;
         if ENGINE_BUSY.with(|busy| busy.replace(true)) {
             return Err("shields engine busy".to_string());
         }
         let taken = ENGINE.with(|slot| slot.borrow_mut().take());
         let res = if let Some(mut engine) = taken {
-            let update_res = engine.update_custom_rules(custom_rules);
+            let update_res = engine.update_rules_and_lists(enabled_lists, custom_rules);
             ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
             update_res
         } else {
@@ -2746,6 +3491,16 @@ pub mod linux {
         };
         ENGINE_BUSY.with(|busy| busy.set(false));
         res
+    }
+
+    /// Forces async recompilation of WebKit content filter chunks after a filter list update.
+    pub fn invalidate_and_recompile(
+        store_dir: &Path,
+        lists_dir: &Path,
+        enabled_lists: &[String],
+        custom_rules: &str,
+    ) {
+        let _ = update_rules_in_engine(store_dir, lists_dir, enabled_lists, custom_rules);
     }
 
     pub fn match_blocked_resource(resource_url: &str, level: BlockingLevel) -> Option<String> {

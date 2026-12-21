@@ -1,0 +1,10 @@
+adblock-rust (crate `adblock`)
+Copyright (c) Brave Software, Inc. and contributors
+Source: https://github.com/brave/adblock-rust
+License: Mozilla Public License, v. 2.0 (MPL-2.0)
+
+You may obtain a copy of the Mozilla Public License 2.0 at:
+https://mozilla.org/MPL/2.0/
+
+Nimble Browser links `adblock` as an unmodified Rust crate dependency.
+The upstream source code for the pinned release is available on crates.io and GitHub.

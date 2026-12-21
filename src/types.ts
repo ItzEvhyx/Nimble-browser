@@ -360,6 +360,15 @@ export interface SiteShieldsPatch {
   blockThirdPartyCookies?: boolean;
 }
 
+export interface FilterListEntry {
+  id: string;
+  title: string;
+  description: string;
+  enabled: boolean;
+  strictAuto: boolean;
+  ruleCount: number;
+}
+
 export interface ShieldsSnapshot {
   host: string | null;
   effective: SiteShieldsConfig;
@@ -370,6 +379,10 @@ export interface ShieldsSnapshot {
   totalBlocked: number;
   customRules: string;
   customRuleCount: number;
+  filterLists?: FilterListEntry[];
+  activeRuleCount?: number;
+  autoUpdateLists?: boolean;
+  lastListsUpdateMs?: number | null;
 }
 
 export type DownloadStatus = "in-progress" | "completed" | "cancelled" | "failed";

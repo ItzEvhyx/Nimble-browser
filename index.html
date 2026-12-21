@@ -927,7 +927,7 @@
               <section id="settings-shields-card" class="settings-card" data-settings-category="shields" role="tabpanel" aria-labelledby="settings-shields-heading" hidden>
                 <div class="settings-card-header">
                   <h2 id="settings-shields-heading" class="settings-card-title">Shields &amp; Ad Blocking</h2>
-                  <p class="settings-card-copy">Block ads, trackers, and analytics natively across websites with WebKit content filters.</p>
+                  <p class="settings-card-copy">Block ads, trackers, anti-adblock scripts, and sponsored elements natively using Brave&rsquo;s <code>adblock-rust</code> engine and community filter lists.</p>
                 </div>
                 <div class="settings-segment-group settings-shields-levels" role="radiogroup" aria-label="Default blocking level">
                   <button class="settings-choice-btn" type="button" role="radio" aria-checked="false" data-default-shields-level="off">
@@ -978,6 +978,29 @@
                     </button>
                   </div>
                 </div>
+                <div class="settings-filter-lists-section">
+                  <div class="settings-filters-head">
+                    <div class="settings-filters-title-group">
+                      <span class="settings-dir-label">Filter lists</span>
+                      <span id="settings-shields-active-rules" class="settings-filters-count">0 active rules</span>
+                    </div>
+                    <div class="settings-filter-lists-actions">
+                      <span id="settings-shields-last-updated" class="settings-filters-updated">Bundled snapshot</span>
+                      <button id="btn-update-filter-lists" class="settings-dir-btn is-subtle" type="button">Update lists now</button>
+                    </div>
+                  </div>
+                  <span id="settings-filter-lists-error" class="settings-dir-error" role="alert" hidden></span>
+                  <div class="settings-toggle-row settings-filter-auto-row">
+                    <div class="settings-toggle-copy">
+                      <label for="pref-shields-auto-update">Auto-update filter lists daily</label>
+                      <p>Refresh enabled community lists in the background after browsing starts.</p>
+                    </div>
+                    <button id="pref-shields-auto-update" class="nimble-switch" type="button" role="switch" aria-checked="true">
+                      <span aria-hidden="true"></span>
+                    </button>
+                  </div>
+                  <div id="settings-filter-lists-container" class="settings-filter-lists-items"></div>
+                </div>
                 <form id="settings-custom-filters-form" class="settings-dir-row" novalidate>
                   <div class="settings-filters-head">
                     <div class="settings-filters-title-group">
@@ -1006,7 +1029,7 @@
                       <button id="btn-insert-example-filters" class="settings-dir-btn is-subtle" type="button">Insert examples</button>
                     </div>
                     <p class="settings-filters-guide-intro">
-                      Enter one Adblock / EasyList rule per line and click <strong>Save filter list</strong>. Rules compile directly into WebKit&rsquo;s native content blocker and apply across tabs.
+                      Enter one Adblock Plus or uBlock Origin rule per line and click <strong>Save filter list</strong>. Supports network rules, exceptions, CSS hiding, procedural selectors, and scriptlets.
                     </p>
                     <dl class="settings-filters-syntax-list">
                       <div>
@@ -1019,15 +1042,19 @@
                       </div>
                       <div>
                         <dt><code>||cdn.example.com^$third-party,script</code></dt>
-                        <dd>Block by type (<code>$third-party</code>, <code>$script</code>, <code>$image</code>, <code>$stylesheet</code>, <code>$xhr</code>, <code>$media</code>, <code>$font</code>).</dd>
-                      </div>
-                      <div>
-                        <dt><code>##.sponsored-banner</code></dt>
-                        <dd>Hide page elements matching a CSS selector on every site.</dd>
+                        <dd>Block by type (<code>$third-party</code>, <code>$script</code>, <code>$image</code>, <code>$stylesheet</code>, <code>$xhr</code>, <code>$media</code>, <code>$font</code>, <code>$important</code>).</dd>
                       </div>
                       <div>
                         <dt><code>example.com##.promo-bar</code></dt>
-                        <dd>Hide a CSS selector only on <code>example.com</code>.</dd>
+                        <dd>Hide a CSS selector on <code>example.com</code> (or omit the domain for all sites).</dd>
+                      </div>
+                      <div>
+                        <dt><code>example.com##article:has-text(Sponsored)</code></dt>
+                        <dd>Procedural cosmetic filter matching text or parent elements (<code>:has-text</code>, <code>:upward</code>, <code>:style</code>, <code>:remove</code>).</dd>
+                      </div>
+                      <div>
+                        <dt><code>example.com##+js(set, adblockDetected, false)</code></dt>
+                        <dd>Inject a uBlock Origin scriptlet at document start to defuse anti-adblock checks.</dd>
                       </div>
                       <div>
                         <dt><code>@@||allowed-site.com^</code></dt>

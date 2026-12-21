@@ -261,12 +261,20 @@ fn e2e_webkit_custom_filter_rules_and_accessibility_fonts_live() {
 
     let dir = temp_dir("webkit-e2e");
     let filters_dir = dir.join("content-filters");
+    let lists_dir = dir.join("shields-lists");
+    let enabled_lists = nimble_lib::filter_lists::default_enabled_list_ids();
     fs::create_dir_all(&filters_dir).unwrap();
+    fs::create_dir_all(&lists_dir).unwrap();
 
     // 1. Custom filter rules (including cosmetic CSS hiding `##.e2e-sponsored`) compiled by real WebKitGTK
     let custom_rules = "! E2E custom filter test\n||ads-e2e.invalid^\n##.e2e-sponsored\n@@||allowed-e2e.invalid^\n";
-    let compiled_count = shields::linux::update_custom_rules_in_engine(&filters_dir, custom_rules)
-        .expect("custom rules must compile into WebKit ContentFilterStore");
+    let compiled_count = shields::linux::update_rules_in_engine(
+        &filters_dir,
+        &lists_dir,
+        &enabled_lists,
+        custom_rules,
+    )
+    .expect("custom rules must compile into WebKit ContentFilterStore");
     assert_eq!(compiled_count, 3);
 
     let manager = UserContentManager::new();
@@ -277,7 +285,15 @@ fn e2e_webkit_custom_filter_rules_and_accessibility_fonts_live() {
         block_scripts: false,
         block_third_party_cookies: false,
     };
-    shields::linux::apply_site_config_to_manager(&filters_dir, custom_rules, &manager, &cfg);
+    shields::linux::apply_site_config_to_manager(
+        &filters_dir,
+        &lists_dir,
+        &enabled_lists,
+        custom_rules,
+        &manager,
+        &cfg,
+        "https://example.org/",
+    );
 
     let ctx = WebContext::new_ephemeral();
     let wv = WebView::builder()

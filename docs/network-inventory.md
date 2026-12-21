@@ -24,6 +24,7 @@ A new idle profile with no pages or Quick Sites should contact only the GitHub h
 | Translate selected text | [Translation](../src-tauri/src/lib.rs) sends up to 4,000 characters and the target language to `translate.googleapis.com` in a GET query or to the configured LibreTranslate service in a JSON body. Query strings can appear in provider logs. |
 | Import a BetterMarks background | The selected remote URL and redirects receive a download request. The background is stored locally. |
 | Save a page, download a file or install an update | Windows and macOS can fetch page HTML again. Downloads contact their source. Manual update checks and signed package retrieval use the GitHub destinations above. |
+| Refresh Shields filter lists (manual button or daily auto-update after web browsing starts) | HTTPS-only requests (`Nimble-Shields-Updater/1.0`, no cookies or install ID) strictly allowlisted to `easylist.to`, `raw.githubusercontent.com` (`uBlockOrigin/uAssets`, `brave/adblock-lists`), `small.oisd.nl`, `pgl.yoyo.org`, and `secure.fanboy.co.nz`. Bundled gzip snapshots are shipped in-app so fresh idle profiles make zero filter-list requests on startup; scriptlet resources remain bundled and are never fetched dynamically. |
 
 No Nimble analytics or crash submission endpoint was identified in these paths. Private mode does not anonymize traffic. A regular window can still check for updates while a private window is open.
 

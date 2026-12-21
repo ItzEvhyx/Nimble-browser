@@ -258,8 +258,10 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
     // Part 2: Real WebKitGTK Content Filter compilation & live HTTP ad blocking
     // -------------------------------------------------------------------------
     let filter_dir = unique_temp_dir("filters");
+    let lists_dir = unique_temp_dir("lists");
+    let enabled_lists = nimble_lib::filter_lists::default_enabled_list_ids();
     let custom = "||ads.example.test^\n##.custom-ad-box\n@@||safe.example.test^";
-    let engine = CompiledShieldsEngine::build(&filter_dir, custom)
+    let engine = CompiledShieldsEngine::build(&filter_dir, &lists_dir, &enabled_lists, custom)
         .expect("all bundled and custom WebKit content filters must compile");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
@@ -303,7 +305,11 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
     });
 
     let ucm = UserContentManager::new();
-    engine.apply_to_manager(&ucm, &SiteShieldsConfig::default());
+    engine.apply_to_manager(
+        &ucm,
+        &SiteShieldsConfig::default(),
+        &format!("http://127.0.0.1:{port}/index.html"),
+    );
 
     let ctx = webkit2gtk::WebContext::new_ephemeral();
     let view = WebView::builder()
@@ -367,6 +373,7 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
             block_scripts: false,
             block_third_party_cookies: false,
         },
+        &format!("http://127.0.0.1:{port}/index.html?unblocked=1"),
     );
     view.load_uri(&format!("http://127.0.0.1:{port}/index.html?unblocked=1"));
     assert!(

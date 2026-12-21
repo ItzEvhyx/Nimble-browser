@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-toggle-shields-filter-list"
+description = "Enables the toggle_shields_filter_list command without any pre-configured scope."
+commands.allow = ["toggle_shields_filter_list"]
+
+[[permission]]
+identifier = "deny-toggle-shields-filter-list"
+description = "Denies the toggle_shields_filter_list command without any pre-configured scope."
+commands.deny = ["toggle_shields_filter_list"]

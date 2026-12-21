@@ -1,0 +1,28 @@
+Bundled Filter Lists & Scriptlet Resources Attribution
+======================================================
+
+Nimble Shields bundles snapshots of the following community-maintained open-source filter lists and resources:
+
+1. EasyList & EasyPrivacy
+   - Source: https://easylist.to/
+   - License: Dual-licensed under GPLv3 and Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)
+
+2. uBlock Origin Filter Lists (uAssets: filters, badware, privacy, quick-fixes, unbreak, annoyances)
+   - Source: https://github.com/uBlockOrigin/uAssets
+   - License: GNU General Public License v3.0 (GPL-3.0)
+
+3. Peter Lowe's Ad and Tracking Server List
+   - Source: https://pgl.yoyo.org/adservers/
+   - License: Free for personal and commercial use with attribution (https://pgl.yoyo.org/adservers/license.php)
+
+4. Fanboy's Annoyance List
+   - Source: https://secure.fanboy.co.nz/
+   - License: Dual-licensed under GPLv3 and CC BY-SA 3.0
+
+5. Brave Adblock Lists & Resources (uBlock Origin scriptlets, redirect stubs & SugarCoat replacements)
+   - Source: https://github.com/brave/adblock-lists & https://github.com/brave/adblock-resources
+   - License: Mozilla Public License 2.0 (MPL-2.0) / GPLv3 (upstream uBlock Origin scriptlets)
+
+6. OISD Blocklist (Small)
+   - Source: https://oisd.nl/ (https://small.oisd.nl/)
+   - License: MIT / Public community domain blocklist (https://oisd.nl/)

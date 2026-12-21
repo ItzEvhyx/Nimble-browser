@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-shields-filter-lists"
+description = "Enables the update_shields_filter_lists command without any pre-configured scope."
+commands.allow = ["update_shields_filter_lists"]
+
+[[permission]]
+identifier = "deny-update-shields-filter-lists"
+description = "Denies the update_shields_filter_lists command without any pre-configured scope."
+commands.deny = ["update_shields_filter_lists"]

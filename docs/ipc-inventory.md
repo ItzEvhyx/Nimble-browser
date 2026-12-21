@@ -100,6 +100,9 @@ All 109 commands are declared in `src-tauri/build.rs`, granted exclusively to `[
 | `update_site_shields` | Shell → Browser | `shell-trusted` | `host: String`, `patch: SiteShieldsPatch` |
 | `update_shields_defaults` | Shell → Browser | `shell-regular` | `patch: SiteShieldsPatch` |
 | `update_shields_custom_rules` | Shell → Browser | `shell-regular` | `rules: String` (`<= 256 KiB`, no NUL) |
+| `toggle_shields_filter_list` | Shell → Browser | `shell-regular` | `list_id: String` (allowlisted built-in catalog ID), `enabled: bool` |
+| `set_shields_auto_update` | Shell → Browser | `shell-regular` | `enabled: bool` |
+| `update_shields_filter_lists` | Shell → Browser | `shell-regular` | None (fetches allowlisted HTTPS filter lists into profile cache) |
 | `update_site_permission` | Shell → Browser | `shell-trusted` | `host: String` (exact web origin validation), `permission: SitePermissionKind`, `permission_state: PermissionState` |
 | `reset_site_permissions` | Shell → Browser | `shell-trusted` | `host: String` |
 | `respond_permission_prompt` | Shell → Browser | `shell-trusted` | `id: u64` (must match active displayed prompt in focused window), `decision: PermissionPromptDecision` |
@@ -180,7 +183,7 @@ All 4 channels are registered exclusively in the isolated script world `NIMBLE_I
 | `nimbleSpell` | Content Renderer → Browser | `renderer-isolated-world` | JSON `{"kind":"context","word","editable","selection"}` or `{"kind":"check","seq","words":[...]}`; capped at `<= 32 KiB`, max 256 words/batch, `<= 128` chars/word, `<= 4096` chars selection, control chars stripped |
 | `nimbleZoom` | Content Renderer → Browser | `renderer-isolated-world` | Literal string `"in" \| "out" \| "reset"` (`<= 16` bytes); ignored unless sender tab is the active tab |
 | `nimbleAuth` | Content Renderer → Browser | `renderer-isolated-world` (regular tabs only) | JSON `{"username","email","password","url","siteName"}`; capped at `<= 16 KiB`, active tab only, **strictly anchored to browser-process committed tab origin** (cross-origin `url` claims rejected), `password <= 4096`, identities `<= 256`, `siteName <= 128` |
-| `nimbleShields` | Content Renderer → Browser | `renderer-isolated-world` | `"url:<http(s)://...>"` or `"domain:<hostname>"`; capped at `<= 2 KiB`, strict `http(s)` URL or ASCII hostname (`<= 128` chars) validation |
+| `nimbleShields` | Content Renderer → Browser | `renderer-isolated-world` | `"url:<http(s)://...>"` or `"domain:<hostname>"` (`<= 2 KiB`), or `"cosmetic:{seq,classes,ids}"` (`<= 16 KiB`, max 128 classes & 128 IDs per batch, printable ASCII tokens `<= 128` bytes) |
 
 ---
 

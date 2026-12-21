@@ -1,0 +1,91 @@
+{
+  "lists": {
+    "easylist": {
+      "approxRules": 83673,
+      "file": "easylist.txt.gz",
+      "gzBytes": 790448,
+      "rawBytes": 2196576,
+      "sha256": "8d08f4227d70be2bacf2df39c864bd89ed46f215942a76582012f25fd2ef1683",
+      "urls": [
+        "https://easylist.to/easylist/easylist.txt"
+      ]
+    },
+    "easyprivacy": {
+      "approxRules": 57127,
+      "file": "easyprivacy.txt.gz",
+      "gzBytes": 458782,
+      "rawBytes": 1533046,
+      "sha256": "9285c31a2e3f8f2f7103fd7c3211ae679e958737da402fcc7580c28f2b586e1c",
+      "urls": [
+        "https://easylist.to/easylist/easyprivacy.txt"
+      ]
+    },
+    "fanboy-annoyances": {
+      "approxRules": 60337,
+      "file": "fanboy-annoyances.txt.gz",
+      "gzBytes": 891759,
+      "rawBytes": 2982375,
+      "sha256": "86fd4d8e2561b4d482dea64c0d990810f12d9216522fe18a0a60ac38926df715",
+      "urls": [
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-cookies.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-others.txt",
+        "https://secure.fanboy.co.nz/fanboy-annoyance.txt"
+      ]
+    },
+    "oisd-small": {
+      "approxRules": 69121,
+      "file": "oisd-small.txt.gz",
+      "gzBytes": 610306,
+      "rawBytes": 1553113,
+      "sha256": "535abd28ce51b8af6b14ace2d615e018ee700aa212afffaa094873097049a3ab",
+      "urls": [
+        "https://small.oisd.nl/"
+      ]
+    },
+    "peter-lowe": {
+      "approxRules": 3580,
+      "file": "peter-lowe.txt.gz",
+      "gzBytes": 23935,
+      "rawBytes": 71054,
+      "sha256": "8240f76f2466912abfaea672e7eab54744da68cdc4d3333f0b2ec9de5294c5de",
+      "urls": [
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext"
+      ]
+    },
+    "ublock-filters": {
+      "approxRules": 32368,
+      "file": "ublock-filters.txt.gz",
+      "gzBytes": 865267,
+      "rawBytes": 3216369,
+      "sha256": "3effa3ba726a12671de59c29a5fa703d733a2d0791800c123c632b11749e6e73",
+      "urls": [
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2020.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2021.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2022.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2023.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2024.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2025.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2026.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-general.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/resource-abuse.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt",
+        "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-specific.txt",
+        "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-unbreak.txt"
+      ]
+    }
+  },
+  "resources": {
+    "resources": {
+      "count": 127,
+      "file": "resources.json.gz",
+      "gzBytes": 809081,
+      "rawBytes": 3114606,
+      "sha256": "37f65d49bd053a72435500ed6e2434d11c718ba93a4fc5a3dca9da4093701626"
+    }
+  },
+  "updatedAt": "2026-12-21T06:24:26Z"
+}

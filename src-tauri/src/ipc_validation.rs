@@ -22,7 +22,10 @@ pub const MAX_AUTH_PASSWORD_CHARS: usize = 4_096;
 pub const MAX_AUTH_SITE_NAME_CHARS: usize = 128;
 
 pub const MAX_SHIELDS_IPC_BYTES: usize = 2_048;
+pub const MAX_SHIELDS_COSMETIC_IPC_BYTES: usize = 16 * 1024;
 pub const MAX_SHIELDS_DOMAIN_LEN: usize = 128;
+pub const MAX_COSMETIC_TOKENS_PER_BATCH: usize = 128;
+pub const MAX_COSMETIC_TOKEN_LEN: usize = 128;
 
 pub const MAX_ADDRESS_INPUT_BYTES: usize = 8 * 1024;
 pub const MAX_SUGGESTION_QUERY_BYTES: usize = 512;
@@ -56,6 +59,11 @@ pub struct ValidatedAuthCapture {
 pub enum ValidatedShieldsMsg {
     Url(String),
     Domain(String),
+    CosmeticLookup {
+        seq: u64,
+        classes: Vec<String>,
+        ids: Vec<String>,
+    },
 }
 
 fn truncate_clean_chars(raw: &str, max_chars: usize, strip_newlines: bool) -> String {
@@ -217,13 +225,57 @@ fn is_valid_shields_domain(raw: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
+fn is_valid_cosmetic_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_COSMETIC_TOKEN_LEN
+        && raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
 /// Validates a `nimbleShields` message received from a web content renderer.
-/// Enforces payload size bounds and strict URL/hostname syntax.
+/// Enforces payload size bounds and strict URL/hostname/cosmetic-token syntax.
 pub fn parse_hostile_shields_ipc(raw: &str) -> Option<ValidatedShieldsMsg> {
-    if raw.is_empty() || raw.len() > MAX_SHIELDS_IPC_BYTES {
+    if raw.is_empty() {
         return None;
     }
     let clean = raw.trim();
+    if let Some(json_str) = clean.strip_prefix("cosmetic:") {
+        if clean.len() > MAX_SHIELDS_COSMETIC_IPC_BYTES {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct RawCosmeticLookup {
+            #[serde(default)]
+            seq: u64,
+            #[serde(default)]
+            classes: Vec<String>,
+            #[serde(default)]
+            ids: Vec<String>,
+        }
+        let parsed: RawCosmeticLookup = serde_json::from_str(json_str.trim()).ok()?;
+        let classes: Vec<String> = parsed
+            .classes
+            .into_iter()
+            .take(MAX_COSMETIC_TOKENS_PER_BATCH)
+            .filter(|s| is_valid_cosmetic_token(s))
+            .collect();
+        let ids: Vec<String> = parsed
+            .ids
+            .into_iter()
+            .take(MAX_COSMETIC_TOKENS_PER_BATCH)
+            .filter(|s| is_valid_cosmetic_token(s))
+            .collect();
+        if classes.is_empty() && ids.is_empty() {
+            return None;
+        }
+        return Some(ValidatedShieldsMsg::CosmeticLookup {
+            seq: parsed.seq,
+            classes,
+            ids,
+        });
+    }
+    if raw.len() > MAX_SHIELDS_IPC_BYTES {
+        return None;
+    }
     if let Some(url_str) = clean.strip_prefix("url:") {
         let trimmed = url_str.trim();
         let parsed = Url::parse(trimmed).ok()?;
@@ -380,6 +432,28 @@ mod tests {
         assert!(parse_hostile_shields_ipc("url:javascript:alert(1)").is_none());
         assert!(parse_hostile_shields_ipc("url:file:///etc/passwd").is_none());
         assert!(parse_hostile_shields_ipc(&"a".repeat(MAX_SHIELDS_IPC_BYTES + 1)).is_none());
+
+        // Cosmetic lookup: valid bounded tokens accepted, control/whitespace/oversized rejected.
+        let cos_ok = parse_hostile_shields_ipc(
+            r#"cosmetic:{"seq":3,"classes":["adsbygoogle","bad class","ok-ad"],"ids":["ad_1"]}"#,
+        )
+        .expect("valid cosmetic lookup");
+        assert_eq!(
+            cos_ok,
+            ValidatedShieldsMsg::CosmeticLookup {
+                seq: 3,
+                classes: vec!["adsbygoogle".to_string(), "ok-ad".to_string()],
+                ids: vec!["ad_1".to_string()],
+            }
+        );
+        assert!(
+            parse_hostile_shields_ipc(&format!(
+                "cosmetic:{}",
+                "x".repeat(MAX_SHIELDS_COSMETIC_IPC_BYTES + 1)
+            ))
+            .is_none()
+        );
+        assert!(parse_hostile_shields_ipc(r#"cosmetic:{"seq":1,"classes":[],"ids":[]}"#).is_none());
     }
 
     #[test]

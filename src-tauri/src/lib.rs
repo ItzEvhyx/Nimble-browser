@@ -6,11 +6,13 @@
     allow(unused_imports, unused_variables, unused_mut, dead_code)
 )]
 
+pub mod adblock_engine;
 #[cfg(target_os = "linux")]
 mod backdrop;
 pub mod diagnostics;
 mod downloads;
 mod extensions;
+pub mod filter_lists;
 pub mod fixture;
 mod history;
 mod inspector;
@@ -1010,6 +1012,7 @@ struct ShellState {
     shields_path: PathBuf,
     site_permissions_path: PathBuf,
     content_filters_dir: PathBuf,
+    shields_lists_dir: PathBuf,
     persist_session: bool,
     effective_browser_layout: BrowserLayout,
     wallpaper_count: usize,
@@ -1994,7 +1997,7 @@ pub(crate) fn update_non_linux_find_matches(
 
 #[cfg(target_os = "windows")]
 struct WindowsShieldsFastState {
-    tabs: HashMap<u64, (shields::BlockingLevel, Option<String>)>,
+    tabs: HashMap<u64, (SiteShieldsConfig, Option<String>)>,
     custom_source: String,
     custom_domains: std::sync::Arc<HashSet<String>>,
 }
@@ -2015,13 +2018,13 @@ fn windows_shields_fast_state() -> &'static std::sync::RwLock<WindowsShieldsFast
 #[cfg(target_os = "windows")]
 fn update_windows_shields_fast_tab(
     tab_id: u64,
-    level: shields::BlockingLevel,
-    page_host: Option<String>,
+    config: SiteShieldsConfig,
+    page_url: Option<String>,
     custom_rules: &str,
 ) {
     use std::sync::Arc;
     if let Ok(mut guard) = windows_shields_fast_state().write() {
-        guard.tabs.insert(tab_id, (level, page_host));
+        guard.tabs.insert(tab_id, (config, page_url));
         if guard.custom_source != custom_rules {
             let compiled = shields::compile_custom_rules_json(custom_rules);
             guard.custom_source = custom_rules.to_string();
@@ -2038,8 +2041,7 @@ fn remove_windows_shields_fast_tab(tab_id: u64) {
 }
 
 /// Lock-free (RwLock read-only) subresource blocker check called from WebView2's UI-thread
-/// `WebResourceRequested` handler. Never contends on `ShellState::browser`, respects first-party
-/// and brand-sibling domains (fixing Facebook QR login & Google OAuth), and runs in O(depth).
+/// `WebResourceRequested` handler. Never contends on `ShellState::browser`.
 #[cfg(target_os = "windows")]
 pub(crate) fn is_windows_shields_enabled_fast(tab_id: u64) -> bool {
     let Ok(guard) = windows_shields_fast_state().read() else {
@@ -2048,22 +2050,58 @@ pub(crate) fn is_windows_shields_enabled_fast(tab_id: u64) -> bool {
     guard
         .tabs
         .get(&tab_id)
-        .is_some_and(|(level, _)| *level != shields::BlockingLevel::Off)
+        .is_some_and(|(cfg, _)| cfg.enabled && (cfg.level != shields::BlockingLevel::Off || cfg.block_scripts))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn evaluate_windows_shields_request_fast(
+    tab_id: u64,
+    req_uri: &str,
+    req_type: &str,
+) -> adblock_engine::NetworkDecision {
+    let Ok(guard) = windows_shields_fast_state().read() else {
+        return adblock_engine::NetworkDecision::Allow;
+    };
+    let Some((cfg, page_url)) = guard.tabs.get(&tab_id) else {
+        return adblock_engine::NetworkDecision::Allow;
+    };
+    if !cfg.enabled {
+        return adblock_engine::NetworkDecision::Allow;
+    }
+    if cfg.block_scripts
+        && req_type == "script"
+        && !shields::is_captcha_or_challenge_url(req_uri)
+    {
+        return adblock_engine::NetworkDecision::Block {
+            matched_domain: host_from_url(req_uri).unwrap_or_else(|| "script".to_string()),
+        };
+    }
+    if cfg.level == shields::BlockingLevel::Off {
+        return adblock_engine::NetworkDecision::Allow;
+    }
+    if let Some(runtime) = adblock_engine::current_runtime() {
+        let source = page_url.as_deref().unwrap_or("https://nimble.invalid/");
+        return runtime.evaluate_network_request(req_uri, source, req_type, cfg.level);
+    }
+    let page_host = page_url.as_deref().and_then(host_from_url);
+    if let Some(matched_domain) = shields::matched_blocked_domain_for_page(
+        req_uri,
+        page_host.as_deref(),
+        cfg.level,
+        &guard.custom_domains,
+    ) {
+        return adblock_engine::NetworkDecision::Block { matched_domain };
+    }
+    adblock_engine::NetworkDecision::Allow
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn check_windows_shields_block_fast(tab_id: u64, req_uri: &str) -> Option<String> {
-    let guard = windows_shields_fast_state().read().ok()?;
-    let (level, page_host) = guard.tabs.get(&tab_id)?;
-    if *level == shields::BlockingLevel::Off {
-        return None;
+    match evaluate_windows_shields_request_fast(tab_id, req_uri, "other") {
+        adblock_engine::NetworkDecision::Block { matched_domain }
+        | adblock_engine::NetworkDecision::Redirect { matched_domain, .. } => Some(matched_domain),
+        adblock_engine::NetworkDecision::Allow => None,
     }
-    shields::matched_blocked_domain_for_page(
-        req_uri,
-        page_host.as_deref(),
-        *level,
-        &guard.custom_domains,
-    )
 }
 
 #[cfg(target_os = "windows")]
@@ -2123,16 +2161,49 @@ pub(crate) fn record_non_linux_tab_shields_block(
 
 #[cfg(target_os = "windows")]
 pub(crate) fn handle_windows_shields_message(app: &AppHandle, win: &str, tab_id: u64, clean: &str) {
-    if let Some(url) = clean.strip_prefix("url:") {
-        if let Some(domain) = check_windows_shields_block_fast(tab_id, url) {
+    let Some(msg) = ipc_validation::parse_hostile_shields_ipc(clean) else {
+        return;
+    };
+    match msg {
+        ipc_validation::ValidatedShieldsMsg::Url(url) => {
+            if let Some(domain) = check_windows_shields_block_fast(tab_id, &url) {
+                record_non_linux_tab_shields_block(app, win, tab_id, &domain);
+            }
+        }
+        ipc_validation::ValidatedShieldsMsg::Domain(domain) => {
             record_non_linux_tab_shields_block(app, win, tab_id, &domain);
         }
-    } else if let Some(domain) = clean.strip_prefix("domain:") {
-        if !domain.is_empty() && domain.len() <= 128 {
-            record_non_linux_tab_shields_block(app, win, tab_id, domain);
+        ipc_validation::ValidatedShieldsMsg::CosmeticLookup {
+            seq: _,
+            classes,
+            ids,
+        } => {
+            let Some(runtime) = adblock_engine::current_runtime() else {
+                return;
+            };
+            let Some((level, page_url)) = windows_shields_fast_state()
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    guard.tabs.get(&tab_id).and_then(|(cfg, url)| {
+                        let lvl = if cfg.enabled {
+                            cfg.level
+                        } else {
+                            shields::BlockingLevel::Off
+                        };
+                        url.clone().map(|u| (lvl, u))
+                    })
+                })
+            else {
+                return;
+            };
+            let selectors = runtime.lookup_dynamic_selectors(&page_url, level, &classes, &ids);
+            if !selectors.is_empty()
+                && let Some(view) = app.get_webview(&content_label(tab_id))
+            {
+                platform::webview::windows::apply_cosmetic_selectors(&view, &selectors);
+            }
         }
-    } else if !clean.is_empty() && clean.len() <= 128 {
-        record_non_linux_tab_shields_block(app, win, tab_id, clean);
     }
 }
 
@@ -2143,18 +2214,18 @@ fn sync_windows_tab_shields_fast_state(
     url: &str,
 ) -> shields::BlockingLevel {
     let state = app.state::<ShellState>();
-    let (level, host, custom_rules) = {
+    let (cfg, custom_rules) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
         let host = host_from_url(url);
         let cfg = browser.shields.effective_for_host(host.as_deref());
-        let level = if cfg.enabled {
-            cfg.level
-        } else {
-            shields::BlockingLevel::Off
-        };
-        (level, host, browser.shields.custom_rules.clone())
+        (cfg, browser.shields.custom_rules.clone())
     };
-    update_windows_shields_fast_tab(tab_id, level, host, &custom_rules);
+    let level = if cfg.enabled {
+        cfg.level
+    } else {
+        shields::BlockingLevel::Off
+    };
+    update_windows_shields_fast_tab(tab_id, cfg, Some(url.to_string()), &custom_rules);
     level
 }
 
@@ -2162,7 +2233,83 @@ fn sync_windows_tab_shields_fast_state(
 fn sync_windows_tab_shields_script(app: &AppHandle, tab_id: u64, url: &str, view: &Webview) {
     let level = sync_windows_tab_shields_fast_state(app, tab_id, url);
     let label = content_label(tab_id);
-    platform::webview::windows::sync_shields_script(view, &label, level);
+    platform::webview::windows::sync_shields_script(view, &label, url, level);
+}
+
+#[cfg(target_os = "macos")]
+fn sync_macos_tab_shields(app: &AppHandle, url: &str, view: &Webview) {
+    let state = app.state::<ShellState>();
+    let (lists_dir, enabled_lists, custom_rules, config) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let host = host_from_url(url);
+        let cfg = browser.shields.effective_for_host(host.as_deref());
+        (
+            state.shields_lists_dir.clone(),
+            browser.shields.enabled_lists.clone(),
+            browser.shields.custom_rules.clone(),
+            cfg,
+        )
+    };
+    platform::webview::macos::sync_shields_for_webview(
+        app,
+        view,
+        url,
+        &config,
+        &lists_dir,
+        &enabled_lists,
+        &custom_rules,
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reapply_macos_shields_to_open_tabs(
+    app: &AppHandle,
+    target_host: Option<&str>,
+    reload_win: Option<&str>,
+) {
+    let target_host = target_host.map(shields::normalize_host);
+    let reload_win = reload_win.map(str::to_string);
+    let state = app.state::<ShellState>();
+    let targets: Vec<(String, u64, String, bool)> = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let mut out = Vec::new();
+        for (win_label, inner) in &browser.windows {
+            for tab in &inner.snapshot.tabs {
+                let is_active = inner.snapshot.active_tab == tab.id;
+                let url = if is_active {
+                    inner.snapshot.navigation.url.clone()
+                } else {
+                    inner
+                        .background_navigation
+                        .get(&tab.id)
+                        .map(|n| n.url.clone())
+                        .unwrap_or_else(|| tab.url.clone())
+                };
+                if url.is_empty() {
+                    continue;
+                }
+                let host = host_from_url(&url);
+                let matches = match (&target_host, &host) {
+                    (Some(wanted), Some(actual)) => wanted == actual,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if matches {
+                    out.push((win_label.clone(), tab.id, url, is_active));
+                }
+            }
+        }
+        out
+    };
+    for (win_label, tab_id, url, is_active) in targets {
+        let Some(view) = app.get_webview(&content_label(tab_id)) else {
+            continue;
+        };
+        sync_macos_tab_shields(app, &url, &view);
+        if is_active && reload_win.as_deref() == Some(win_label.as_str()) {
+            let _ = view.reload();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -7731,12 +7878,19 @@ fn configure_content_webview_settings(wv: &webkit2gtk::WebView) {
 fn shields_config_for_url(
     state: &ShellState,
     raw_url: &str,
-) -> (PathBuf, String, SiteShieldsConfig) {
+) -> (PathBuf, PathBuf, Vec<String>, String, SiteShieldsConfig) {
     let host = host_from_url(raw_url);
     let browser = state.browser.lock().expect("shell state lock poisoned");
     let config = browser.shields.effective_for_host(host.as_deref());
     let custom = browser.shields.custom_rules.clone();
-    (state.content_filters_dir.clone(), custom, config)
+    let enabled_lists = browser.shields.enabled_lists.clone();
+    (
+        state.content_filters_dir.clone(),
+        state.shields_lists_dir.clone(),
+        enabled_lists,
+        custom,
+        config,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -8530,8 +8684,17 @@ fn create_tab_user_content_manager(
 
     let manager = webkit2gtk::UserContentManager::new();
     let state = app.state::<ShellState>();
-    let (store_dir, custom_rules, config) = shields_config_for_url(&state, initial_url);
-    shields::linux::apply_site_config_to_manager(&store_dir, &custom_rules, &manager, &config);
+    let (store_dir, lists_dir, enabled_lists, custom_rules, config) =
+        shields_config_for_url(&state, initial_url);
+    shields::linux::apply_site_config_to_manager(
+        &store_dir,
+        &lists_dir,
+        &enabled_lists,
+        &custom_rules,
+        &manager,
+        &config,
+        initial_url,
+    );
 
     let (is_private_win, prefs) = {
         let browser = state.browser.lock().expect("shell state lock poisoned");
@@ -8673,6 +8836,71 @@ fn create_tab_user_content_manager(
                 ipc_validation::ValidatedShieldsMsg::Domain(domain) => {
                     record_tab_shields_block(&app_h, &win_label, id, &domain);
                 }
+                ipc_validation::ValidatedShieldsMsg::CosmeticLookup {
+                    seq: _,
+                    classes,
+                    ids,
+                } => {
+                    let Some(runtime) = adblock_engine::current_runtime() else {
+                        return;
+                    };
+                    let state = app_h.state::<ShellState>();
+                    let (top_url, level) = {
+                        let browser = state.browser.lock().expect("shell state lock poisoned");
+                        let top_url = browser
+                            .windows
+                            .get(&win_label)
+                            .map(|inner| {
+                                if inner.snapshot.active_tab == id {
+                                    inner.snapshot.navigation.url.clone()
+                                } else {
+                                    inner
+                                        .background_navigation
+                                        .get(&id)
+                                        .map(|n| n.url.clone())
+                                        .unwrap_or_default()
+                                }
+                            })
+                            .unwrap_or_default();
+                        let host = host_from_url(&top_url);
+                        let cfg = browser.shields.effective_for_host(host.as_deref());
+                        let lvl = if cfg.enabled {
+                            cfg.level
+                        } else {
+                            shields::BlockingLevel::Off
+                        };
+                        (top_url, lvl)
+                    };
+                    if level == shields::BlockingLevel::Off || top_url.is_empty() {
+                        return;
+                    }
+                    let selectors = runtime.lookup_dynamic_selectors(&top_url, level, &classes, &ids);
+                    if selectors.is_empty() {
+                        return;
+                    }
+                    let Ok(json) = serde_json::to_string(&selectors) else {
+                        return;
+                    };
+                    let js = format!(
+                        "if(window.__nimbleApplyCosmeticSelectors)window.__nimbleApplyCosmeticSelectors({json});"
+                    );
+                    CONTENT_LAYERS.with(|cell| {
+                        use webkit2gtk::WebViewExt;
+                        if let Some(view) = cell
+                            .borrow()
+                            .get(&win_label)
+                            .and_then(|layer| layer.content_views.get(&id))
+                        {
+                            view.evaluate_javascript(
+                                &js,
+                                Some(NIMBLE_INTERNAL_WORLD),
+                                None,
+                                gio::Cancellable::NONE,
+                                |_| {},
+                            );
+                        }
+                    });
+                }
             }
         });
     }
@@ -8687,9 +8915,17 @@ fn sync_webview_shields_for_url(app: &AppHandle, view: &webkit2gtk::WebView, url
         return;
     };
     let state = app.state::<ShellState>();
-    let (store_dir, custom_rules, config) = shields_config_for_url(&state, url);
-    let changed =
-        shields::linux::apply_site_config_to_manager(&store_dir, &custom_rules, &manager, &config);
+    let (store_dir, lists_dir, enabled_lists, custom_rules, config) =
+        shields_config_for_url(&state, url);
+    let changed = shields::linux::apply_site_config_to_manager(
+        &store_dir,
+        &lists_dir,
+        &enabled_lists,
+        &custom_rules,
+        &manager,
+        &config,
+        url,
+    );
     if changed {
         if !view.context().is_some_and(|c| c.is_ephemeral()) {
             manager.add_script(&nimble_auth_user_script());
@@ -9465,7 +9701,7 @@ fn attach_webkit_policy_and_new_window(
                 && cur != "about:blank"
             {
                 let state = app_for_policy.state::<ShellState>();
-                let (_, _, cur_cfg) = shields_config_for_url(&state, cur);
+                let (_, _, _, _, cur_cfg) = shields_config_for_url(&state, cur);
                 if cur_cfg.enabled && cur_cfg.level != shields::BlockingLevel::Off {
                     if let Some(domain) =
                         shields::linux::match_blocked_resource(uri.as_str(), cur_cfg.level)
@@ -9517,7 +9753,7 @@ fn attach_webkit_policy_and_new_window(
                     let view_ptr = view.as_ptr() as usize;
                     let https_first_on = {
                         let state = app_for_policy.state::<ShellState>();
-                        let (_, _, site_cfg) = shields_config_for_url(&state, uri.as_str());
+                        let (_, _, _, _, site_cfg) = shields_config_for_url(&state, uri.as_str());
                         site_cfg.enabled && site_cfg.https_upgrade
                     };
                     if https_first_on {
@@ -9721,7 +9957,7 @@ fn attach_webkit_policy_and_new_window(
         let (opener_config, popups_perm) = {
             let state = app_for_create.state::<ShellState>();
             let opener_str = opener_url.as_deref().unwrap_or("");
-            let (_, _, cfg) = shields_config_for_url(&state, opener_str);
+            let (_, _, _, _, cfg) = shields_config_for_url(&state, opener_str);
             let (_, perms) = site_permissions_for_window_url(&state, &win_for_create, opener_str);
             (cfg, perms.popups)
         };
@@ -9766,12 +10002,16 @@ fn attach_webkit_policy_and_new_window(
         let child_ucm = webkit2gtk::UserContentManager::new();
         {
             let state = app_for_create.state::<ShellState>();
-            let (store_dir, custom_rules, config) = shields_config_for_url(&state, &initial_url);
+            let (store_dir, lists_dir, enabled_lists, custom_rules, config) =
+                shields_config_for_url(&state, &initial_url);
             shields::linux::apply_site_config_to_manager(
                 &store_dir,
+                &lists_dir,
+                &enabled_lists,
                 &custom_rules,
                 &child_ucm,
                 &config,
+                &initial_url,
             );
         }
         attach_zoom_handler_to_manager(&app_for_create, &win_for_create, None, &child_ucm);
@@ -11379,6 +11619,9 @@ fn attach_webkit_content_signals_on_view(
                     }
                 }
                 sync_webview_shields_for_url(&app_h, view, &uri);
+                if uri.starts_with("http://") || uri.starts_with("https://") {
+                    maybe_schedule_auto_filter_update(&app_h);
+                }
             }
 
             if event == LoadEvent::Committed
@@ -12041,15 +12284,34 @@ fn create_content_with_session(
                 }
                 #[cfg(target_os = "windows")]
                 if matches!(target_url.scheme(), "http" | "https") {
+                    let nav_url_str = target_url.as_str().to_string();
                     let level =
-                        sync_windows_tab_shields_fast_state(&app_nav, id, target_url.as_str());
+                        sync_windows_tab_shields_fast_state(&app_nav, id, &nav_url_str);
                     let app_s = app_nav.clone();
                     let label = content_label(id);
                     tauri::async_runtime::spawn(async move {
                         if let Some(view) = app_s.get_webview(&label) {
-                            platform::webview::windows::sync_shields_script(&view, &label, level);
+                            platform::webview::windows::sync_shields_script(
+                                &view,
+                                &label,
+                                &nav_url_str,
+                                level,
+                            );
                         }
                     });
+                    maybe_schedule_auto_filter_update(&app_nav);
+                }
+                #[cfg(target_os = "macos")]
+                if matches!(target_url.scheme(), "http" | "https") {
+                    let nav_url_str = target_url.as_str().to_string();
+                    let app_s = app_nav.clone();
+                    let label = content_label(id);
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(view) = app_s.get_webview(&label) {
+                            sync_macos_tab_shields(&app_s, &nav_url_str, &view);
+                        }
+                    });
+                    maybe_schedule_auto_filter_update(&app_nav);
                 }
                 let nav_state = app_nav.state::<ShellState>();
                 let current_tab_url = {
@@ -12572,6 +12834,7 @@ fn create_content_with_session(
         #[cfg(target_os = "macos")]
         {
             platform::webview::macos::configure_content_webview(app, win, id, &view);
+            sync_macos_tab_shields(app, url.as_str(), &view);
         }
 
         tab_actions::apply_tab_mute(app, win, id, Some(url.as_str()));
@@ -21308,6 +21571,8 @@ fn update_site_shields(
     reapply_shields_to_open_tabs(&app, Some(&normalized), Some(&win));
     #[cfg(target_os = "windows")]
     reapply_windows_shields_to_open_tabs(&app, Some(&normalized), Some(&win));
+    #[cfg(target_os = "macos")]
+    reapply_macos_shields_to_open_tabs(&app, Some(&normalized), Some(&win));
 
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
@@ -21338,8 +21603,125 @@ fn update_shields_defaults(
         let _ = block_3p_cookies;
         reapply_windows_shields_to_open_tabs(&app, None, None);
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = block_3p_cookies;
+        reapply_macos_shields_to_open_tabs(&app, None, None);
+    }
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
+}
+
+fn broadcast_all_window_snapshots(app: &AppHandle) {
+    let state = app.state::<ShellState>();
+    let snapshots: Vec<(String, ShellSnapshot)> = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let win_labels: Vec<String> = browser.windows.keys().cloned().collect();
+        let mut out = Vec::with_capacity(win_labels.len());
+        for w in win_labels {
+            if let Some((snap, _)) = recompute_window_in_browser(&mut browser, &w, &state.home_url) {
+                out.push((w, snap));
+            }
+        }
+        out
+    };
+    for (w, snap) in snapshots {
+        emit_shell_state(app, &w, &snap);
+    }
+}
+
+fn reload_shields_runtime_async(app: &AppHandle) {
+    let state = app.state::<ShellState>();
+    let (lists_dir, cache_dir, enabled_lists, custom_rules) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        (
+            state.shields_lists_dir.clone(),
+            state.content_filters_dir.clone(),
+            browser.shields.enabled_lists.clone(),
+            browser.shields.custom_rules.clone(),
+        )
+    };
+    let app_h = app.clone();
+    std::thread::spawn(move || {
+        adblock_engine::reload_global_runtime(
+            Some(&lists_dir),
+            Some(&cache_dir),
+            &enabled_lists,
+            &custom_rules,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let app_ui = app_h.clone();
+            let store_dir = cache_dir.clone();
+            let lists_dir_ui = lists_dir.clone();
+            let enabled_ui = enabled_lists.clone();
+            let custom_ui = custom_rules.clone();
+            let _ = app_h.run_on_main_thread(move || {
+                shields::linux::invalidate_and_recompile(
+                    &store_dir,
+                    &lists_dir_ui,
+                    &enabled_ui,
+                    &custom_ui,
+                );
+                reapply_shields_to_open_tabs(&app_ui, None, None);
+            });
+        }
+        #[cfg(target_os = "windows")]
+        reapply_windows_shields_to_open_tabs(&app_h, None, None);
+        #[cfg(target_os = "macos")]
+        reapply_macos_shields_to_open_tabs(&app_h, None, None);
+
+        broadcast_all_window_snapshots(&app_h);
+    });
+}
+
+fn maybe_schedule_auto_filter_update(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static AUTO_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    let state = app.state::<ShellState>();
+    let should_run = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        if !browser.shields.auto_update_lists {
+            false
+        } else {
+            let now = filter_lists::now_unix_ms();
+            match browser.shields.last_lists_update_ms {
+                None => true,
+                Some(prev) => now.saturating_sub(prev) >= filter_lists::AUTO_UPDATE_INTERVAL_MS,
+            }
+        }
+    };
+    if !should_run {
+        return;
+    }
+    if AUTO_UPDATE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let lists_dir = state.shields_lists_dir.clone();
+    let shields_path = state.shields_path.clone();
+    let enabled_lists = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.shields.enabled_lists.clone()
+    };
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let res = filter_lists::update_filter_lists(&lists_dir, &enabled_lists).await;
+        if let Ok(outcome) = res {
+            let shields_to_save = {
+                let state = app_h.state::<ShellState>();
+                let mut browser = state.browser.lock().expect("shell state lock poisoned");
+                browser.shields.record_lists_updated(outcome.updated_at_ms);
+                browser.shields.clone()
+            };
+            let _ = save_private_store(&shields_path, |p| shields_to_save.save_to_path(p));
+            reload_shields_runtime_async(&app_h);
+        }
+        AUTO_UPDATE_IN_FLIGHT.store(false, Ordering::Release);
+    });
 }
 
 #[tauri::command]
@@ -21362,20 +21744,80 @@ fn update_shields_custom_rules(
         browser.shields.clone()
     };
     save_private_store(&state.shields_path, |p| shields_to_save.save_to_path(p))?;
-    #[cfg(target_os = "linux")]
-    {
-        let store_dir = state.content_filters_dir.clone();
-        let rules_copy = rules;
-        run_on_gtk_main_sync(&app, move || {
-            shields::linux::update_custom_rules_in_engine(&store_dir, &rules_copy).map(|_| ())
-        })?;
-        reapply_shields_to_open_tabs(&app, None, None);
+    reload_shields_runtime_async(&app);
+    sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+fn toggle_shields_filter_list(
+    list_id: String,
+    enabled: bool,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    if !filter_lists::is_known_list_id(&list_id) {
+        return Err("Unknown filter list identifier".to_string());
     }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = rules;
-        reapply_windows_shields_to_open_tabs(&app, None, None);
+    let (changed, shields_to_save) = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let changed = browser.shields.toggle_filter_list(&list_id, enabled);
+        (changed, browser.shields.clone())
+    };
+    if changed {
+        save_private_store(&state.shields_path, |p| shields_to_save.save_to_path(p))?;
+        reload_shields_runtime_async(&app);
     }
+    sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+fn set_shields_auto_update(
+    enabled: bool,
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    let shields_to_save = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.shields.set_auto_update_lists(enabled);
+        browser.shields.clone()
+    };
+    save_private_store(&state.shields_path, |p| shields_to_save.save_to_path(p))?;
+    sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
+        .ok_or_else(|| "window is unavailable".to_string())
+}
+
+#[tauri::command]
+async fn update_shields_filter_lists(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<ShellSnapshot, String> {
+    let win = trusted_caller_window(&webview, &state)?;
+    state.require_regular(&win)?;
+    let (lists_dir, shields_path, enabled_lists) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        (
+            state.shields_lists_dir.clone(),
+            state.shields_path.clone(),
+            browser.shields.enabled_lists.clone(),
+        )
+    };
+    let outcome = filter_lists::update_filter_lists(&lists_dir, &enabled_lists).await?;
+    let shields_to_save = {
+        let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        browser.shields.record_lists_updated(outcome.updated_at_ms);
+        browser.shields.clone()
+    };
+    save_private_store(&shields_path, |p| shields_to_save.save_to_path(p))?;
+    reload_shields_runtime_async(&app);
     sync_shared_mutation_and_broadcast(&app, &state, &win, |_| {})
         .ok_or_else(|| "window is unavailable".to_string())
 }
@@ -24550,6 +24992,7 @@ pub fn run() {
             let shields_path = app_data_dir.join("shields.json");
             let site_permissions_path = app_data_dir.join("site_permissions.json");
             let content_filters_dir = profile_dir.join("content-filters");
+            let shields_lists_dir = profile_dir.join("shields-lists");
             let wallpapers_dir = app_data_dir.join("wallpapers");
             let loaded_downloads = DownloadStore::load_from_path(&downloads_path);
             let initial_has_active = loaded_downloads.has_active();
@@ -24562,7 +25005,11 @@ pub fn run() {
             let loaded_history = HistoryStore::load_from_path(&history_path);
             let loaded_preferences = UserPreferences::load_from_path(&preferences_path);
             let loaded_wallpapers = WallpaperStore::load_from_dir(wallpapers_dir);
-            let loaded_shields = ShieldsStore::load_from_path(&shields_path);
+            let (loaded_shields, shields_migrated) =
+                ShieldsStore::load_from_path_with_migrated(&shields_path);
+            if shields_migrated {
+                let _ = save_private_store(&shields_path, |p| loaded_shields.save_to_path(p));
+            }
             let loaded_site_permissions =
                 SitePermissionsStore::load_from_path(&site_permissions_path);
             let initial_workspaces = loaded_workspace_store.summaries();
@@ -25059,6 +25506,7 @@ pub fn run() {
                 shields_path,
                 site_permissions_path,
                 content_filters_dir,
+                shields_lists_dir,
                 persist_session,
                 effective_browser_layout,
                 wallpaper_count,
@@ -25084,7 +25532,44 @@ pub fn run() {
                 }),
             });
 
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
             uninstall::ensure_windows_control_panel_registration();
+
+            #[cfg(target_os = "linux")]
+            {
+                let app_ready = app.handle().clone();
+                shields::linux::set_on_chunks_ready_callback(move |reload_active| {
+                    let reload_win = if reload_active {
+                        Some(MAIN_WINDOW_LABEL)
+                    } else {
+                        None
+                    };
+                    reapply_shields_to_open_tabs(&app_ready, None, reload_win);
+                });
+            }
+            {
+                let state = app.state::<ShellState>();
+                let (lists_dir, cache_dir, enabled_lists, custom_rules) = {
+                    let browser = state.browser.lock().expect("shell state lock poisoned");
+                    (
+                        state.shields_lists_dir.clone(),
+                        state.content_filters_dir.clone(),
+                        browser.shields.enabled_lists.clone(),
+                        browser.shields.custom_rules.clone(),
+                    )
+                };
+                if adblock_engine::try_load_cached_runtime_sync(
+                    Some(&lists_dir),
+                    &cache_dir,
+                    &enabled_lists,
+                    &custom_rules,
+                )
+                .is_none()
+                {
+                    reload_shields_runtime_async(app.handle());
+                }
+            }
 
             #[cfg(target_os = "linux")]
             {
@@ -25315,6 +25800,9 @@ pub fn run() {
             update_site_shields,
             update_shields_defaults,
             update_shields_custom_rules,
+            toggle_shields_filter_list,
+            set_shields_auto_update,
+            update_shields_filter_lists,
             get_site_info,
             update_site_permission,
             reset_site_permissions,
