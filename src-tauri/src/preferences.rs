@@ -177,10 +177,6 @@ pub struct UserPreferences {
     #[serde(default)]
     pub prefer_dark_sites: bool,
     #[serde(default)]
-    pub translucent_browser: bool,
-    #[serde(default = "default_browser_opacity")]
-    pub browser_opacity: u32,
-    #[serde(default)]
     pub muted_origins: Vec<String>,
     #[serde(default = "default_inspector_dock_width")]
     pub inspector_dock_width: u32,
@@ -221,14 +217,6 @@ pub struct UserPreferences {
 }
 
 pub const UI_SCALE_PERCENTAGES: &[u32] = &[90, 100, 110, 125, 140, 150];
-
-fn default_browser_opacity() -> u32 {
-    88
-}
-
-pub fn normalize_browser_opacity(percent: u32) -> u32 {
-    percent.clamp(40, 100)
-}
 
 fn default_ui_scale_percent() -> u32 {
     100
@@ -371,8 +359,6 @@ impl Default for UserPreferences {
             collapsed_vertical_tabs: false,
             glass_style: GlassStyle::default(),
             prefer_dark_sites: false,
-            translucent_browser: false,
-            browser_opacity: default_browser_opacity(),
             muted_origins: Vec::new(),
             inspector_dock_width: DEFAULT_INSPECTOR_DOCK_WIDTH,
             tab_sleep_minutes: DEFAULT_TAB_SLEEP_MINUTES,
@@ -404,8 +390,6 @@ pub struct UserPreferencesUpdate {
     pub ui_scale_percent: Option<u32>,
     pub glass_style: Option<GlassStyle>,
     pub prefer_dark_sites: Option<bool>,
-    pub translucent_browser: Option<bool>,
-    pub browser_opacity: Option<u32>,
     pub startup: Option<StartupPreference>,
     pub download_behavior: Option<DownloadBehavior>,
     /// `Some("")` resets to the default downloads folder; `Some("/path")` sets a custom folder.
@@ -438,7 +422,6 @@ impl UserPreferences {
             return Self::default();
         };
         prefs.version = PREFERENCES_VERSION;
-        prefs.browser_opacity = normalize_browser_opacity(prefs.browser_opacity);
         prefs.ui_scale_percent = normalize_ui_scale_percent(prefs.ui_scale_percent);
         prefs.download_dir = sanitize_download_dir(prefs.download_dir.as_deref());
         prefs
@@ -500,12 +483,6 @@ impl UserPreferences {
         }
         if let Some(enabled) = update.prefer_dark_sites {
             self.prefer_dark_sites = enabled;
-        }
-        if let Some(enabled) = update.translucent_browser {
-            self.translucent_browser = enabled;
-        }
-        if let Some(percent) = update.browser_opacity {
-            self.browser_opacity = normalize_browser_opacity(percent);
         }
         if let Some(percent) = update.ui_scale_percent {
             self.ui_scale_percent = normalize_ui_scale_percent(percent);
@@ -791,6 +768,18 @@ mod tests {
     }
 
     #[test]
+    fn legacy_opacity_keys_do_not_reset_other_preferences() {
+        let prefs: UserPreferences = serde_json::from_str(
+            r#"{"translucentBrowser":true,"browserOpacity":45,"preferDarkSites":true,"uiScalePercent":125}"#,
+        ).unwrap();
+        assert!(prefs.prefer_dark_sites);
+        assert_eq!(prefs.ui_scale_percent, 125);
+        let saved = serde_json::to_value(prefs).unwrap();
+        assert!(saved.get("translucentBrowser").is_none());
+        assert!(saved.get("browserOpacity").is_none());
+    }
+
+    #[test]
     fn persists_and_updates_preferences_roundtrip() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -806,17 +795,13 @@ mod tests {
         assert!(prefs.tab_hover_previews);
         assert!(prefs.tab_hover_preview_memory);
         assert_eq!(prefs.glass_style, GlassStyle::LiquidGlass);
-        assert!(!prefs.translucent_browser && !prefs.prefer_dark_sites);
-        assert_eq!(normalize_browser_opacity(0), 40);
-        assert_eq!(normalize_browser_opacity(101), 100);
+        assert!(!prefs.prefer_dark_sites);
         prefs.collapsed_vertical_tabs = true;
 
         prefs
             .apply_update(UserPreferencesUpdate {
                 glass_style: Some(GlassStyle::FrostedGlass),
                 prefer_dark_sites: Some(true),
-                translucent_browser: Some(true),
-                browser_opacity: Some(76),
                 search_provider: Some(SearchProvider::Brave),
                 appearance: Some(AppearanceMode::Light),
                 startup: Some(StartupPreference::NewTab),
@@ -834,8 +819,7 @@ mod tests {
         assert_eq!(reloaded.search_provider, SearchProvider::Brave);
         assert!(reloaded.collapsed_vertical_tabs);
         assert_eq!(reloaded.glass_style, GlassStyle::FrostedGlass);
-        assert!(reloaded.translucent_browser && reloaded.prefer_dark_sites);
-        assert_eq!(reloaded.browser_opacity, 76);
+        assert!(reloaded.prefer_dark_sites);
         assert_eq!(reloaded.appearance, AppearanceMode::Light);
         assert_eq!(reloaded.startup, StartupPreference::NewTab);
         assert_eq!(reloaded.download_behavior, DownloadBehavior::AutoSave);

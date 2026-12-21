@@ -158,12 +158,14 @@ pub fn get_cached_thumbnail(tab_id: u64, current_url: &str) -> Option<CachedThum
     (normalized_preview_url(&entry.url) == normalized_preview_url(current_url)).then_some(entry)
 }
 
-pub fn get_fresh_cached_thumbnail(tab_id: u64, current_url: &str) -> Option<String> {
-    let entry = get_cached_thumbnail(tab_id, current_url)?;
-    if entry.captured_at.elapsed() < THUMBNAIL_FRESH_TTL {
-        Some(entry.data_url)
-    } else {
-        None
+/// Classify a single cache read without copying a stale JPEG twice.
+pub fn cached_thumbnail_pair(tab_id: u64, current_url: &str) -> (Option<String>, Option<String>) {
+    match get_cached_thumbnail(tab_id, current_url) {
+        Some(entry) if entry.captured_at.elapsed() < THUMBNAIL_FRESH_TTL => {
+            (Some(entry.data_url), None)
+        }
+        Some(entry) => (None, Some(entry.data_url)),
+        None => (None, None),
     }
 }
 

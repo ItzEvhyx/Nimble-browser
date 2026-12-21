@@ -4544,17 +4544,6 @@ body[data-fullscreen="true"] .extension-overlay-host {
   backdrop-filter: blur(4px) saturate(135%);
 }
 :root:not([data-os="linux"]) .linux-appearance { display: none; }
-.opacity-control { display: flex; gap: 12px; align-items: center; max-width: 100%; }
-.opacity-control output { min-width: 4ch; text-align: right; font: 600 13px var(--font-ui); font-variant-numeric: tabular-nums; }
-.opacity-control input {
-  width: clamp(114px, 28cqi, 230px);
-  min-width: 0;
-  margin: 0;
-  accent-color: #679afa;
-  cursor: pointer;
-}
-.opacity-control:has(input:disabled) { opacity: .55; }
-.opacity-control input:disabled { cursor: default; }
 .settings-ui-size-row .nimble-dropdown-trigger { border-radius: 999px; padding-inline: 17px 13px; }
 .settings-ui-size-row .nimble-dropdown-menu { border-radius: 18px; }
 .settings-ui-size-row .nimble-dropdown-option { border-radius: 12px; flex: none; }

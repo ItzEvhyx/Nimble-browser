@@ -52,7 +52,6 @@
     "allow-remove-history-entry",
     "allow-clear-history",
     "allow-set-page-zoom",
-    "allow-preview-browser-opacity",
     "allow-update-preferences",
     "allow-save-browser-layout-and-restart",
     "allow-inspect-active-page",

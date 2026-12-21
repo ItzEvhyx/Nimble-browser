@@ -199,8 +199,8 @@ impl ClosedTabStack {
         Some(self.entries.remove(vec_index))
     }
 
-    pub fn recent(&self) -> Vec<&ClosedTabEntry> {
-        self.entries.iter().rev().collect()
+    pub fn recent(&self) -> impl Iterator<Item = &ClosedTabEntry> {
+        self.entries.iter().rev()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -83,7 +83,7 @@ Configure **On startup**, **Appearance**, **Search engines**, **Shields & Custom
 
 - **Floating controls** — Nimble Floating uses Liquid Glass by default for a clearer view with reflective edges. Choose Frosted Glass for a softer blur. Both work with light and dark themes. Private windows stay dark.
 - **Vertical tabs** — Use the button to the left of **New tab** to hide tab names. Use the same button above the plus icon to bring them back.
-- **Linux appearance** — In **Settings → Appearance → General**, request dark mode on websites that follow the system theme. Enable **Translucent browser** to preview window opacity as you drag the slider. Desktop blur depends on your compositor.
+- **Linux appearance** — In **Settings → Appearance → General**, request dark mode on websites that follow the system theme.
 - **Workspaces & Quick Sites** — Group tabs into named workspaces (including a Disposable mode) and keep pinned Quick Sites one click away.
 - **Nimble Shields & Custom Filter Rules** — Built-in on-device EasyList-style ad/tracker blocking compiled natively into the content blocker, plus per-site toggles and EasyList/cosmetic CSS custom rules (`||domain^`, `##.selector`, `@@||allow^`).
 - **Customizable Keyboard Shortcuts** — Remap browser shortcuts directly in **Settings → Shortcuts** with conflict detection, `Ctrl+Tab` / `Ctrl+Shift+Tab` fast tab cycling, instant Quick Settings hint sync, and one-click reset.

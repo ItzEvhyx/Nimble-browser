@@ -66,19 +66,19 @@ pub struct SuggestionTabCandidate {
 }
 
 #[derive(Debug, Clone)]
-struct RankedCandidate {
+struct RankedCandidate<'a> {
     id: String,
     kind: AddressSuggestionKind,
     title: String,
     url: String,
     display_url: String,
-    favicon_data_url: Option<String>,
+    favicon_data_url: Option<&'a str>,
     tab_id: Option<u64>,
     match_tier: u8,
     recency_ms: u64,
 }
 
-pub fn sanitize_cached_favicon(raw: Option<&str>) -> Option<String> {
+fn sanitize_cached_favicon(raw: Option<&str>) -> Option<&str> {
     let value = raw?.trim();
     if value.len() > MAX_FAVICON_LEN {
         return None;
@@ -87,7 +87,7 @@ pub fn sanitize_cached_favicon(raw: Option<&str>) -> Option<String> {
         || value.starts_with("data:image/jpeg;base64,")
         || value.starts_with("data:image/webp;base64,")
     {
-        Some(value.to_string())
+        Some(value)
     } else {
         None
     }
@@ -241,16 +241,16 @@ fn search_provider_display_label(provider: SearchProvider) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_address_suggestions(
+pub fn build_address_suggestions<'a>(
     raw_query: &str,
     generation: u64,
     active_tab_id: u64,
     active_workspace_id: Option<String>,
     search_provider: SearchProvider,
     home_url: &str,
-    open_tabs: &[SuggestionTabCandidate],
-    history_entries: &[HistoryEntry],
-    quick_sites: &QuickSiteStore,
+    open_tabs: &'a [SuggestionTabCandidate],
+    history_entries: &'a [HistoryEntry],
+    quick_sites: &'a QuickSiteStore,
     pinned_projects: &[PinnedProject],
 ) -> AddressSuggestionsResponse {
     let trimmed = raw_query.trim();
@@ -265,9 +265,11 @@ pub fn build_address_suggestions(
 
     // Build a local-only cached favicon index by canonical URL and origin so pinned projects
     // or entries missing a direct icon can reuse existing cached favicons without networking.
-    let mut favicon_by_url: HashMap<String, String> = HashMap::new();
-    let mut favicon_by_origin: HashMap<String, String> = HashMap::new();
-    let mut index_favicon = |raw_url: &str, raw_fav: Option<&str>| {
+    // Borrow icons throughout indexing and ranking. Only copy the at most
+    // six destination icons actually sent across IPC.
+    let mut favicon_by_url: HashMap<String, &str> = HashMap::new();
+    let mut favicon_by_origin: HashMap<String, &str> = HashMap::new();
+    let mut index_favicon = |raw_url: &str, raw_fav: Option<&'a str>| {
         let Some(fav) = sanitize_cached_favicon(raw_fav) else {
             return;
         };
@@ -279,7 +281,7 @@ pub fn build_address_suggestions(
         }
         favicon_by_url
             .entry(canonical_dedupe_key(&parsed))
-            .or_insert_with(|| fav.clone());
+            .or_insert(fav);
         if let Some(origin) = origin_key(&parsed) {
             favicon_by_origin.entry(origin).or_insert(fav);
         }
@@ -305,7 +307,7 @@ pub fn build_address_suggestions(
                                 id: String,
                                 raw_url: &str,
                                 raw_title: &str,
-                                raw_favicon: Option<&str>,
+                                raw_favicon: Option<&'a str>,
                                 tab_id: Option<u64>,
                                 recency_ms: u64| {
         let Ok(parsed) = Url::parse(raw_url.trim()) else {
@@ -323,9 +325,9 @@ pub fn build_address_suggestions(
 
         let key = canonical_dedupe_key(&parsed);
         let favicon = sanitize_cached_favicon(raw_favicon)
-            .or_else(|| favicon_by_url.get(&key).cloned())
+            .or_else(|| favicon_by_url.get(&key).copied())
             .or_else(|| {
-                origin_key(&parsed).and_then(|origin| favicon_by_origin.get(&origin).cloned())
+                origin_key(&parsed).and_then(|origin| favicon_by_origin.get(&origin).copied())
             });
 
         let incoming = RankedCandidate {
@@ -366,7 +368,7 @@ pub fn build_address_suggestions(
             let best_recency = existing.recency_ms.max(incoming.recency_ms);
 
             if prefer_incoming {
-                let fallback_favicon = existing.favicon_data_url.clone();
+                let fallback_favicon = existing.favicon_data_url;
                 let fallback_title = existing.title.clone();
                 let incoming_generic =
                     title_is_generic(&incoming.title, &incoming.url, &incoming.display_url);
@@ -476,7 +478,7 @@ pub fn build_address_suggestions(
             title: candidate.title,
             url: Some(candidate.url),
             display_url: candidate.display_url,
-            favicon_data_url: candidate.favicon_data_url,
+            favicon_data_url: candidate.favicon_data_url.map(str::to_owned),
             tab_id: candidate.tab_id,
             search_query: None,
         })
@@ -545,7 +547,7 @@ mod tests {
             SearchProvider::Google,
             "http://127.0.0.1:41234/",
             &[],
-            &history.entries(),
+            history.entries(),
             &QuickSiteStore::default(),
             &[],
         );
@@ -608,7 +610,7 @@ mod tests {
             SearchProvider::Brave,
             "http://127.0.0.1:41234/",
             &open_tabs,
-            &history.entries(),
+            history.entries(),
             &QuickSiteStore::default(),
             &[],
         );
@@ -667,7 +669,7 @@ mod tests {
             SearchProvider::Brave,
             "http://127.0.0.1:41234/",
             &open_tabs,
-            &history.entries(),
+            history.entries(),
             &quick_sites,
             &pinned.list(),
         );
@@ -701,7 +703,7 @@ mod tests {
                 SearchProvider::Google,
                 "http://127.0.0.1:41234/",
                 &open_tabs,
-                &history.entries(),
+                history.entries(),
                 &quick_sites,
                 &pinned.list(),
             )
@@ -717,7 +719,7 @@ mod tests {
                 SearchProvider::Google,
                 "http://127.0.0.1:41234/",
                 &open_tabs,
-                &history.entries(),
+                history.entries(),
                 &quick_sites,
                 &pinned.list(),
             )

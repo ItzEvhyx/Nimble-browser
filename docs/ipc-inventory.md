@@ -123,7 +123,6 @@ All 109 commands are declared in `src-tauri/build.rs`, granted exclusively to `[
 
 | Command | Direction | Privilege | Input Schema & Validation |
 | --- | --- | --- | --- |
-| `preview_browser_opacity` | Shell → Browser | `shell-regular` | `percent: u32` clamped to 40–100 for the requesting Linux window. No profile write. |
 | `update_preferences` | Shell → Browser | `shell-regular` | `update: UserPreferencesUpdate` (typed struct; download dir & LibreTranslate URL validated) |
 | `save_browser_layout_and_restart` | Shell → Browser | `shell-regular` | `layout: String`, `confirm_safeguards: Option<bool>`, `reset_all_preferences: Option<bool>` |
 | `reset_preferences_to_defaults` | Shell → Browser | `shell-regular` | `(none)` |

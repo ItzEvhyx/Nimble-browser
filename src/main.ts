@@ -185,10 +185,6 @@ const historyPageEmptyCopy = document.getElementById("history-page-empty-copy") 
 const DEFAULT_GLASS_STYLE = "liquid-glass";
 const uiScaleSelect = document.getElementById("pref-ui-scale-select") as HTMLSelectElement;
 const uiScaleDropdown = enhanceNativeSelect(uiScaleSelect);
-const opacitySlider = document.getElementById("pref-browser-opacity") as HTMLInputElement;
-const opacityValue = document.getElementById("browser-opacity-value") as HTMLOutputElement;
-let opacityPreviewFrame = 0;
-let previewingOpacity = false;
 const settingsPageStage = document.getElementById("settings-page-stage") as HTMLElement;
 const settingsSavedPill = document.getElementById("settings-saved-pill") as HTMLElement;
 const settingsDlDirForm = document.getElementById("settings-dl-dir-form") as HTMLFormElement;
@@ -1293,30 +1289,12 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
   const shouldAnimate = animateChanges && hasRenderedTabs && !isTabDragging && !reducedMotionQuery.matches;
   const vertical = state.preferences.verticalTabs;
 
-  // Check in O(N) pure JS whether tab membership or order actually changed before calling
-  // getBoundingClientRect(), avoiding forced synchronous layout on every progress/title/hover tick.
-  let hadRemovals = false;
-  let hadAdditionsOrReorder = state.tabs.length !== tabItems.size;
-  if (!hadAdditionsOrReorder) {
-    let idx = 0;
-    for (const id of tabItems.keys()) {
-      if (state.tabs[idx]?.id !== id) {
-        hadAdditionsOrReorder = true;
-        break;
-      }
-      idx++;
-    }
-  }
-  for (const id of tabItems.keys()) {
-    if (!tabIds.has(id)) {
-      hadRemovals = true;
-      break;
-    }
-  }
-
-  // Capture pre-mutation positions for smooth FLIP sibling sliding ONLY when tabs changed structure.
+  // Only insertions and removals use FLIP below. Map iteration follows creation
+  // order, so comparing it with reordered tabs forced layout on every update.
+  const membershipChanged = state.tabs.length !== tabItems.size ||
+    state.tabs.some((tab) => !tabItems.has(tab.id));
   const beforeRects = new Map<number, DOMRect>();
-  if (shouldAnimate && (hadRemovals || hadAdditionsOrReorder)) {
+  if (shouldAnimate && membershipChanged) {
     for (const [id, node] of tabItems) {
       if (tabIds.has(id)) {
         beforeRects.set(id, node.getBoundingClientRect());
@@ -1456,7 +1434,7 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
   const activeTabEl = tabItems.get(state.activeTab) ?? null;
   const activeWasNewlyCreated = Boolean(activeTabEl && newlyCreated.includes(activeTabEl));
 
-  if (shouldAnimate && (newlyCreated.length > 0 || hadRemovals)) {
+  if (shouldAnimate && membershipChanged) {
     for (const item of newlyCreated) {
       const targetRect = item.getBoundingClientRect();
       item.classList.add("is-entering");
@@ -3370,12 +3348,21 @@ function focusFindInput(): void {
   });
 }
 
-let lastHistoryPageKey = "";
+let renderedHistory: HistoryEntry[] | null = null;
+let renderedHistoryQuery = "";
 
 function renderHistoryPage(entries: HistoryEntry[]): void {
-  const key = `${historySearchQuery}\0${JSON.stringify(entries)}`;
-  if (key === lastHistoryPageKey) return;
-  lastHistoryPageKey = key;
+  // Compare the immutable snapshot directly. Stringifying all 500 entries
+  // would make another copy of every base64 favicon on each shell update.
+  const previous = renderedHistory;
+  if (previous && historySearchQuery === renderedHistoryQuery &&
+      entries.length === previous.length && entries.every((entry, index) => {
+        const old = previous[index];
+        return entry.id === old.id && entry.visitedAtMs === old.visitedAtMs &&
+          entry.url === old.url && entry.title === old.title && entry.faviconDataUrl === old.faviconDataUrl;
+      })) return;
+  renderedHistory = entries;
+  renderedHistoryQuery = historySearchQuery;
 
   const query = historySearchQuery.trim().toLowerCase();
   const filtered = query
@@ -3644,12 +3631,6 @@ function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): 
     btn.setAttribute("aria-checked", String(btn.dataset.controlStyle === (prefs.glassStyle ?? DEFAULT_GLASS_STYLE)));
   }
   document.getElementById("pref-prefer-dark-sites")!.setAttribute("aria-checked", String(!!prefs.preferDarkSites));
-  document.getElementById("pref-translucent-browser")!.setAttribute("aria-checked", String(!!prefs.translucentBrowser));
-  opacitySlider.disabled = !prefs.translucentBrowser;
-  if (!previewingOpacity) {
-    opacitySlider.value = String(prefs.browserOpacity ?? 88);
-    opacityValue.value = opacitySlider.value + "%";
-  }
   const previewsEnabled = prefs.tabHoverPreviews ?? true;
   const previewsToggle = document.getElementById("pref-tab-hover-previews") as HTMLButtonElement;
   const memoryToggle = document.getElementById("pref-tab-hover-preview-memory") as HTMLButtonElement;
@@ -3811,8 +3792,6 @@ async function patchPreferences(update: {
   uiScalePercent?: number;
   glassStyle?: UserPreferences["glassStyle"];
   preferDarkSites?: boolean;
-  translucentBrowser?: boolean;
-  browserOpacity?: number;
 }): Promise<boolean> {
   try {
     settingsDlDirError.hidden = true;
@@ -4651,13 +4630,15 @@ function render(state: ShellSnapshot): void {
   }
   if (state.activePage.kind === "downloads") {
     renderDownloadsHistoryPage(state.downloads);
-  } else {
+  } else if (lastDownloadsPageKey) {
     lastDownloadsPageKey = "";
+    downloadsPageGroups.replaceChildren();
   }
   if (state.activePage.kind === "history") {
     renderHistoryPage(state.history);
-  } else {
-    lastHistoryPageKey = "";
+  } else if (renderedHistory) {
+    renderedHistory = null;
+    historyPageGroups.replaceChildren();
   }
   if (state.activePage.kind === "settings") {
     renderSettingsPage(state.preferences, state.shields);
@@ -5808,25 +5789,6 @@ async function init(): Promise<void> {
       void patchPreferences({ glassStyle: button.dataset.controlStyle as UserPreferences["glassStyle"] });
     });
   }
-  opacitySlider.addEventListener("input", () => {
-    previewingOpacity = true;
-    opacityValue.value = opacitySlider.value + "%";
-    if (opacityPreviewFrame) return;
-    opacityPreviewFrame = requestAnimationFrame(() => {
-      opacityPreviewFrame = 0;
-      void invoke("preview_browser_opacity", { percent: opacitySlider.valueAsNumber }).catch(showShellToast);
-    });
-  });
-  opacitySlider.addEventListener("change", async () => {
-    cancelAnimationFrame(opacityPreviewFrame);
-    opacityPreviewFrame = 0;
-    previewingOpacity = false;
-    if (!await patchPreferences({ browserOpacity: opacitySlider.valueAsNumber }) && latestSnapshot) {
-      const prefs = latestSnapshot.preferences;
-      renderSettingsPage(prefs, latestSnapshot.shields);
-      void invoke("preview_browser_opacity", { percent: prefs.translucentBrowser ? prefs.browserOpacity : 100 });
-    }
-  });
   uiScaleSelect.addEventListener("change", async () => {
     const percent = Number(uiScaleSelect.value);
     uiScaleSelect.disabled = true;
@@ -5841,7 +5803,6 @@ async function init(): Promise<void> {
   });
   for (const [id, key] of [
     ["pref-prefer-dark-sites", "preferDarkSites"],
-    ["pref-translucent-browser", "translucentBrowser"],
     ["pref-tab-hover-previews", "tabHoverPreviews"],
     ["pref-tab-hover-preview-memory", "tabHoverPreviewMemory"],
   ] as const) {

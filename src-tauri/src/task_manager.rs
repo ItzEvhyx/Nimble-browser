@@ -125,21 +125,28 @@ fn read_proc_stat(pid: u32) -> Option<(u32, u64, u32)> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_rss_bytes(pid: u32) -> u64 {
-    let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return 0;
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            return kb.saturating_mul(1024);
-        }
-    }
-    0
+fn proc_kib_bytes(raw: &str, field: &str) -> Option<u64> {
+    let value = raw.lines().find_map(|line| line.strip_prefix(field))?;
+    value
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_memory_bytes(pid: u32) -> u64 {
+    // Match the Linux tab preview. Summing RSS counts shared WebKit, GPU
+    // driver and font mappings in full in every renderer.
+    fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+        .ok()
+        .and_then(|raw| proc_kib_bytes(&raw, "Pss:"))
+        .or_else(|| {
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            proc_kib_bytes(&status, "VmRSS:")
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "linux")]
@@ -147,9 +154,9 @@ fn read_proc_role(pid: u32, main_pid: u32) -> (String, String) {
     if pid == main_pid {
         return ("browser".to_string(), "Nimble Browser (Main)".to_string());
     }
-    let cmd = fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
-        .unwrap_or_default();
+    // A bwrap command line also contains the renderer it wraps.
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+    let cmd = exe.file_name().unwrap_or_default().to_string_lossy();
     if cmd.contains("WebKitNetworkProcess") {
         ("network".to_string(), "Network Process".to_string())
     } else if cmd.contains("WebKitGPUProcess") {
@@ -233,7 +240,7 @@ pub fn collect_process_entries(
             }
             _ => 0.0,
         };
-        let memory_bytes = read_proc_rss_bytes(pid);
+        let memory_bytes = read_proc_memory_bytes(pid);
         let (role, label) = read_proc_role(pid, main_pid);
         total_memory = total_memory.saturating_add(memory_bytes);
         total_cpu += cpu_percent;
@@ -345,6 +352,17 @@ pub fn collect_process_entries(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proportional_memory_excludes_swap_and_component_fields() {
+        let raw = "Rss: 9216 kB\nPss_Anon: 128 kB\nSwapPss: 99 kB\nPss:  512 kB\n";
+        assert_eq!(proc_kib_bytes(raw, "Pss:"), Some(512 * 1024));
+        assert_eq!(proc_kib_bytes("Pss: 0 kB", "Pss:"), Some(0));
+        assert_eq!(proc_kib_bytes("SwapPss: 9 kB", "Pss:"), None);
+        assert_eq!(proc_kib_bytes("Pss: -1 kB", "Pss:"), None);
+        assert_eq!(proc_kib_bytes("VmRSS: 12 kB", "VmRSS:"), Some(12288));
+    }
+
     #[test]
     fn collects_current_process_memory_and_cpu() {
         let mut sampler = CpuSampler::default();
@@ -354,6 +372,7 @@ mod tests {
         assert_eq!(procs[0].role, "browser");
         assert!(procs[0].threads >= 1);
         assert!(total_mem > 0);
+        assert_eq!(total_mem, procs.iter().map(|p| p.memory_bytes).sum::<u64>());
         assert!(read_system_total_memory_bytes() > 0);
         assert!(available_cpu_cores() >= 1);
     }

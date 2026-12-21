@@ -235,8 +235,8 @@ impl HistoryStore {
         before.saturating_sub(self.entries.len())
     }
 
-    pub fn entries(&self) -> Vec<HistoryEntry> {
-        self.entries.clone()
+    pub fn entries(&self) -> &[HistoryEntry] {
+        &self.entries
     }
 }
 

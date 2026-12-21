@@ -245,6 +245,7 @@ export function createPowerControls(options: PowerControlsOptions) {
   type TmProcFilter = "all" | "web" | "browser" | "gpu" | "network" | "other";
 
   let taskManagerTimer = 0;
+  let tmRequest = 0;
   let tmPaused = false;
   let tmActiveView: TmView = "overview";
   let tmTabFilter: TmTabFilter = "all";
@@ -1319,6 +1320,9 @@ export function createPowerControls(options: PowerControlsOptions) {
         ? (snap.totalMemoryBytes / snap.systemMemoryBytes) * 100
         : 0;
     tmKpiRamValue.textContent = formatBytes(snap.totalMemoryBytes);
+    if (currentOs() === "linux") {
+      tmKpiRamValue.title = "Includes browser and network processes. Shared RAM is divided proportionally (PSS) when available. Tab previews cover page processes only.";
+    }
     tmKpiRamPct.textContent = snap.systemMemoryBytes > 0 ? `${ramPct.toFixed(1)}% of RAM` : "Resident";
     tmKpiRamSub.textContent =
       snap.systemMemoryBytes > 0
@@ -1350,6 +1354,18 @@ export function createPowerControls(options: PowerControlsOptions) {
     tmKpiProcsSub.textContent = `${webCount} Web · ${gpuCount} GPU · ${netCount} Net`;
     tmKpiProcsFill.style.width = `${Math.min(100, Math.max(12, snap.processes.length * 6))}%`;
 
+    // The selector re-renders from the latest sample on every view change.
+    // Only build the active panel, including while searching or sorting.
+    if (tmActiveView === "overview") {
+      renderTaskOverview(snap, cores);
+    } else {
+      const query = tmSearchInput.value.trim().toLowerCase();
+      if (tmActiveView === "tabs") renderTaskTabs(snap, query);
+      else renderTaskProcesses(snap, query, cores);
+    }
+  }
+
+  function renderTaskOverview(snap: TaskManagerSnapshot, cores: number): void {
     // Live SVG Charts (Overview)
     const ramMbSamples = tmRamHistory.map((bytes) => bytes / (1024 * 1024));
     tmChartRamReadout.textContent = formatBytes(snap.totalMemoryBytes);
@@ -1451,9 +1467,9 @@ export function createPowerControls(options: PowerControlsOptions) {
     tmOverviewTabs.replaceChildren(
       ...priorityTabs.map((t) => buildTaskManagerTabRow(t, true)),
     );
+  }
 
-    // Full Tabs View
-    const query = tmSearchInput.value.trim().toLowerCase();
+  function renderTaskTabs(snap: TaskManagerSnapshot, query: string): void {
     const filteredTabs = snap.tabs.filter((t) => {
       if (tmTabFilter === "awake" && t.isSleeping) return false;
       if (tmTabFilter === "sleeping" && !t.isSleeping) return false;
@@ -1479,8 +1495,9 @@ export function createPowerControls(options: PowerControlsOptions) {
     });
     taskManagerTabs.replaceChildren(...filteredTabs.map((t) => buildTaskManagerTabRow(t, false)));
     tmTabsEmpty.hidden = filteredTabs.length > 0;
+  }
 
-    // Full Processes View
+  function renderTaskProcesses(snap: TaskManagerSnapshot, query: string, cores: number): void {
     const filteredProcs = snap.processes.filter((p) => {
       const g = normalizeProcRoleGroup(p.role);
       if (tmProcFilter !== "all" && g !== tmProcFilter) return false;
@@ -1523,8 +1540,10 @@ export function createPowerControls(options: PowerControlsOptions) {
   async function refreshTaskManager(force = false): Promise<void> {
     if (!taskManagerDialog.open) return;
     if (tmPaused && !force) return;
+    const request = ++tmRequest;
     try {
       const snap = await invoke<TaskManagerSnapshot>("get_task_manager_snapshot");
+      if (request !== tmRequest || !taskManagerDialog.open) return;
       tmLatestSnap = snap;
       tmRamHistory.push(snap.totalMemoryBytes);
       if (tmRamHistory.length > TM_HISTORY_LIMIT) tmRamHistory.shift();
@@ -1533,7 +1552,7 @@ export function createPowerControls(options: PowerControlsOptions) {
       if (snap.totalCpuPercent > tmPeakCpu) tmPeakCpu = snap.totalCpuPercent;
       renderTaskManagerSnapshot(snap);
     } catch (err) {
-      taskManagerSummary.textContent = String(err);
+      if (request === tmRequest && taskManagerDialog.open) taskManagerSummary.textContent = String(err);
     }
   }
 
@@ -2020,7 +2039,14 @@ export function createPowerControls(options: PowerControlsOptions) {
     if (isBackdropClick(taskManagerDialog, event)) taskManagerDialog.close();
   });
   taskManagerDialog.addEventListener("close", () => {
+    if (taskManagerDialog.open) return;
     window.clearInterval(taskManagerTimer);
+    ++tmRequest;
+    tmLatestSnap = null;
+    tmOverviewTabs.replaceChildren();
+    tmOverviewProcs.replaceChildren();
+    taskManagerTabs.replaceChildren();
+    taskManagerProcs.replaceChildren();
     options.alignBackdrop();
     options.syncInput(true);
     if (options.state()?.activePage.kind === "web") options.restoreContentFocus();

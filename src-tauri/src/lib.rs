@@ -843,7 +843,6 @@ struct BrowserState {
     bettermarks: BetterMarksStore,
     shortcut_recording: bool,
     restart_in_progress: bool,
-    cpu_sampler: CpuSampler,
     windows: HashMap<String, ShellInner>,
 }
 
@@ -1008,6 +1007,7 @@ struct ShellState {
     persist_session: bool,
     effective_browser_layout: BrowserLayout,
     wallpaper_count: usize,
+    cpu_sampler: Mutex<CpuSampler>,
     browser: Mutex<BrowserState>,
 }
 
@@ -4755,7 +4755,6 @@ fn recompute_layout_and_visibility(
     inner.snapshot.closed_tabs = inner
         .closed_tabs
         .recent()
-        .into_iter()
         .take(15)
         .map(|entry| ClosedTabSummary {
             title: entry.tab.title.clone(),
@@ -4773,7 +4772,7 @@ fn recompute_layout_and_visibility(
         inner.snapshot.workspaces = workspace_store.summaries();
         inner.snapshot.active_workspace_id = workspace_store.active_workspace_id.clone();
         if matches!(inner.snapshot.active_page, ShellPage::History) {
-            inner.snapshot.history = history.entries();
+            inner.snapshot.history = history.entries().to_vec();
         } else {
             inner.snapshot.history.clear();
         }
@@ -5572,9 +5571,9 @@ fn web_process_memory_pressure_budget(total_ram_mib: u64) -> (u32, f64, f64, f64
     } else if total_ram_mib >= 10 * 1024 {
         (768, 0.50, 0.80, 10.0)
     } else {
-        // Start reclaiming decoded resources at 224 MiB on small machines.
-        // Keep the existing poll interval and never kill a renderer for this.
-        (448, 0.50, 0.80, 8.0)
+        // On small machines ask WebKit to release noncritical caches at 128 MiB
+        // per renderer. Leave strict reclamation and polling unchanged.
+        (448, 128.0 / 448.0, 0.80, 8.0)
     }
 }
 
@@ -11402,15 +11401,26 @@ fn attach_webkit_content_signals_on_view(
                 }
             });
 
+            // Visible tabs are captured on switch or on demand. Avoid a second
+            // full-viewport snapshot 650 ms after every load, especially while
+            // scrolling. A background load still needs an initial preview.
             if event == LoadEvent::Finished
+                && !view.is_mapped()
                 && loaded_without_error
                 && (uri.starts_with("http://") || uri.starts_with("https://"))
             {
-                let view_thumb = view.clone();
+                use glib::object::ObjectExt;
+                let view_thumb = view.downgrade();
                 let uri_thumb = uri.clone();
                 let app_thumb = app_h.clone();
                 let win_thumb = w.clone();
                 glib::timeout_add_local_once(Duration::from_millis(650), move || {
+                    let Some(view_thumb) = view_thumb.upgrade() else {
+                        return;
+                    };
+                    if view_thumb.is_mapped() || view_thumb.is_loading() {
+                        return;
+                    }
                     let still_open = {
                         let state = app_thumb.state::<ShellState>();
                         let browser = state.browser.lock().expect("shell state lock poisoned");
@@ -11423,7 +11433,7 @@ fn attach_webkit_content_signals_on_view(
                                     .any(|tab| tab.id == id && !tab.is_unloaded)
                         })
                     };
-                    if !still_open || view_thumb.is_loading() {
+                    if !still_open {
                         return;
                     }
                     let current = view_thumb.uri().map(|u| u.to_string()).unwrap_or_default();
@@ -18268,7 +18278,7 @@ fn query_address_suggestions(
 
     let empty_quick_sites = QuickSiteStore::default();
     let (history_entries, quick_sites, pinned_projects) = if inner.snapshot.private_mode {
-        (Vec::new(), &empty_quick_sites, Vec::new())
+        (&[][..], &empty_quick_sites, Vec::new())
     } else {
         (
             browser.history.entries(),
@@ -18285,7 +18295,7 @@ fn query_address_suggestions(
         inner.snapshot.preferences.search_provider,
         &state.home_url,
         &open_tabs,
-        &history_entries,
+        history_entries,
         quick_sites,
         &pinned_projects,
     ))
@@ -19508,33 +19518,6 @@ fn effective_window_appearance(appearance: AppearanceMode, private_mode: bool) -
     }
 }
 
-#[cfg(target_os = "linux")]
-fn set_browser_opacity(window: tauri::Window, percent: u32) {
-    let app = window.app_handle().clone();
-    run_on_gtk_main_now(&app, move || {
-        if let Ok(native) = window.gtk_window() {
-            let alpha = f64::from(preferences::normalize_browser_opacity(percent)) / 100.0;
-            gtk::prelude::WidgetExt::set_opacity(&native, alpha);
-        }
-    });
-}
-
-// Preview just the requesting window. Only a committed change writes the profile.
-#[tauri::command]
-fn preview_browser_opacity(
-    percent: u32,
-    webview: Webview,
-    state: State<'_, ShellState>,
-) -> Result<(), String> {
-    let win = trusted_caller_window(&webview, &state)?;
-    state.require_regular(&win)?;
-    #[cfg(target_os = "linux")]
-    set_browser_opacity(webview.window(), percent);
-    #[cfg(not(target_os = "linux"))]
-    let _ = percent;
-    Ok(())
-}
-
 fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
     let state = app.state::<ShellState>();
     let window_appearances: Vec<(String, AppearanceMode)> = {
@@ -19563,18 +19546,12 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
     }
     #[cfg(target_os = "linux")]
     {
-        let (prefer_dark, opacity) = {
-            let browser = state.browser.lock().expect("shell state lock poisoned");
-            let prefs = &browser.preferences;
-            (
-                prefs.prefer_dark_sites,
-                if prefs.translucent_browser {
-                    prefs.browser_opacity
-                } else {
-                    100
-                },
-            )
-        };
+        let prefer_dark = state
+            .browser
+            .lock()
+            .expect("shell state lock poisoned")
+            .preferences
+            .prefer_dark_sites;
         // WebKitGTK follows GTK's application-wide theme for CSS and matchMedia.
         // Passing None restores the desktop preference for all content views.
         if let Some(window) = window_appearances
@@ -19582,11 +19559,6 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
             .find_map(|(label, _)| app.get_window(label))
         {
             let _ = window.set_theme(prefer_dark.then_some(tauri::Theme::Dark));
-        }
-        for (label, _) in &window_appearances {
-            if let Some(window) = app.get_window(label) {
-                set_browser_opacity(window, opacity);
-            }
         }
         let menu_css = context_menu_css_for_appearance(appearance);
         run_on_gtk_main_now(app, move || {
@@ -20022,10 +19994,14 @@ async fn get_task_manager_snapshot(
     let _win = trusted_caller_window_from_app(&webview, &app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ShellState>();
-        let (processes, total_memory_bytes, total_cpu_percent, raw_tabs) = {
-            let mut browser = state.browser.lock().expect("shell state lock poisoned");
-            let (processes, total_mem, total_cpu) =
-                collect_process_entries(&mut browser.cpu_sampler);
+        // Walking process mappings can take milliseconds on a large session.
+        // Never hold the lock used by input, navigation and tab switching during I/O.
+        let (processes, total_memory_bytes, total_cpu_percent) = {
+            let mut sampler = state.cpu_sampler.lock().expect("CPU sampler lock poisoned");
+            collect_process_entries(&mut sampler)
+        };
+        let raw_tabs = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
             let mut raw_tabs = Vec::new();
             for (win_label, inner) in &browser.windows {
                 for tab in &inner.snapshot.tabs {
@@ -20046,7 +20022,7 @@ async fn get_task_manager_snapshot(
                     });
                 }
             }
-            (processes, total_mem, total_cpu, raw_tabs)
+            raw_tabs
         };
 
         #[cfg(target_os = "linux")]
@@ -20189,15 +20165,10 @@ async fn get_tab_hover_preview(
             });
         }
 
-        let fresh_thumb = if want_thumbnail {
-            tab_preview::get_fresh_cached_thumbnail(tab_id, &url)
+        let (fresh_thumb, fallback_thumb) = if want_thumbnail {
+            tab_preview::cached_thumbnail_pair(tab_id, &url)
         } else {
-            None
-        };
-        let fallback_thumb = if want_thumbnail && fresh_thumb.is_none() {
-            tab_preview::get_cached_thumbnail(tab_id, &url).map(|c| c.data_url)
-        } else {
-            None
+            (None, None)
         };
 
         #[cfg(target_os = "linux")]
@@ -23757,16 +23728,16 @@ async fn ext_bettermarks_get_favicon(
             }
         }
         for entry in browser.history.entries() {
-            if let Some(icon) = entry.favicon_data_url
+            if let Some(ref icon) = entry.favicon_data_url
                 && let Ok(parsed) = Url::parse(&entry.url)
                 && parsed
                     .host_str()
                     .is_some_and(|h| h.eq_ignore_ascii_case(&normalized))
             {
                 if !is_private {
-                    browser.bettermarks.store_cached_favicon(&normalized, &icon);
+                    browser.bettermarks.store_cached_favicon(&normalized, icon);
                 }
-                return Ok(Some(icon));
+                return Ok(Some(icon.clone()));
             }
         }
     }
@@ -24243,7 +24214,6 @@ pub fn run() {
             let content_filters_dir = profile_dir.join("content-filters");
             let wallpapers_dir = app_data_dir.join("wallpapers");
             let loaded_downloads = DownloadStore::load_from_path(&downloads_path);
-            let initial_downloads = loaded_downloads.items();
             let initial_has_active = loaded_downloads.has_active();
             let initial_agg_progress = loaded_downloads.aggregate_progress();
 
@@ -24257,12 +24227,9 @@ pub fn run() {
             let loaded_shields = ShieldsStore::load_from_path(&shields_path);
             let loaded_site_permissions =
                 SitePermissionsStore::load_from_path(&site_permissions_path);
-            let initial_site_permissions = loaded_site_permissions.entries();
             let initial_workspaces = loaded_workspace_store.summaries();
             let initial_active_workspace_id = loaded_workspace_store.active_workspace_id.clone();
-            let initial_quick_sites = loaded_quick_sites.top_sites();
             let initial_pinned_projects = loaded_pinned_projects.list();
-            let initial_history = loaded_history.entries();
             let initial_preferences = loaded_preferences.clone();
 
             let startup = parse_startup_args(env::args().skip(1));
@@ -24602,6 +24569,23 @@ pub fn run() {
             );
             let initial_wallpaper = initial_wallpaper_state.snapshot(&loaded_wallpapers);
 
+            // Match recompute_window_in_browser. Keep large panel payloads out
+            // of the initial IPC snapshot unless the restored page needs them.
+            let initial_history = if matches!(initial_page, ShellPage::History) {
+                loaded_history.entries().to_vec()
+            } else {
+                Vec::new()
+            };
+            let initial_downloads = if matches!(initial_page, ShellPage::Downloads) {
+                loaded_downloads.items()
+            } else {
+                Vec::new()
+            };
+            let initial_site_permissions = if matches!(initial_page, ShellPage::Settings) {
+                loaded_site_permissions.entries()
+            } else {
+                Vec::new()
+            };
             let initial_tab_count = initial_tabs.len();
             let initial_topbar = compute_topbar_rect_for_layout(
                 initial_viewport.width,
@@ -24648,7 +24632,7 @@ pub fn run() {
                         closed_tabs: Vec::new(),
                         workspaces: initial_workspaces,
                         active_workspace_id: initial_active_workspace_id,
-                        quick_sites: initial_quick_sites,
+                        quick_sites: Vec::new(),
                         pinned_projects: initial_pinned_projects,
                         active_overlay: None,
                         sidebar_open: false,
@@ -24740,6 +24724,7 @@ pub fn run() {
                 persist_session,
                 effective_browser_layout,
                 wallpaper_count,
+                cpu_sampler: Mutex::default(),
                 browser: Mutex::new(BrowserState {
                     private_session: None,
                     next_tab_id: initial_next_tab_id,
@@ -24757,7 +24742,6 @@ pub fn run() {
                     bettermarks: loaded_bettermarks,
                     shortcut_recording: false,
                     restart_in_progress: false,
-                    cpu_sampler: CpuSampler::default(),
                     windows: windows_map,
                 }),
             });
@@ -24980,7 +24964,6 @@ pub fn run() {
             remove_history_entry,
             clear_history,
             set_page_zoom,
-            preview_browser_opacity,
             update_preferences,
             save_browser_layout_and_restart,
             inspect_active_page,
@@ -25738,7 +25721,6 @@ mod tests {
             ),
             shortcut_recording: false,
             restart_in_progress: false,
-            cpu_sampler: CpuSampler::default(),
             windows: HashMap::new(),
         };
         browser
@@ -25803,7 +25785,6 @@ mod tests {
             ),
             shortcut_recording: false,
             restart_in_progress: false,
-            cpu_sampler: CpuSampler::default(),
             windows: [
                 (MAIN_WINDOW_LABEL.to_string(), regular),
                 ("window-2".to_string(), private_tab),
@@ -27341,6 +27322,7 @@ mod tests {
 
         let (lim8, cons8, strict8, poll8) = web_process_memory_pressure_budget(8 * 1024);
         assert_eq!(lim8, 448);
+        assert_eq!(f64::from(lim8) * cons8, 128.0);
         assert!(cons8 > 0.0 && cons8 < strict8 && strict8 < 1.0);
         assert!(poll8 > 0.0 && poll8 <= 10.0);
 
