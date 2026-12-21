@@ -7121,7 +7121,7 @@ fn sync_webview_webrtc_for_url(
 /// `navigator.platform` (`Linux x86_64`), WebGL signature, and absence of `Sec-CH-UA` headers
 /// so CAPTCHA / anti-bot challenges (Cloudflare Turnstile, reCAPTCHA, hCaptcha, etc.), YouTube,
 /// and sign-in providers verify cleanly without reload loops. Targeted overrides apply `MACOS_SAFARI_USER_AGENT`
-/// for WebRTC meeting platforms and `LINUX_CHROME_USER_AGENT` only for MSE/WebM media apps
+/// for WebRTC meeting platforms and Outlook Web, and `LINUX_CHROME_USER_AGENT` for MSE/WebM apps
 /// (Facebook, Messenger, Telegram Web, Vimeo) that reject `Safari on Linux`.
 #[cfg(target_os = "linux")]
 fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
@@ -7136,7 +7136,18 @@ fn linux_user_agent_for_url(raw_url: &str) -> &'static str {
     };
     let host_lower = host.to_ascii_lowercase();
 
-    if is_meeting_platform_host(&host_lower) {
+    // Exchange can route Safari on Linux to the retired basic OWA client
+    // (OwaBasicUnsupportedException). Keep this separate from the WebRTC allowlist.
+    let outlook_web = matches!(
+        host_lower.as_str(),
+        "outlook.cloud.microsoft"
+            | "outlook.office.com"
+            | "outlook.office365.com"
+            | "outlook.live.com"
+            | "outlook.com"
+            | "www.outlook.com"
+    );
+    if outlook_web || is_meeting_platform_host(&host_lower) {
         return MACOS_SAFARI_USER_AGENT;
     }
 
@@ -11962,46 +11973,21 @@ fn attach_webkit_content_signals_on_view(
     }
 
     {
-        use webkit2gtk::{URIRequestExt, WebResourceExt};
         let app_h = app_handle.clone();
         let w = win_label.clone();
-        wv.connect_resource_load_started(move |view, resource, request| {
-            let Some(req_uri) = request.uri().map(|u| u.to_string()) else {
-                return;
+        shields::linux::observe_failed_subresources(wv, move |top_uri, req_uri| {
+            let state = app_h.state::<ShellState>();
+            let cfg = {
+                let host = host_from_url(top_uri);
+                let browser = state.browser.lock().expect("shell state lock poisoned");
+                browser.shields.effective_for_host(host.as_deref())
             };
-            if !(req_uri.starts_with("https://") || req_uri.starts_with("http://")) {
-                return;
-            }
-            // Fast-path: only attach a GObject `failed` signal handler when the URL can
-            // actually match a Shields block rule. Avoids hundreds of allocations/closures
-            // per page load on heavy apps like Figma and trythocci.app.
-            if shields::linux::match_blocked_resource(&req_uri, shields::BlockingLevel::Strict)
-                .is_none()
+            if cfg.enabled
+                && cfg.level != shields::BlockingLevel::Off
+                && let Some(domain) = shields::linux::match_blocked_resource(req_uri, cfg.level)
             {
-                return;
+                record_tab_shields_block(&app_h, &w, id, &domain);
             }
-            let top_uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
-            if req_uri == top_uri {
-                return;
-            }
-            let app_r = app_h.clone();
-            let win_r = w.clone();
-            resource.connect_failed(move |_res, _err| {
-                let state = app_r.state::<ShellState>();
-                let level = {
-                    let host = host_from_url(&top_uri);
-                    let browser = state.browser.lock().expect("shell state lock poisoned");
-                    let cfg = browser.shields.effective_for_host(host.as_deref());
-                    if cfg.enabled {
-                        cfg.level
-                    } else {
-                        shields::BlockingLevel::Off
-                    }
-                };
-                if let Some(domain) = shields::linux::match_blocked_resource(&req_uri, level) {
-                    record_tab_shields_block(&app_r, &win_r, id, &domain);
-                }
-            });
         });
     }
 
@@ -28012,6 +27998,33 @@ mod tests {
         }))
         .expect("send job to test gtk thread");
         done_rx.recv().expect("receive result from test gtk thread")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn outlook_uses_desktop_webkit_without_changing_sign_in_or_webrtc_policy() {
+        for url in [
+            "https://outlook.cloud.microsoft/mail/?bO=1",
+            "https://outlook.office.com/mail/",
+            "https://outlook.office365.com/owa/",
+            "https://outlook.live.com/calendar/",
+            "https://outlook.com/",
+            "https://www.outlook.com/",
+        ] {
+            assert_eq!(linux_user_agent_for_url(url), MACOS_SAFARI_USER_AGENT);
+            assert!(!is_embedded_helper_iframe_url(url));
+            assert!(!should_enable_linux_webrtc_for_url(url, false));
+        }
+        for url in [
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            "https://login.live.com/",
+            "https://outlook.cloud.microsoft.example.com/mail/",
+            "https://example.com/?next=https://outlook.office.com/mail/",
+            "https://notoutlook.office.com/",
+            "https://www.office.com/",
+        ] {
+            assert_eq!(linux_user_agent_for_url(url), LINUX_SAFARI_USER_AGENT);
+        }
     }
 
     #[cfg(target_os = "linux")]

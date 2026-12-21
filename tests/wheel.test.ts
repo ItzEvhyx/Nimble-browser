@@ -77,6 +77,27 @@ test("wheel motion is bounded across missed frames and ends without idle work", 
   }
 });
 
+test("sustained slow frames finish claimed notches and leave the rest of the burst native", () => {
+  const h = harness();
+  assert.ok(h.wheel(80));
+  h.tick(125);
+  assert.ok(h.wheel(120));
+  h.tick(125);
+  assert.equal(h.env.scrollY, 200);
+  assert.ok(h.idle());
+  for (let i = 0; i < 4; i++) {
+    h.tick(200);
+    assert.equal(h.wheel(-80), false);
+    assert.ok(h.idle());
+    assert.equal(h.env.scrollY, 200);
+  }
+  h.tick(600);
+  assert.ok(h.wheel(-80));
+  h.tick(16, 15);
+  assert.equal(h.env.scrollY, 120);
+  assert.ok(h.idle());
+});
+
 test("rolling notches add together and reversing cancels the remaining distance", () => {
   const h = harness();
   for (let i = 0; i < 4; i++) { h.wheel(); h.tick(16, 4); }

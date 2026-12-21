@@ -3517,6 +3517,29 @@ pub mod linux {
         let _ = update_rules_in_engine(store_dir, lists_dir, enabled_lists, custom_rules);
     }
 
+    /// Native content filters enforce blocking. Only failed subresources need
+    /// attribution for the counter. Running the Rust matcher at load start
+    /// stalls GTK during bursts of successful image, script and media requests.
+    pub fn observe_failed_subresources(
+        view: &webkit2gtk::WebView,
+        on_failure: impl Fn(&str, &str) + 'static,
+    ) {
+        use webkit2gtk::{WebResourceExt, WebViewExt};
+
+        let on_failure = Rc::new(on_failure);
+        view.connect_resource_load_started(move |view, resource, _| {
+            // Keep the initiating document even if the tab navigates before failure.
+            let Some(top_uri) = view.uri() else { return };
+            let on_failure = Rc::clone(&on_failure);
+            resource.connect_failed(move |res, _| {
+                let Some(uri) = res.uri() else { return };
+                if uri != top_uri && (uri.starts_with("https://") || uri.starts_with("http://")) {
+                    on_failure(&top_uri, &uri);
+                }
+            });
+        });
+    }
+
     pub fn match_blocked_resource(resource_url: &str, level: BlockingLevel) -> Option<String> {
         ENGINE.with(|slot| {
             if let Some(engine) = slot.borrow().as_ref() {

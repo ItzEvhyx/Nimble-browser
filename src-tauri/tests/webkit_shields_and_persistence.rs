@@ -282,6 +282,10 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("/");
+            if path == "/broken.js" {
+                // Close without a response to trigger WebResource::failed.
+                continue;
+            }
             if path.starts_with("/pagead/") {
                 ad_hits_server.fetch_add(1, Ordering::SeqCst);
                 let body = "window.__adLoaded = true;";
@@ -293,7 +297,7 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
                 );
             } else {
                 page_hits_server.fetch_add(1, Ordering::SeqCst);
-                let body = "<!doctype html><html><body><h1>Shields Test</h1><script src=\"/pagead/ad.js\"></script></body></html>";
+                let body = "<!doctype html><html><body><h1>Shields Test</h1><script src=\"/broken.js\"></script><script src=\"/pagead/ad.js\"></script></body></html>";
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -316,6 +320,14 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
         .web_context(&ctx)
         .user_content_manager(&ucm)
         .build();
+
+    let failures = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = failures.clone();
+    nimble_lib::shields::linux::observe_failed_subresources(&view, move |top, resource| {
+        observed
+            .borrow_mut()
+            .push((top.to_owned(), resource.to_owned()));
+    });
 
     let finished = Arc::new(AtomicUsize::new(0));
     let finished_cb = Arc::clone(&finished);
@@ -363,6 +375,7 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
     assert_eq!(view.title().as_deref(), Some("responsive:1"));
     let before_unblocked = finished.load(Ordering::SeqCst);
 
+    failures.borrow_mut().clear();
     // Load 2: Shields DOWN -> `/pagead/ad.js` MUST be allowed through (>= 1 hit).
     engine.apply_to_manager(
         &ucm,
@@ -384,6 +397,20 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
     assert!(
         ad_hits.load(Ordering::SeqCst) >= 1,
         "Shields DOWN must allow /pagead/ad.js to load"
+    );
+
+    let failures = failures.borrow();
+    assert!(
+        failures.iter().any(|(top, url)| {
+            top.ends_with("/index.html?unblocked=1") && url.ends_with("/broken.js")
+        }),
+        "a failed subresource must reach the attribution callback: {failures:?}"
+    );
+    assert!(
+        !failures
+            .iter()
+            .any(|(_, url)| url.ends_with("/pagead/ad.js")),
+        "successful scripts must bypass the Rust matcher: {failures:?}"
     );
 
     // -------------------------------------------------------------------------

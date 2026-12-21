@@ -6,11 +6,14 @@
   const steps = [];
   let frame = 0;
   let expectedY;
+  let missedFrame = false;
+  let nativeUntil = 0;
 
   function cancel() {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
     steps.length = 0;
+    missedFrame = false;
   }
 
   function animate(now) {
@@ -18,6 +21,18 @@
     if (document.hidden || reduced.matches) return cancel();
     const y = scrollY;
     if (Math.abs(y - expectedY) > 1) return cancel();
+    // A single late frame is common during loading. At sustained <20 fps,
+    // capping every frame to 24 ms queues seconds of wheel motion behind
+    // the pointer. Finish claimed notches and let WebKit handle this burst.
+    const late = now - steps[0].last > 50;
+    if (late && missedFrame) {
+      const remaining = steps.reduce((sum, step) => sum + step.distance - step.sent, 0);
+      nativeUntil = performance.now() + 500;
+      cancel();
+      if (remaining) scrollBy({ top: remaining, behavior: 'instant' });
+      return;
+    }
+    missedFrame = late;
     let pixels = 0;
     for (const step of steps) {
       // Bound the displacement after a missed frame. A busy page must still
@@ -36,6 +51,7 @@
     expectedY = y + pixels;
     if (pixels) scrollBy({ top: pixels, behavior: 'instant' });
     if (steps.length) frame = requestAnimationFrame(animate);
+    else missedFrame = false;
   }
 
   function documentOwnsWheel(event, root) {
@@ -59,6 +75,11 @@
         event.deltaMode !== 0 || event.deltaX || Math.abs(distance) < 80 ||
         distance % 40 !== 0 || Math.abs(event.deltaY - distance) > 0.001 ||
         reduced.matches || document.hidden) return cancel();
+    const now = performance.now();
+    if (now < nativeUntil) {
+      nativeUntil = now + 500;
+      return;
+    }
     const root = document.scrollingElement;
     if (!root) return cancel();
     const style = getComputedStyle(root);
@@ -69,7 +90,7 @@
     if (steps.length && steps[0].distance * distance < 0) cancel();
     // The first rAF timestamp can predate this handler. Give that first
     // frame a small visible response even when its measured delta is zero.
-    steps.push({ distance, last: performance.now(), elapsed: 9, sent: 0 });
+    steps.push({ distance, last: now, elapsed: 9, sent: 0 });
     if (!frame) {
       expectedY = scrollY;
       frame = requestAnimationFrame(animate);
