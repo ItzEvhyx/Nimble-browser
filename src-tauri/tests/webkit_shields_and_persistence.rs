@@ -333,6 +333,30 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
         "Shields UP must block /pagead/ad.js before hitting the network"
     );
 
+    // A skip button can change the player class while the ad is still
+    // showing. Bound the fixture itself so a regression cannot hang CI.
+    view.load_html(
+        r#"<!doctype html><div class="html5-video-player ad-showing">
+          <button class="ytp-skip-ad-button">Skip</button></div>
+          <script>
+          const player = document.querySelector('div');
+          let clicks = 0;
+          document.querySelector('button').onclick = () => {
+            if (++clicks < 500) player.classList.toggle('waiting');
+          };
+          setTimeout(() => {
+            player.classList.remove('ad-showing');
+            document.title = 'responsive:' + clicks;
+          }, 400);
+          </script>"#,
+        Some("https://www.youtube.com/results?search_query=login+ui"),
+    );
+    assert!(pump_until(Duration::from_secs(6), || view
+        .title()
+        .is_some_and(|title| title.starts_with("responsive:"))));
+    assert_eq!(view.title().as_deref(), Some("responsive:1"));
+    let before_unblocked = finished.load(Ordering::SeqCst);
+
     // Load 2: Shields DOWN -> `/pagead/ad.js` MUST be allowed through (>= 1 hit).
     engine.apply_to_manager(
         &ucm,
@@ -347,7 +371,7 @@ fn verifies_webkit_shields_content_blocking_and_persistent_session_storage() {
     view.load_uri(&format!("http://127.0.0.1:{port}/index.html?unblocked=1"));
     assert!(
         pump_until(Duration::from_secs(6), || finished.load(Ordering::SeqCst)
-            >= 2),
+            > before_unblocked),
         "page load 2 timed out"
     );
     assert!(

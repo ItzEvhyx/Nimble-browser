@@ -1537,7 +1537,8 @@ pub fn build_cosmetic_style_js(level: BlockingLevel) -> String {
 /// first-party ad pruning on YouTube & Pinterest (used on Windows WebView2). Only injected
 /// when Shields are UP, and explicitly skips CAPTCHA/challenge origins and subframes so
 /// verification widgets never observe tampered prototypes or synthetic clicks.
-pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
+pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = concat!(
+    r#"(function() {
   const isTopFrame = (function() {
     try { return window === window.top; } catch (_) { return false; }
   })();
@@ -1875,88 +1876,9 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
     // Fallback: observe ONLY `.html5-video-player`'s own `class` attribute (never `document.body`
     // with `subtree: true`) so an active ad is cleanly muted + skipped without spamming DOM/MSE
     // or breaking content playback after the ad finishes.
-    let adActive = false;
-    let savedMuted = false;
-    let lastHandledAdSig = '';
-    let observedPlayer = null;
-    let attachRetries = 0;
-
-    const handlePlayerClass = () => {
-      const player = observedPlayer && observedPlayer.isConnected
-        ? observedPlayer
-        : document.querySelector('.html5-video-player');
-      if (!player) return;
-      const video = player.querySelector('video');
-      const showingAd = player.classList.contains('ad-showing');
-
-      if (!showingAd) {
-        if (adActive) {
-          adActive = false;
-          lastHandledAdSig = '';
-          if (video) {
-            try { video.muted = savedMuted; } catch (_) {}
-          }
-        }
-        return;
-      }
-
-      if (!adActive) {
-        adActive = true;
-        savedMuted = video ? Boolean(video.muted) : false;
-        reportBlock('youtube.com');
-      }
-
-      const skip = player.querySelector(
-        '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern'
-      );
-      if (skip && skip.offsetParent !== null) {
-        try { skip.click(); } catch (_) {}
-      }
-
-      if (video) {
-        try { video.muted = true; } catch (_) {}
-        if (
-          Number.isFinite(video.duration) &&
-          video.duration > 0.25 &&
-          video.readyState >= 2
-        ) {
-          const adSig = `${video.currentSrc || ''}|${video.duration.toFixed(2)}`;
-          if (adSig !== lastHandledAdSig && video.currentTime < video.duration - 0.25) {
-            lastHandledAdSig = adSig;
-            try { video.currentTime = Math.max(0, video.duration - 0.05); } catch (_) {}
-          }
-        }
-      }
-    };
-
-    const playerObserver = new MutationObserver(handlePlayerClass);
-    const attachPlayerObserver = () => {
-      const player = document.querySelector('.html5-video-player');
-      if (!player) {
-        if (attachRetries < 25) {
-          attachRetries += 1;
-          window.setTimeout(attachPlayerObserver, 400);
-        }
-        return;
-      }
-      attachRetries = 0;
-      if (observedPlayer !== player) {
-        playerObserver.disconnect();
-        observedPlayer = player;
-        playerObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
-      }
-      handlePlayerClass();
-    };
-
-    window.addEventListener('yt-navigate-finish', () => {
-      attachRetries = 0;
-      attachPlayerObserver();
-    });
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', attachPlayerObserver, { once: true });
-    } else {
-      attachPlayerObserver();
-    }
+"#,
+    include_str!("youtubePlayer.js"),
+    r#"
   }
 
   if (isPinterest) {
@@ -1998,7 +1920,8 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
       startObserver();
     }
   }
-})();"#;
+})();"#
+);
 
 /// Isolated-world Linux WebKitGTK Shields scriptlet (`NIMBLE_INTERNAL_WORLD`).
 ///
@@ -2009,7 +1932,8 @@ pub const COSMETIC_AND_VIDEO_ADBLOCK_JS: &str = r#"(function() {
 /// Native WebKit Content Blocker + `WebView::create` / `decide-policy` handle network and
 /// popunder blocking at the browser layer.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub const LINUX_SHIELDS_ISOLATED_JS: &str = r#"(function() {
+pub const LINUX_SHIELDS_ISOLATED_JS: &str = concat!(
+    r#"(function() {
   if (window.__nimbleShieldsIsolatedInstalled) return;
   window.__nimbleShieldsIsolatedInstalled = true;
 
@@ -2172,88 +2096,9 @@ pub const LINUX_SHIELDS_ISOLATED_JS: &str = r#"(function() {
       reportBlock('youtube.com');
     });
 
-    let adActive = false;
-    let savedMuted = false;
-    let lastHandledAdSig = '';
-    let observedPlayer = null;
-    let attachRetries = 0;
-
-    const handlePlayerClass = () => {
-      const player = observedPlayer && observedPlayer.isConnected
-        ? observedPlayer
-        : document.querySelector('.html5-video-player');
-      if (!player) return;
-      const video = player.querySelector('video');
-      const showingAd = player.classList.contains('ad-showing');
-
-      if (!showingAd) {
-        if (adActive) {
-          adActive = false;
-          lastHandledAdSig = '';
-          if (video) {
-            try { video.muted = savedMuted; } catch (_) {}
-          }
-        }
-        return;
-      }
-
-      if (!adActive) {
-        adActive = true;
-        savedMuted = video ? Boolean(video.muted) : false;
-        reportBlock('youtube.com');
-      }
-
-      const skip = player.querySelector(
-        '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern'
-      );
-      if (skip && skip.offsetParent !== null) {
-        try { skip.click(); } catch (_) {}
-      }
-
-      if (video) {
-        try { video.muted = true; } catch (_) {}
-        if (
-          Number.isFinite(video.duration) &&
-          video.duration > 0.25 &&
-          video.readyState >= 2
-        ) {
-          const adSig = `${video.currentSrc || ''}|${video.duration.toFixed(2)}`;
-          if (adSig !== lastHandledAdSig && video.currentTime < video.duration - 0.25) {
-            lastHandledAdSig = adSig;
-            try { video.currentTime = Math.max(0, video.duration - 0.05); } catch (_) {}
-          }
-        }
-      }
-    };
-
-    const playerObserver = new MutationObserver(handlePlayerClass);
-    const attachPlayerObserver = () => {
-      const player = document.querySelector('.html5-video-player');
-      if (!player) {
-        if (attachRetries < 25) {
-          attachRetries += 1;
-          window.setTimeout(attachPlayerObserver, 400);
-        }
-        return;
-      }
-      attachRetries = 0;
-      if (observedPlayer !== player) {
-        playerObserver.disconnect();
-        observedPlayer = player;
-        playerObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
-      }
-      handlePlayerClass();
-    };
-
-    window.addEventListener('yt-navigate-finish', () => {
-      attachRetries = 0;
-      attachPlayerObserver();
-    });
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', attachPlayerObserver, { once: true });
-    } else {
-      attachPlayerObserver();
-    }
+"#,
+    include_str!("youtubePlayer.js"),
+    r#"
   }
 
   if (isPinterest) {
@@ -2293,7 +2138,8 @@ pub const LINUX_SHIELDS_ISOLATED_JS: &str = r#"(function() {
       startObserver();
     }
   }
-})();"#;
+})();"#
+);
 
 /// Narrow YouTube-only main-world scriptlet on Linux (`allow_list` restricted strictly to
 /// `youtube.com` / `*.youtube.com` top frames) to prune `ytInitialPlayerResponse` and
@@ -3296,7 +3142,7 @@ youtube.com##.promo-slot
                 .contains("observer.observe(document.body, { attributes: true, subtree: true")
         );
         // Must restore video.muted after an ad finishes.
-        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("video.muted = savedMuted"));
+        assert!(COSMETIC_AND_VIDEO_ADBLOCK_JS.contains("mutedVideo.muted = savedMuted"));
     }
 
     #[test]
