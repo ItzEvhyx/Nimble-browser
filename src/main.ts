@@ -4389,11 +4389,11 @@ function render(state: ShellSnapshot): void {
   setRootStyleVarIfChanged("--chrome-page-top", `${chromeTopPx}px`);
   const panelTopPx = isDockedChrome
     ? isFullscreen
-      ? 56
-      : chromeTopPx + 6
+      ? 60
+      : chromeTopPx + 12
     : isFullscreen
-      ? 80
-      : 128 + bannerHeightPx;
+      ? 88
+      : 136 + bannerHeightPx;
   setRootStyleVarIfChanged("--floating-panel-top", `${panelTopPx}px`);
   fullscreenBtn.setAttribute("aria-pressed", String(isFullscreen));
   if (!wasFullscreen && isFullscreen) {

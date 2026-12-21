@@ -22,7 +22,7 @@ const TOOLBAR_HOVER_PAD: f64 = 12.0;
 const TOOLBAR_MAX_WIDTH: f64 = 1264.0;
 const TOOLBAR_GUTTER: f64 = 24.0;
 const FLOATING_CHROME_HEIGHT: f64 = 132.0;
-const PANEL_TOP: f64 = 128.0;
+pub const PANEL_TOP: f64 = 136.0;
 const PANEL_PADDING: f64 = 22.0;
 
 pub fn chrome_top_height(
@@ -80,9 +80,9 @@ pub fn panel_top_for_layout(
         };
     }
     if fullscreen {
-        return DOCKED_SINGLE_ROW_HEIGHT + 8.0;
+        return DOCKED_SINGLE_ROW_HEIGHT + 12.0;
     }
-    chrome_top_height(layout, vertical_tabs, tab_count, false, false) + 6.0
+    chrome_top_height(layout, vertical_tabs, tab_count, false, false) + 12.0
 }
 
 /// Shared overlay coordinator across the left drawer and anchored toolbar popups.

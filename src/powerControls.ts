@@ -608,7 +608,7 @@ export function createPowerControls(options: PowerControlsOptions) {
         // Anchor directly beneath the Key icon (to the left of the Shield icon), matching Brave.
         const desiredLeft = rect.right - modalWidth + 28;
         const clampedLeft = Math.max(12, Math.min(desiredLeft, window.innerWidth - modalWidth - 12));
-        const desiredTop = Math.max(rect.bottom + 10, 120);
+        const desiredTop = Math.max(rect.bottom + 16, 136);
         savePwPromptEl.style.left = `${Math.round(clampedLeft)}px`;
         savePwPromptEl.style.right = "auto";
         savePwPromptEl.style.top = `${Math.round(desiredTop)}px`;
@@ -617,7 +617,7 @@ export function createPowerControls(options: PowerControlsOptions) {
     }
     savePwPromptEl.style.left = "auto";
     savePwPromptEl.style.right = "24px";
-    savePwPromptEl.style.top = "128px";
+    savePwPromptEl.style.top = "136px";
   }
 
   function renderSavedLoginsList(): void {

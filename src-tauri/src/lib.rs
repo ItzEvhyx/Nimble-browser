@@ -459,6 +459,7 @@ struct ContentLayer {
     #[allow(dead_code)]
     root_fixed: gtk::Fixed,
     content_host: gtk::EventBox,
+    backing_appearance: std::rc::Rc<std::cell::Cell<AppearanceMode>>,
     content_fixed: gtk::Fixed,
     last_host_size: Option<(i32, i32)>,
     inspector_dock: gtk::Box,
@@ -3397,11 +3398,46 @@ fn init_linux_shell_layers(
         // the active tab.
         content_host.set_no_show_all(true);
 
+        let backing_appearance = std::rc::Rc::new(std::cell::Cell::new(AppearanceMode::Dark));
+        content_host
+            .style_context()
+            .add_class("nimble-content-host");
         let provider = gtk::CssProvider::new();
-        let _ = provider.load_from_data(b"eventbox { background-color: #1f1f23; }");
+        let _ = provider.load_from_data(b".nimble-content-host { background-color: #1f1f23; }");
         content_host
             .style_context()
             .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        {
+            let draw_appearance = std::rc::Rc::clone(&backing_appearance);
+            content_host.connect_draw(move |_, cr| {
+                let (r, g, b) = match draw_appearance.get() {
+                    AppearanceMode::Dark => (31.0 / 255.0, 31.0 / 255.0, 35.0 / 255.0),
+                    AppearanceMode::Light => (220.0 / 255.0, 220.0 / 255.0, 226.0 / 255.0),
+                };
+                cr.set_operator(gtk::cairo::Operator::Source);
+                cr.set_source_rgb(r, g, b);
+                let _ = cr.paint();
+                cr.set_operator(gtk::cairo::Operator::Over);
+                glib::Propagation::Proceed
+            });
+        }
+        if let Some(top_win) = root_fixed
+            .toplevel()
+            .and_then(|w| w.downcast::<gtk::Window>().ok())
+        {
+            let draw_appearance = std::rc::Rc::clone(&backing_appearance);
+            top_win.connect_draw(move |_, cr| {
+                let (r, g, b) = match draw_appearance.get() {
+                    AppearanceMode::Dark => (31.0 / 255.0, 31.0 / 255.0, 35.0 / 255.0),
+                    AppearanceMode::Light => (220.0 / 255.0, 220.0 / 255.0, 226.0 / 255.0),
+                };
+                cr.set_operator(gtk::cairo::Operator::Source);
+                cr.set_source_rgb(r, g, b);
+                let _ = cr.paint();
+                cr.set_operator(gtk::cairo::Operator::Over);
+                glib::Propagation::Proceed
+            });
+        }
 
         let content_fixed = gtk::Fixed::new();
         content_fixed.set_size_request(vw, vh);
@@ -3501,6 +3537,7 @@ fn init_linux_shell_layers(
                 ContentLayer {
                     root_fixed,
                     content_host,
+                    backing_appearance,
                     content_fixed,
                     last_host_size: Some((vw, vh)),
                     inspector_dock,
@@ -4558,7 +4595,7 @@ fn recompute_layout_and_visibility(
         fullscreen,
         app_mode,
     ) + effective_banner_height;
-    let y_shift = 128.0 - target_panel_top;
+    let y_shift = layout::PANEL_TOP - target_panel_top;
     let place_above_content = |rect: LogicalRect| LogicalRect {
         x: base_content.x + rect.x,
         y: (rect.y - y_shift).max(0.0),
@@ -14151,7 +14188,6 @@ fn open_browser_window(
     {
         win_builder = win_builder
             .transparent(true)
-            .background_color(tauri::window::Color(0, 0, 0, 0))
             .inner_size(initial_viewport.width, initial_viewport.height);
     }
     #[cfg(not(target_os = "linux"))]
@@ -19345,9 +19381,13 @@ fn apply_tab_zoom(
 }
 
 #[cfg(target_os = "linux")]
-fn context_menu_css_for_appearance(appearance: AppearanceMode) -> &'static [u8] {
-    match appearance {
-        AppearanceMode::Dark => {
+fn context_menu_css_for_style(
+    appearance: AppearanceMode,
+    glass_style: preferences::GlassStyle,
+) -> &'static [u8] {
+    use preferences::GlassStyle;
+    match (appearance, glass_style) {
+        (AppearanceMode::Dark, GlassStyle::LiquidGlass) => {
             br#"
 window.popup,
 window.popup decoration,
@@ -19358,17 +19398,24 @@ window.popup.csd decoration {
   border: none;
   margin: 0;
   padding: 0;
-  border-radius: 14px;
+  border-radius: 16px;
 }
 menu,
 .context-menu {
-  background-color: #1f1f23;
-  background-image: none;
-  box-shadow: none;
+  background-color: transparent;
+  background-image: linear-gradient(172deg, rgba(60, 65, 78, 0.78), rgba(18, 20, 28, 0.86) 58%, rgba(42, 46, 58, 0.80));
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.48),
+    inset 0 -1px 2px rgba(255, 255, 255, 0.28),
+    inset 0 -8px 14px -10px rgba(206, 232, 255, 0.24);
   margin: 0;
   color: #f6f6f6;
-  border: 1px solid #515159;
-  border-radius: 14px;
+  border-style: solid;
+  border-width: 1px;
+  border-color: rgba(255, 255, 255, 0.36);
+  border-top-color: rgba(255, 255, 255, 0.80);
+  border-bottom-color: rgba(255, 255, 255, 0.56);
+  border-radius: 16px;
   padding: 8px;
   font-family: "DM Sans", sans-serif;
   font-size: 13.5px;
@@ -19379,7 +19426,7 @@ menu menuitem,
   min-height: 22px;
   padding: 7px 14px 7px 4px;
   margin: 1px 0;
-  border-radius: 8px;
+  border-radius: 9px;
   border: none;
   background-color: transparent;
   background-image: none;
@@ -19389,7 +19436,7 @@ menu menuitem,
 }
 menu menuitem:hover,
 .context-menu menuitem:hover {
-  background-color: #36383a;
+  background-color: rgba(255, 255, 255, 0.16);
   color: #f6f6f6;
 }
 menu menuitem:disabled,
@@ -19422,7 +19469,7 @@ menu separator,
 .context-menu separator {
   min-height: 1px;
   margin: 6px 8px;
-  background-color: #515159;
+  background-color: rgba(255, 255, 255, 0.14);
 }
 menu arrow,
 .context-menu arrow {
@@ -19432,7 +19479,7 @@ menu arrow,
 }
 "#
         }
-        AppearanceMode::Light => {
+        (AppearanceMode::Dark, GlassStyle::FrostedGlass) => {
             br#"
 window.popup,
 window.popup decoration,
@@ -19443,17 +19490,21 @@ window.popup.csd decoration {
   border: none;
   margin: 0;
   padding: 0;
-  border-radius: 14px;
+  border-radius: 16px;
 }
 menu,
 .context-menu {
-  background-color: #dcdce2;
-  background-image: none;
-  box-shadow: none;
+  background-color: transparent;
+  background-image: linear-gradient(155deg, rgba(40, 41, 47, 0.88), rgba(26, 27, 32, 0.92) 54%, rgba(20, 21, 26, 0.95));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
   margin: 0;
-  color: #18181c;
-  border: 1px solid #b4b4c0;
-  border-radius: 14px;
+  color: #f6f6f6;
+  border-style: solid;
+  border-width: 1px;
+  border-color: rgba(255, 255, 255, 0.22);
+  border-top-color: rgba(255, 255, 255, 0.28);
+  border-bottom-color: rgba(255, 255, 255, 0.18);
+  border-radius: 16px;
   padding: 8px;
   font-family: "DM Sans", sans-serif;
   font-size: 13.5px;
@@ -19464,7 +19515,99 @@ menu menuitem,
   min-height: 22px;
   padding: 7px 14px 7px 4px;
   margin: 1px 0;
-  border-radius: 8px;
+  border-radius: 9px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  color: #f6f6f6;
+  font-weight: 500;
+  transition: background-color 110ms ease;
+}
+menu menuitem:hover,
+.context-menu menuitem:hover {
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #f6f6f6;
+}
+menu menuitem:disabled,
+menu menuitem:disabled label,
+.context-menu menuitem:disabled,
+.context-menu menuitem:disabled label {
+  color: rgba(246, 246, 246, 0.42);
+}
+menu menuitem label,
+.context-menu menuitem label {
+  margin: 0;
+  padding: 0;
+  font-weight: 500;
+}
+menu menuitem accelerator,
+.context-menu menuitem accelerator {
+  color: rgba(246, 246, 246, 0.62);
+  font-size: 11.5px;
+  font-weight: 500;
+  margin-left: 16px;
+}
+menu menuitem check,
+menu menuitem radio {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+menu separator,
+.context-menu separator {
+  min-height: 1px;
+  margin: 6px 8px;
+  background-color: rgba(255, 255, 255, 0.12);
+}
+menu arrow,
+.context-menu arrow {
+  color: rgba(246, 246, 246, 0.72);
+  min-width: 12px;
+  min-height: 12px;
+}
+"#
+        }
+        (AppearanceMode::Light, GlassStyle::LiquidGlass) => {
+            br#"
+window.popup,
+window.popup decoration,
+window.popup.csd decoration {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  margin: 0;
+  padding: 0;
+  border-radius: 16px;
+}
+menu,
+.context-menu {
+  background-color: transparent;
+  background-image: linear-gradient(172deg, rgba(255, 255, 255, 0.84), rgba(226, 233, 248, 0.80) 62%, rgba(255, 255, 255, 0.82));
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.92),
+    inset 0 -1px 2px rgba(255, 255, 255, 0.56),
+    inset 0 -8px 14px -10px rgba(175, 208, 255, 0.26);
+  margin: 0;
+  color: #18181c;
+  border-style: solid;
+  border-width: 1px;
+  border-color: rgba(255, 255, 255, 0.72);
+  border-top-color: rgba(255, 255, 255, 0.98);
+  border-bottom-color: rgba(24, 24, 30, 0.22);
+  border-radius: 16px;
+  padding: 8px;
+  font-family: "DM Sans", sans-serif;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+menu menuitem,
+.context-menu menuitem {
+  min-height: 22px;
+  padding: 7px 14px 7px 4px;
+  margin: 1px 0;
+  border-radius: 9px;
   border: none;
   background-color: transparent;
   background-image: none;
@@ -19474,7 +19617,7 @@ menu menuitem,
 }
 menu menuitem:hover,
 .context-menu menuitem:hover {
-  background-color: #fafafd;
+  background-color: rgba(18, 18, 24, 0.09);
   color: #18181c;
 }
 menu menuitem:disabled,
@@ -19507,7 +19650,96 @@ menu separator,
 .context-menu separator {
   min-height: 1px;
   margin: 6px 8px;
-  background-color: #b4b4c0;
+  background-color: rgba(24, 24, 30, 0.12);
+}
+menu arrow,
+.context-menu arrow {
+  color: rgba(24, 24, 28, 0.72);
+  min-width: 12px;
+  min-height: 12px;
+}
+"#
+        }
+        (AppearanceMode::Light, GlassStyle::FrostedGlass) => {
+            br#"
+window.popup,
+window.popup decoration,
+window.popup.csd decoration {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  margin: 0;
+  padding: 0;
+  border-radius: 16px;
+}
+menu,
+.context-menu {
+  background-color: transparent;
+  background-image: linear-gradient(155deg, rgba(252, 253, 255, 0.92), rgba(242, 244, 249, 0.95) 54%, rgba(234, 236, 244, 0.97));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  margin: 0;
+  color: #18181c;
+  border-style: solid;
+  border-width: 1px;
+  border-color: rgba(24, 24, 30, 0.18);
+  border-top-color: rgba(255, 255, 255, 0.72);
+  border-bottom-color: rgba(24, 24, 30, 0.18);
+  border-radius: 16px;
+  padding: 8px;
+  font-family: "DM Sans", sans-serif;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+menu menuitem,
+.context-menu menuitem {
+  min-height: 22px;
+  padding: 7px 14px 7px 4px;
+  margin: 1px 0;
+  border-radius: 9px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  color: #18181c;
+  font-weight: 500;
+  transition: background-color 110ms ease;
+}
+menu menuitem:hover,
+.context-menu menuitem:hover {
+  background-color: rgba(18, 18, 24, 0.08);
+  color: #18181c;
+}
+menu menuitem:disabled,
+menu menuitem:disabled label,
+.context-menu menuitem:disabled,
+.context-menu menuitem:disabled label {
+  color: rgba(24, 24, 28, 0.42);
+}
+menu menuitem label,
+.context-menu menuitem label {
+  margin: 0;
+  padding: 0;
+  font-weight: 500;
+}
+menu menuitem accelerator,
+.context-menu menuitem accelerator {
+  color: rgba(24, 24, 28, 0.62);
+  font-size: 11.5px;
+  font-weight: 500;
+  margin-left: 16px;
+}
+menu menuitem check,
+menu menuitem radio {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+menu separator,
+.context-menu separator {
+  min-height: 1px;
+  margin: 6px 8px;
+  background-color: rgba(24, 24, 30, 0.12);
 }
 menu arrow,
 .context-menu arrow {
@@ -19544,7 +19776,9 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
             .collect()
     };
 
-    #[cfg(not(target_os = "linux"))]
+    // Keep the native window surface opaque on every OS (including Linux, where the
+    // GTK window still uses an RGBA visual so the topbar shell can composite above
+    // content views without exposing the desktop wallpaper behind waking/empty tabs).
     for (win_label, win_appearance) in &window_appearances {
         let bg = match win_appearance {
             AppearanceMode::Dark => tauri::window::Color(31, 31, 35, 255),
@@ -19556,12 +19790,13 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
     }
     #[cfg(target_os = "linux")]
     {
-        let prefer_dark = state
-            .browser
-            .lock()
-            .expect("shell state lock poisoned")
-            .preferences
-            .prefer_dark_sites;
+        let (prefer_dark, glass_style) = {
+            let browser = state.browser.lock().expect("shell state lock poisoned");
+            (
+                browser.preferences.prefer_dark_sites,
+                browser.preferences.glass_style,
+            )
+        };
         // WebKitGTK follows GTK's application-wide theme for CSS and matchMedia.
         // Passing None restores the desktop preference for all content views.
         if let Some(window) = window_appearances
@@ -19570,17 +19805,20 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
         {
             let _ = window.set_theme(prefer_dark.then_some(tauri::Theme::Dark));
         }
-        let menu_css = context_menu_css_for_appearance(appearance);
+        let menu_css = context_menu_css_for_style(appearance, glass_style);
         run_on_gtk_main_now(app, move || {
             use gtk::prelude::{CssProviderExt, StyleContextExt, WidgetExt};
             let dark_provider = gtk::CssProvider::new();
-            let _ = dark_provider.load_from_data(b"eventbox { background-color: #1f1f23; }");
+            let _ = dark_provider
+                .load_from_data(b".nimble-content-host { background-color: #1f1f23; }");
             let light_provider = gtk::CssProvider::new();
-            let _ = light_provider.load_from_data(b"eventbox { background-color: #dcdce2; }");
+            let _ = light_provider
+                .load_from_data(b".nimble-content-host { background-color: #dcdce2; }");
             CONTENT_LAYERS.with(|cell| {
                 let layers = cell.borrow();
                 for (win_label, win_appearance) in &window_appearances {
                     if let Some(layer) = layers.get(win_label) {
+                        layer.backing_appearance.set(*win_appearance);
                         let provider = match win_appearance {
                             AppearanceMode::Dark => &dark_provider,
                             AppearanceMode::Light => &light_provider,
@@ -19589,6 +19827,10 @@ fn apply_appearance_to_windows(app: &AppHandle, appearance: AppearanceMode) {
                             .content_host
                             .style_context()
                             .add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+                        layer.content_host.queue_draw();
+                        if let Some(top) = layer.root_fixed.toplevel() {
+                            top.queue_draw();
+                        }
                     }
                 }
             });
@@ -24885,7 +25127,6 @@ pub fn run() {
             {
                 main_win_builder = main_win_builder
                     .transparent(true)
-                    .background_color(tauri::window::Color(0, 0, 0, 0))
                     .inner_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT);
             }
             #[cfg(not(target_os = "linux"))]
@@ -27555,5 +27796,39 @@ mod tests {
         assert!(prepare_verified_webext_dir(&webext_dir, expected).is_none());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn context_menu_css_adapts_to_both_appearance_and_glass_style() {
+        use preferences::GlassStyle;
+
+        let dark_liquid = std::str::from_utf8(context_menu_css_for_style(
+            AppearanceMode::Dark,
+            GlassStyle::LiquidGlass,
+        ))
+        .unwrap();
+        let dark_frosted = std::str::from_utf8(context_menu_css_for_style(
+            AppearanceMode::Dark,
+            GlassStyle::FrostedGlass,
+        ))
+        .unwrap();
+        let light_liquid = std::str::from_utf8(context_menu_css_for_style(
+            AppearanceMode::Light,
+            GlassStyle::LiquidGlass,
+        ))
+        .unwrap();
+        let light_frosted = std::str::from_utf8(context_menu_css_for_style(
+            AppearanceMode::Light,
+            GlassStyle::FrostedGlass,
+        ))
+        .unwrap();
+
+        assert_ne!(dark_liquid, dark_frosted);
+        assert_ne!(light_liquid, light_frosted);
+        assert!(dark_liquid.contains("border-top-color: rgba(255, 255, 255, 0.80)"));
+        assert!(dark_frosted.contains("border-top-color: rgba(255, 255, 255, 0.28)"));
+        assert!(light_liquid.contains("border-top-color: rgba(255, 255, 255, 0.98)"));
+        assert!(light_frosted.contains("border-top-color: rgba(255, 255, 255, 0.72)"));
     }
 }

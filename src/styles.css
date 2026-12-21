@@ -9,7 +9,7 @@
   --toolbar-top: 66px;
   --toolbar-button-size: 46px;
   --toolbar-hover-pad: 12px;
-  --floating-panel-top: 128px;
+  --floating-panel-top: 136px;
   --panel-shadow-pad: 22px;
   --chrome-window: #1f1f23;
   --chrome-tray: var(--chrome-window);
@@ -1800,7 +1800,7 @@ body[data-docked-chrome="false"] .top-row .omnibox-pill[data-security="insecure"
 
 .address-suggestions {
   position: absolute;
-  inset: calc(100% + 6px) 0 auto;
+  inset: calc(100% + 12px) 0 auto;
   max-height: min(22rem, calc(100vh - var(--toolbar-top) - var(--toolbar-button-size) - 18px));
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -5541,7 +5541,7 @@ body[data-tabs-collapsed="true"] .browser-tab .tab-muted {
 .tab-search-layer[hidden] { display: none; }
 .tab-search-popover {
   position: absolute;
-  top: 46px;
+  top: 52px;
   right: 12px;
   width: min(352px, calc(100vw - 24px));
   max-height: min(540px, calc(100vh - 64px));
@@ -7786,7 +7786,7 @@ body[data-app-mode="true"] #btn-sidebar-toggle {
 /* Brave-style Save & Manage Password Popover Modal (anchored left of Shields icon) */
 .save-password-modal {
   position: fixed;
-  top: 128px;
+  top: var(--floating-panel-top, 136px);
   right: 24px;
   width: 368px;
   max-width: calc(100vw - 24px);
@@ -9027,7 +9027,7 @@ body[data-fullscreen="true"] {
   --tab-strip-height: 0px;
   --chrome-tray-gap: 0px;
   --toolbar-top: 18px;
-  --floating-panel-top: 80px;
+  --floating-panel-top: 88px;
   --content-left: 0px;
 }
 
@@ -10562,7 +10562,7 @@ body[data-fullscreen="true"] .tools-scrim[data-phase="closed"] {
  * ============================================================================ */
 
 :root[data-docked-chrome="true"] body:not([data-fullscreen="true"]) {
-  --floating-panel-top: calc(var(--chrome-page-top) + 8px);
+  --floating-panel-top: calc(var(--chrome-page-top) + 12px);
 }
 
 :root[data-docked-chrome="true"] body:not([data-fullscreen="true"]) .chrome-tray {
