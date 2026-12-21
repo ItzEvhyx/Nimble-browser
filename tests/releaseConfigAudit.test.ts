@@ -41,7 +41,7 @@ function createCleanSyntheticWorkspace(): string {
         },
         plugins: {
           updater: {
-            pubkey: "test-minisign-pubkey",
+            pubkey: JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "src-tauri/tauri.conf.json"), "utf8")).plugins.updater.pubkey,
             endpoints: ["https://example.invalid/releases/latest/download/latest.json"],
           },
         },
@@ -609,5 +609,13 @@ pub fn bad_ext() {
     const rules = ruleIds(result);
     assert.ok(rules.includes("banned-flag/load-extension"));
     assert.ok(rules.includes("extensions/sideloading-enabled"));
+  });
+});
+
+test("release audit prevents unintended signing key changes in platform overrides", () => {
+  withSyntheticWorkspace((dir) => {
+    const pubkey = Buffer.from("untrusted comment: old key\nRWQ3wLDfjKAeUxV6KUoR1AdK/Ph6jvqogOyLGmfgrHgImK0AP7zStdZ+\n").toString("base64");
+    writeFile(dir, "src-tauri/tauri.windows.conf.json", JSON.stringify({ plugins: { updater: { pubkey } } }));
+    assert.ok(ruleIds(auditReleaseConfig({ rootDir: dir })).includes("tauri-updater/key-continuity"));
   });
 });

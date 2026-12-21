@@ -206,6 +206,7 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
     } catch (err) {
       isInstallingUpdate = false;
       updateProgressText = "";
+      availableUpdate = null;
       const errText = `Update failed: ${String(err)}`;
       options.showToast(errText);
       renderTopBanner();
@@ -216,39 +217,29 @@ export function createAppLifecycle(options: AppLifecycleOptions) {
   async function runUpdateCheck(opts: { silent?: boolean } = {}): Promise<UpdateInfo | null> {
     if (isCheckingUpdate || isInstallingUpdate) return availableUpdate;
     isCheckingUpdate = true;
-    if (!opts.silent) {
-      renderAboutUpdateState();
-    }
+    if (!opts.silent) renderAboutUpdateState();
+    let message: string | undefined;
     try {
       const info = await invoke<UpdateInfo>("check_for_update");
       if (info.available && info.version) {
         availableUpdate = info;
         updateDismissed = false;
-        renderTopBanner();
-        renderAboutUpdateState();
       } else {
         availableUpdate = null;
-        renderTopBanner();
         const cur = info.currentVersion ? ` (v${info.currentVersion})` : "";
-        const msg = `Nimble is up to date${cur}.`;
-        renderAboutUpdateState(msg);
-        if (!opts.silent) {
-          options.showToast(msg);
-        }
+        message = `Nimble is up to date${cur}.`;
       }
       return info;
     } catch (err) {
-      const msg = String(err);
-      if (!opts.silent) {
-        renderAboutUpdateState(msg);
-        options.showToast(msg);
-      }
+      availableUpdate = null;
+      message = String(err);
       return null;
     } finally {
+      // The busy state takes priority over the final message in the About card.
       isCheckingUpdate = false;
-      if (!isInstallingUpdate) {
-        renderAboutUpdateState();
-      }
+      renderTopBanner();
+      renderAboutUpdateState(message);
+      if (message && !opts.silent) options.showToast(message);
     }
   }
 

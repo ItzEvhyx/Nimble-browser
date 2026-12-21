@@ -336,7 +336,6 @@ pub async fn install_pending_update(app: AppHandle<Wry>) -> Result<(), String> {
     let mut downloaded: u64 = 0;
     let mut last_emitted_bucket: u64 = 0;
     let progress_app = app.clone();
-    let finish_app = app.clone();
 
     let bytes = update
         .download(
@@ -357,19 +356,23 @@ pub async fn install_pending_update(app: AppHandle<Wry>) -> Result<(), String> {
                     );
                 }
             },
-            move || {
-                let _ = finish_app.emit(
-                    "nimble://update-progress",
-                    UpdateProgress {
-                        phase: "installing",
-                        downloaded: 0,
-                        total: None,
-                    },
-                );
-            },
+            || {},
         )
         .await
-        .map_err(|err| format!("Update download failed: {err}"))?;
+        .map_err(|err| {
+            state.set_pending_offer(None);
+            format!("Update download failed: {err}")
+        })?;
+
+    // The completion callback runs before the updater verifies the payload.
+    let _ = app.emit(
+        "nimble://update-progress",
+        UpdateProgress {
+            phase: "installing",
+            downloaded: 0,
+            total: None,
+        },
+    );
 
     // Persist session & browser state before replacing the binary or running NSIS.
     crate::persist_state_before_exit(&app);
@@ -789,7 +792,10 @@ fn authenticate_manifest_bytes(
 
     public_key
         .verify(manifest_bytes, &signature, true)
-        .map_err(|err| format!("Manifest signature verification failed: {err}"))?;
+        .map_err(|err| match err {
+            minisign_verify::Error::UnexpectedKeyId => "Update blocked. The signing key differs from this installation. Check the official Nimble GitHub releases for migration instructions.".to_owned(),
+            _ => format!("Manifest signature verification failed: {err}"),
+        })?;
 
     // Only read trusted_comment after `verify` authenticated the global signature.
     extract_signed_version(signature.trusted_comment())

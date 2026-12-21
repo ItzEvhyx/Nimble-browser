@@ -16,6 +16,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+// Installed clients must trust the next release. Change only after a signed
+// migration has shipped to clients using the previous key (docs/signing.md).
+const INSTALLED_UPDATER_KEY = "RWRNTjtudI8CnfZR69FTrWf7+/RykQCrKtTmyt9LBxcU+kbMCMSiq+PR";
+
 const ALLOWED_SHELL_WEBVIEW_PATTERNS = new Set(["shell-topbar", "shell-topbar-*"]);
 
 export const BANNED_FLAG_RULES = [
@@ -396,6 +400,12 @@ function auditTauriJsonConfig(filePath, rootDir, isBase, findings, extraPlistTar
           rule: "tauri-updater/missing-pubkey",
           file: fileLabel,
           message: "plugins.updater.pubkey must be a non-empty public key",
+        });
+      } else if (Buffer.from(updater.pubkey, "base64").toString("utf8").trim().split(/\r?\n/)[1] !== INSTALLED_UPDATER_KEY) {
+        addFinding(findings, {
+          rule: "tauri-updater/key-continuity",
+          file: fileLabel,
+          message: "Updater key differs from installed clients. Ship a signed migration before rotating keys (docs/signing.md).",
         });
       }
     }

@@ -343,7 +343,11 @@ fn rejects_missing_tampered_wrong_key_and_unversioned_manifest_signatures() {
     let wrong_key_sig = other_key
         .sign_b64(&manifest_bytes, MANIFEST_FILENAME, Some("1.1.0"))
         .into_bytes();
-    assert!(authenticate_manifest_bytes(&manifest_bytes, &wrong_key_sig, &pubkey).is_err());
+    assert!(
+        authenticate_manifest_bytes(&manifest_bytes, &wrong_key_sig, &pubkey)
+            .unwrap_err()
+            .contains("signing key differs")
+    );
     // Tampered manifest bytes (even whitespace)
     let mut tampered = manifest_bytes.clone();
     tampered.push(b' ');

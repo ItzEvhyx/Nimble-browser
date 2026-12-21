@@ -240,3 +240,19 @@ Before declaring a public release verified on clean standard-user accounts:
 - **macOS:** Download `.dmg` via a browser (preserving `com.apple.quarantine`), run `spctl -a -vv -t open --context context:primary-signature Nimble-macOS.dmg`, copy `Nimble.app`, run `codesign --verify --deep --strict Nimble.app` and `spctl -a -vv -t exec Nimble.app`, and launch without quarantine workarounds.
 - **Linux:** Import the release GPG public key, verify `gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt`, verify `sha256sum -c --ignore-missing SHA256SUMS.txt`, and verify `gpg --verify Nimble-Linux-x64.deb.asc Nimble-Linux-x64.deb`.
 - **In-app updater:** Verify `latest.json` + `latest.json.sig` against `src-tauri/tauri.conf.json` pubkey and test an upgrade from an older signed build, plus rollback/paused/tampered rejection.
+
+### Upgrading from the v1.0 series
+
+Nimble v1.0.2 through v1.0.9 pin key `531EA08CDFB0C037`. The v1.1.0
+manifest and packages were signed with `9D028F746E3B4E4D`. Those older
+installations cannot authenticate this update. Quit Nimble and install the
+matching package from the [official v1.1.0 release](https://github.com/ItzEvhyx/Nimble-browser/releases/tag/v1.1.0)
+manually over the previous installation. Keep the profile directory.
+On Windows the verified `Nimble-Setup-x64.exe` SHA-256 is
+`f75ae36fc81dbcf4ba3e8cf9eba28dd0c3bfb822ced7383a38f1145a5ffdb03b`.
+Never disable verification or accept a replacement key from a failed update.
+
+The release audit pins the full updater key across the base config and
+platform overrides. Before changing that pin, ship and test a transition
+signed by the currently trusted key that prepares clients for the next key.
+If the previous key is unavailable, publish explicit manual upgrade guidance.
