@@ -138,9 +138,14 @@ fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
     // Docked layouts render an opaque solid chrome bar above the page rather than a
     // translucent floating toolbar, so only sample the webpage when floating tools or
     // a translucent sidebar/popup surface is actually visible over the page.
+    let has_dialog = shell.qr_dialog.is_some() || shell.close_window_prompt.is_some();
     let needs_glass = crate::has_dismissable_floating_tools(shell)
         || shell.sidebar_surface_visible
-        || shell.popup_surface_visible;
+        || shell.popup_surface_visible
+        || shell.find_in_page.visible
+        || shell.permission_prompt.is_some()
+        || shell.save_password_prompt.is_some()
+        || has_dialog;
     if !needs_glass {
         return None;
     }
@@ -151,6 +156,18 @@ fn target_from_snapshot(shell: &ShellSnapshot) -> Option<BackdropTarget> {
     }
     if shell.popup_surface_visible {
         max_bottom = max_bottom.max(shell.popup_rect.y + shell.popup_rect.height);
+    }
+    if shell.find_in_page.visible {
+        max_bottom = max_bottom.max(shell.content_rect.y + 120.0);
+    }
+    if shell.permission_prompt.is_some() {
+        max_bottom = max_bottom.max(shell.content_rect.y + 240.0);
+    }
+    if shell.save_password_prompt.is_some() {
+        max_bottom = max_bottom.max(shell.content_rect.y + 420.0);
+    }
+    if has_dialog {
+        max_bottom = shell.viewport.height;
     }
     let height = max_bottom.min(shell.viewport.height.round().max(1.0));
     let content = shell

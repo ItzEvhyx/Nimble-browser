@@ -1,9 +1,27 @@
 import { lensSamples } from "./glassLens";
 
-const surfaces = document.querySelectorAll<HTMLElement>(
-  ".floating-glass, .sidebar-drawer, .popup-panel, .address-suggestions",
-);
+const GLASS_SURFACE_SELECTOR = [
+  ".floating-glass",
+  ".sidebar-drawer",
+  ".popup-panel",
+  ".address-suggestions",
+  ".download-details-popup",
+  ".find-bar",
+  ".tab-search-popover",
+  ".tab-context-menu",
+  ".tab-hover-preview",
+  ".nimble-dialog",
+  ".glass-select-popup",
+  ".nimble-dropdown-menu",
+  ".shell-toast",
+  ".tab-action-error",
+  ".inspector-status",
+  ".default-browser-card",
+  ".extension-notice-host",
+].join(", ");
+
 const controls = new Set(document.querySelectorAll<HTMLElement>(".top-row .floating-glass"));
+const observedSurfaces = new WeakSet<HTMLElement>();
 const root = document.documentElement;
 const wallpaper = document.getElementById("new-tab-wallpaper")!;
 const lastOffsets = new WeakMap<HTMLElement, string>();
@@ -73,17 +91,15 @@ function paintLens(surface: HTMLElement, source: Source, x: number, y: number, w
   lenses.set(surface, { canvas, samples, key, image: source.image });
 }
 
-export function alignBackdrop(): void {
-  const source = sourceBounds();
-  if (!source) {
-    for (const { canvas } of lenses.values()) canvas.remove();
-    lenses.clear();
-    if (!root.hasAttribute("data-glass-backdrop")) return;
-  }
-  // Layout offsets ignore the toolbar's slide animation. Batch all reads before writes.
-  const updates = [];
-  for (const surface of surfaces) {
-    if (surface.hidden || (!controls.has(surface) && !pageImage)) continue;
+function surfacePosition(surface: HTMLElement): { x: number; y: number; width: number; height: number } | null {
+  if (surface.hidden) return null;
+  if (surface instanceof HTMLDialogElement && !surface.open) return null;
+  const width = surface.clientWidth;
+  const height = surface.clientHeight;
+  if (!width || !height) return null;
+
+  // Layout offsets ignore the toolbar/panel slide animation for anchored chrome surfaces.
+  if (controls.has(surface) || surface.classList.contains("sidebar-drawer") || surface.classList.contains("popup-panel")) {
     let x = surface.clientLeft;
     let y = surface.clientTop;
     for (let element = surface; element.offsetParent instanceof HTMLElement;) {
@@ -92,7 +108,39 @@ export function alignBackdrop(): void {
       y += element.offsetTop + parent.clientTop;
       element = parent;
     }
-    updates.push({ surface, x, y, width: surface.clientWidth, height: surface.clientHeight });
+    return { x, y, width, height };
+  }
+
+  // Fixed popovers, dropdowns, toasts, and top-layer <dialog> modals use viewport coordinates.
+  const rect = surface.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  return {
+    x: Math.round(rect.left + surface.clientLeft),
+    y: Math.round(rect.top + surface.clientTop),
+    width,
+    height,
+  };
+}
+
+export function alignBackdrop(): void {
+  const source = sourceBounds();
+  if (!source) {
+    for (const { canvas } of lenses.values()) canvas.remove();
+    lenses.clear();
+    if (!root.hasAttribute("data-glass-backdrop")) return;
+  }
+  // Batch all reads before writes to prevent forced synchronous layout thrashing.
+  const surfaces = document.querySelectorAll<HTMLElement>(GLASS_SURFACE_SELECTOR);
+  const updates = [];
+  for (const surface of surfaces) {
+    if (!observedSurfaces.has(surface)) {
+      observedSurfaces.add(surface);
+      observer.observe(surface);
+    }
+    if (!controls.has(surface) && !pageImage) continue;
+    const pos = surfacePosition(surface);
+    if (!pos) continue;
+    updates.push({ surface, ...pos });
   }
   for (const { surface, x, y, width, height } of updates) {
     const key = x + "," + y;
@@ -124,7 +172,10 @@ window.addEventListener("nimble-glass-frame", () => {
 const observer = new ResizeObserver(alignBackdrop);
 observer.observe(document.body);
 observer.observe(wallpaper);
-for (const surface of surfaces) observer.observe(surface);
+for (const surface of document.querySelectorAll<HTMLElement>(GLASS_SURFACE_SELECTOR)) {
+  observedSurfaces.add(surface);
+  observer.observe(surface);
+}
 new MutationObserver(alignBackdrop).observe(wallpaper, { childList: true });
 const changes = new MutationObserver(alignBackdrop);
 changes.observe(root, { attributes: true, attributeFilter: ["data-glass-style", "data-docked-chrome"] });
