@@ -3212,32 +3212,46 @@ pub mod linux {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
 
+            type AppliedShieldsEntry = (SiteShieldsConfig, u64, u64);
+
             thread_local! {
-                static APPLIED_STATE: RefCell<HashMap<usize, (SiteShieldsConfig, u64)>> =
+                static APPLIED_STATE: RefCell<HashMap<usize, AppliedShieldsEntry>> =
                     RefCell::new(HashMap::new());
             }
 
+            let mut filter_hasher = DefaultHasher::new();
+            self.custom_source.hash(&mut filter_hasher);
+            self.enabled_lists.hash(&mut filter_hasher);
+            self.generation.hash(&mut filter_hasher);
+            self.standard_chunks_fp.hash(&mut filter_hasher);
+            self.strict_chunks_fp.hash(&mut filter_hasher);
+            let filter_hash = filter_hasher.finish();
+
             let url_host_key = host_from_url(url).unwrap_or_default();
-            let mut hasher = DefaultHasher::new();
-            self.custom_source.hash(&mut hasher);
-            self.enabled_lists.hash(&mut hasher);
-            self.generation.hash(&mut hasher);
-            self.standard_chunks_fp.hash(&mut hasher);
-            self.strict_chunks_fp.hash(&mut hasher);
-            url_host_key.hash(&mut hasher);
-            let state_hash = hasher.finish();
+            let mut full_hasher = DefaultHasher::new();
+            filter_hash.hash(&mut full_hasher);
+            url_host_key.hash(&mut full_hasher);
+            let full_hash = full_hasher.finish();
             let ptr = manager.as_ptr() as usize;
 
-            let already_synced = APPLIED_STATE.with(|map| {
-                map.borrow().get(&ptr).is_some_and(|(prev_cfg, prev_hash)| {
-                    prev_cfg == config && *prev_hash == state_hash
-                })
+            let (already_synced, filters_changed) = APPLIED_STATE.with(|map| {
+                if let Some((prev_cfg, prev_filter_hash, prev_full_hash)) = map.borrow().get(&ptr) {
+                    if prev_cfg == config && *prev_full_hash == full_hash {
+                        return (true, false);
+                    }
+                    let same_filters = prev_cfg == config && *prev_filter_hash == filter_hash;
+                    (false, !same_filters)
+                } else {
+                    (false, true)
+                }
             });
             if already_synced {
                 return false;
             }
 
-            manager.remove_all_filters();
+            if filters_changed {
+                manager.remove_all_filters();
+            }
             manager.remove_all_scripts();
             manager.remove_all_style_sheets();
             manager.add_style_sheet(&self.selection_style);
@@ -3247,7 +3261,7 @@ pub mod linux {
                 if m.len() > 256 {
                     m.clear();
                 }
-                m.insert(ptr, (config.clone(), state_hash));
+                m.insert(ptr, (config.clone(), filter_hash, full_hash));
             });
 
             if !config.enabled {
@@ -3256,43 +3270,47 @@ pub mod linux {
 
             match config.level {
                 BlockingLevel::Off => {
-                    if let Some(ref custom) = self.custom {
+                    if filters_changed && let Some(ref custom) = self.custom {
                         add_filter_to_manager(manager, custom);
                     }
                 }
                 BlockingLevel::Standard => {
-                    if !self.standard_chunks.is_empty() {
-                        for chunk in &self.standard_chunks {
-                            add_filter_to_manager(manager, chunk);
-                        }
-                    } else {
-                        add_filter_to_manager(manager, &self.standard_fallback);
-                        if let Some(ref custom) = self.custom {
-                            add_filter_to_manager(manager, custom);
+                    if filters_changed {
+                        if !self.standard_chunks.is_empty() {
+                            for chunk in &self.standard_chunks {
+                                add_filter_to_manager(manager, chunk);
+                            }
+                        } else {
+                            add_filter_to_manager(manager, &self.standard_fallback);
+                            if let Some(ref custom) = self.custom {
+                                add_filter_to_manager(manager, custom);
+                            }
                         }
                     }
                     manager.add_script(&self.isolated_script);
                     manager.add_script(&self.youtube_main_script);
                 }
                 BlockingLevel::Strict => {
-                    if !self.strict_chunks.is_empty() {
-                        for chunk in &self.strict_chunks {
-                            add_filter_to_manager(manager, chunk);
-                        }
-                    } else if !self.standard_chunks.is_empty() {
-                        for chunk in &self.standard_chunks {
-                            add_filter_to_manager(manager, chunk);
-                        }
-                        if let Some(ref strict) = self.strict_fallback {
-                            add_filter_to_manager(manager, strict);
-                        }
-                    } else {
-                        add_filter_to_manager(manager, &self.standard_fallback);
-                        if let Some(ref strict) = self.strict_fallback {
-                            add_filter_to_manager(manager, strict);
-                        }
-                        if let Some(ref custom) = self.custom {
-                            add_filter_to_manager(manager, custom);
+                    if filters_changed {
+                        if !self.strict_chunks.is_empty() {
+                            for chunk in &self.strict_chunks {
+                                add_filter_to_manager(manager, chunk);
+                            }
+                        } else if !self.standard_chunks.is_empty() {
+                            for chunk in &self.standard_chunks {
+                                add_filter_to_manager(manager, chunk);
+                            }
+                            if let Some(ref strict) = self.strict_fallback {
+                                add_filter_to_manager(manager, strict);
+                            }
+                        } else {
+                            add_filter_to_manager(manager, &self.standard_fallback);
+                            if let Some(ref strict) = self.strict_fallback {
+                                add_filter_to_manager(manager, strict);
+                            }
+                            if let Some(ref custom) = self.custom {
+                                add_filter_to_manager(manager, custom);
+                            }
                         }
                     }
                     manager.add_script(&self.isolated_script);
@@ -3350,20 +3368,22 @@ pub mod linux {
                 }
             }
 
-            if config.https_upgrade
-                && let Some(ref https_upgrade) = self.https_upgrade
-            {
-                add_filter_to_manager(manager, https_upgrade);
-            }
-            if config.block_scripts
-                && let Some(ref block_scripts) = self.block_scripts
-            {
-                add_filter_to_manager(manager, block_scripts);
-            }
-            if config.block_third_party_cookies
-                && let Some(ref block_3p_cookies) = self.block_3p_cookies
-            {
-                add_filter_to_manager(manager, block_3p_cookies);
+            if filters_changed {
+                if config.https_upgrade
+                    && let Some(ref https_upgrade) = self.https_upgrade
+                {
+                    add_filter_to_manager(manager, https_upgrade);
+                }
+                if config.block_scripts
+                    && let Some(ref block_scripts) = self.block_scripts
+                {
+                    add_filter_to_manager(manager, block_scripts);
+                }
+                if config.block_third_party_cookies
+                    && let Some(ref block_3p_cookies) = self.block_3p_cookies
+                {
+                    add_filter_to_manager(manager, block_3p_cookies);
+                }
             }
             true
         }

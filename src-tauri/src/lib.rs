@@ -7046,6 +7046,74 @@ fn is_embedded_helper_iframe_url(raw_url: &str) -> bool {
         || host_matches_domain(&h, "static.microsoft")
 }
 
+/// Returns `true` when `raw_url` should have Linux WebKitGTK WebRTC (`RTCPeerConnection`)
+/// enabled. WebKitGTK 2.54 + `librice 0.4.3` can abort `WebKitWebProcess` when fraud/fingerprinting
+/// SDKs (e.g., `api.sardine.ai` on login pages) open rapid STUN `RTCPeerConnection` probes, so
+/// WebRTC stays disabled on ordinary sites and is enabled automatically for calling/conferencing
+/// apps, local development origins, or any site where the user grants camera/microphone access.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_enable_linux_webrtc_for_url(raw_url: &str, mic_or_cam_allowed: bool) -> bool {
+    if mic_or_cam_allowed {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    if is_meeting_platform_host(&h) {
+        return true;
+    }
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+        || host_matches_domain(&h, "discord.com")
+        || host_matches_domain(&h, "messenger.com")
+        || host_matches_domain(&h, "facebook.com")
+        || host_matches_domain(&h, "whatsapp.com")
+        || host_matches_domain(&h, "telegram.org")
+        || host_matches_domain(&h, "slack.com")
+        || host_matches_domain(&h, "chime.aws")
+        || host_matches_domain(&h, "daily.co")
+        || host_matches_domain(&h, "livekit.io")
+        || host_matches_domain(&h, "livekit.cloud")
+        || host_matches_domain(&h, "talky.io")
+        || host_matches_domain(&h, "around.co")
+        || host_matches_domain(&h, "vdo.ninja")
+        || host_matches_domain(&h, "webrtc.org")
+}
+
+#[cfg(target_os = "linux")]
+fn sync_webview_webrtc_for_url(
+    app: &AppHandle,
+    win: &str,
+    wv: &webkit2gtk::WebView,
+    raw_url: &str,
+) {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+
+    if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+        return;
+    }
+    if is_embedded_helper_iframe_url(raw_url) {
+        return;
+    }
+    let mic_or_cam_allowed = {
+        let state = app.state::<ShellState>();
+        let (_, perms) = site_permissions_for_window_url(&state, win, raw_url);
+        perms.camera == PermissionState::Allow || perms.microphone == PermissionState::Allow
+    };
+    let want_webrtc = should_enable_linux_webrtc_for_url(raw_url, mic_or_cam_allowed);
+    if let Some(settings) = WebViewExt::settings(wv)
+        && settings.enables_webrtc() != want_webrtc
+    {
+        settings.set_enable_webrtc(want_webrtc);
+    }
+}
+
 /// Returns the Linux WebKitGTK User-Agent for `raw_url`.
 ///
 /// Defaults to an engine-honest Linux WebKit/Safari identity (`LINUX_SAFARI_USER_AGENT`) that
@@ -7825,7 +7893,11 @@ fn apply_content_webview_settings(settings: &webkit2gtk::Settings) {
     settings.set_enable_mediasource(true);
     settings.set_enable_media_capabilities(true);
     settings.set_enable_media_stream(true);
-    settings.set_enable_webrtc(true);
+    // Keep WebRTC disabled by default on general web pages to prevent third-party IP-leak
+    // fingerprinting probes (e.g. `api.sardine.ai`) from triggering WebKitGTK/librice crashes;
+    // `sync_webview_webrtc_for_url` enables WebRTC automatically for meeting/calling platforms,
+    // localhost, and any site granted camera or microphone permission.
+    settings.set_enable_webrtc(false);
     settings.set_enable_encrypted_media(true);
     settings.set_enable_webaudio(true);
     settings.set_media_playback_allows_inline(true);
@@ -9744,6 +9816,7 @@ fn attach_webkit_policy_and_new_window(
             if !is_embedded_iframe {
                 sync_webview_shields_for_url(&app_for_policy, view, uri.as_str());
                 sync_webview_user_agent_for_url(view, uri.as_str());
+                sync_webview_webrtc_for_url(&app_for_policy, &win_for_policy, view, uri.as_str());
 
                 // HTTPS-first fallback warning: when HTTPS upgrade is enabled for a public
                 // cleartext `http://` site, warn clearly before falling back to HTTP unless
@@ -10030,6 +10103,7 @@ fn attach_webkit_policy_and_new_window(
         register_related_child_view(opener_wv, &child_wv);
         configure_content_webview_settings(&child_wv);
         sync_webview_user_agent_for_url(&child_wv, &initial_url);
+        sync_webview_webrtc_for_url(&app_for_create, &win_for_create, &child_wv, &initial_url);
 
         // Guard redirect chains inside newly spawned popups (e.g. `window.open("about:blank")`
         // followed by a JS redirect into an ad/affiliate popunder such as Shopee) before showing.
@@ -10306,9 +10380,12 @@ fn open_related_popup_window(
     {
         let win_ref = popup_win.downgrade();
         popup_wv.connect_close(move |_| {
-            if let Some(window) = win_ref.upgrade() {
-                window.close();
-            }
+            let win_deferred = win_ref.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(window) = win_deferred.upgrade() {
+                    window.close();
+                }
+            });
         });
     }
 
@@ -11991,22 +12068,45 @@ fn attach_webkit_content_signals_on_view(
             };
 
             if !is_visible {
-                // Background tab crashed: cleanly retire the dead WebView and mark the tab
-                // for automatic reload on next activation instead of leaving a dead blank page.
-                backdrop::detach(&app_h, &w, id);
-                remove_linux_content_tab(&app_h, &w, id, true);
-                sync_shell_after_mutation(&app_h, &state, &w, |inner| {
-                    if inner.snapshot.active_tab == id
-                        || !inner.snapshot.tabs.iter().any(|t| t.id == id)
-                    {
+                // Background tab crashed: defer WebView teardown to an idle callback so
+                // WebKitGTK finishes unwinding `webkitWebViewWebProcessTerminated` before the
+                // widget is unparented and freed (preventing a use-after-free SIGSEGV).
+                let app_deferred = app_h.clone();
+                let win_deferred = w.clone();
+                let view_guard = view.clone();
+                glib::idle_add_local_once(move || {
+                    let state = app_deferred.state::<ShellState>();
+                    let still_hidden = {
+                        let browser = state.browser.lock().expect("shell state lock poisoned");
+                        browser.windows.get(&win_deferred).is_some_and(|inner| {
+                            inner.snapshot.tabs.iter().any(|t| t.id == id)
+                                && inner.snapshot.active_tab != id
+                                && !inner
+                                    .snapshot
+                                    .visible_split()
+                                    .is_some_and(|pair| pair.contains(id))
+                        })
+                    };
+                    if !still_hidden {
+                        drop(view_guard);
                         return;
                     }
-                    inner.navigated_tabs.remove(&id);
-                    inner.pending_restore_urls.insert(id, url);
-                    if let Some(nav) = inner.background_navigation.get_mut(&id) {
-                        nav.is_loading = false;
-                        nav.load_progress = 0.0;
-                    }
+                    backdrop::detach(&app_deferred, &win_deferred, id);
+                    remove_linux_content_tab(&app_deferred, &win_deferred, id, true);
+                    drop(view_guard);
+                    sync_shell_after_mutation(&app_deferred, &state, &win_deferred, |inner| {
+                        if inner.snapshot.active_tab == id
+                            || !inner.snapshot.tabs.iter().any(|t| t.id == id)
+                        {
+                            return;
+                        }
+                        inner.navigated_tabs.remove(&id);
+                        inner.pending_restore_urls.insert(id, url);
+                        if let Some(nav) = inner.background_navigation.get_mut(&id) {
+                            nav.is_loading = false;
+                            nav.load_progress = 0.0;
+                        }
+                    });
                 });
                 return;
             }
@@ -12036,7 +12136,11 @@ fn attach_webkit_content_signals_on_view(
                     &[],
                     dark_theme,
                 );
-                view.load_alternate_html(&html, url.as_str(), None);
+                let view_for_err = view.clone();
+                let uri = url.to_string();
+                glib::idle_add_local_once(move || {
+                    view_for_err.load_alternate_html(&html, &uri, None);
+                });
             } else {
                 let view_for_reload = view.clone();
                 let uri = url.to_string();
@@ -12162,6 +12266,7 @@ fn create_content_with_session(
             place_native_content_view(&handle, &win, id, &view, fresh_bounds)?;
             attach_webkit_content_signals_on_view(&handle, &win, &view, id, true);
             sync_webview_user_agent_for_url(&view, url.as_str());
+            sync_webview_webrtc_for_url(&handle, &win, &view, url.as_str());
             apply_tab_mute(&handle, &win, id, Some(url.as_str()));
             backdrop::attach_webkit(&handle, &win, &view, id);
 
@@ -12177,6 +12282,7 @@ fn create_content_with_session(
                 {
                     if let Some(item_uri) = item.uri() {
                         sync_webview_user_agent_for_url(&view, item_uri.as_str());
+                        sync_webview_webrtc_for_url(&handle, &win, &view, item_uri.as_str());
                     }
                     view.go_to_back_forward_list_item(&item);
                     return Ok(());
@@ -27991,6 +28097,38 @@ mod tests {
             "https://teams.microsoft.com/v2/"
         ));
 
+        // WebRTC stays disabled on general/login pages to prevent third-party IP-leak probes
+        // (e.g. `api.sardine.ai`) from crashing WebKitGTK/librice, and enables automatically for
+        // meeting/calling apps, localhost, or any site granted camera/microphone permission.
+        assert!(!should_enable_linux_webrtc_for_url(
+            "https://vercel.com/login",
+            false
+        ));
+        assert!(!should_enable_linux_webrtc_for_url(
+            "https://accounts.google.com/gsi/iframe/select",
+            false
+        ));
+        assert!(!should_enable_linux_webrtc_for_url(
+            "https://api.sardine.ai/assets/collector.html",
+            false
+        ));
+        assert!(should_enable_linux_webrtc_for_url(
+            "https://meet.google.com/abc-defg-hij",
+            false
+        ));
+        assert!(should_enable_linux_webrtc_for_url(
+            "https://discord.com/channels/@me",
+            false
+        ));
+        assert!(should_enable_linux_webrtc_for_url(
+            "http://localhost:3000/call",
+            false
+        ));
+        assert!(should_enable_linux_webrtc_for_url(
+            "https://call.custom-app.example/room",
+            true
+        ));
+
         run_on_test_gtk_thread(|| {
             if gtk::init().is_err() {
                 eprintln!("Skipping WebKitGTK content settings test without a display");
@@ -28007,7 +28145,7 @@ mod tests {
             assert!(settings.enables_mediasource());
             assert!(settings.enables_media_capabilities());
             assert!(settings.enables_media_stream());
-            assert!(settings.enables_webrtc());
+            assert!(!settings.enables_webrtc());
             assert!(settings.enables_encrypted_media());
             assert!(settings.enables_webaudio());
             assert!(settings.is_media_playback_allows_inline());
