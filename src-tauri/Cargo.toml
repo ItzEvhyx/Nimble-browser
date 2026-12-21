@@ -35,7 +35,7 @@ qrcode = { version = "=0.15.0", default-features = false }
 sha2 = "=0.11.3"
 aes-gcm = "=0.10.3"
 arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }
-getrandom = "=0.3.4"
+getrandom = "=0.4.3"
 keyring = { version = "=3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 sysinfo = { version = "=0.33.1", default-features = false, features = ["system"] }
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
