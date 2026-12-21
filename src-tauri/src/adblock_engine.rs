@@ -28,7 +28,7 @@ use crate::shields::{
     self, BlockingLevel, CAPTCHA_CHALLENGE_DOMAINS, STANDARD_BLOCKED_DOMAINS, STRICT_EXTRA_DOMAINS,
 };
 
-const ENGINE_CACHE_SCHEMA_VERSION: &str = "nimble-adblock-v3-0.13.11";
+const ENGINE_CACHE_SCHEMA_VERSION: &str = "nimble-adblock-v4-0.13.11";
 /// Keep every WebKit Content Blocker JSON chunk comfortably below WebKit's 150,000 hard limit
 /// so compilation stays fast and never triggers "Too many rules in JSON array".
 pub const WEBKIT_MAX_RULES_PER_CHUNK: usize = 55_000;
@@ -72,6 +72,9 @@ fn supplemental_standard_rules() -> String {
          /afu.php\n\
          /ut/hb.php\n",
     );
+    // The comix.* interval scriptlet causes comix.li to reload during startup.
+    // Exempt only that invocation, keeping popup, cosmetic and network rules active.
+    out.push_str("comix.li#@#+js(nosiif, localStorage[)\n");
     out
 }
 
@@ -999,6 +1002,23 @@ mod tests {
                 .iter()
                 .any(|s| s == ".custom-banner")
         );
+
+        // The cached engines must exclude only the timer hook that loops Comix startup.
+        for level in [BlockingLevel::Standard, BlockingLevel::Strict] {
+            let comix = rt2.plan_cosmetic_for_url("https://comix.li/", level);
+            assert!(!comix.injected_script.contains("window.setInterval"));
+            assert!(comix.injected_script.contains("!comix."));
+            assert!(comix.hide_selectors.iter().any(|s| s == ".home-banner"));
+            assert_ne!(
+                rt2.evaluate_network_request(
+                    "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+                    "https://comix.li/",
+                    "script",
+                    level,
+                ),
+                NetworkDecision::Allow
+            );
+        }
 
         // YouTube gets uBO cosmetic selectors & scriptlets from EasyList/uAssets.
         let yt_cosmetic = rt2.plan_cosmetic_for_url(
