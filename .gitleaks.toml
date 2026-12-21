@@ -81,3 +81,13 @@ regexes = [
   '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ0ZXN0In0\.sigValue987654\\n$''',
   '''^sk_live_synthetic123456789$''',
 ]
+
+# Public minisign verifying key (same public key published in src-tauri/tauri.conf.json).
+[[allowlists]]
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(?:^|/)scripts/audit\-release\-config\.mjs$''']
+regexTarget = "secret"
+regexes = [
+  '''^RWRNTjtudI8CnfZR69FTrWf7\+/RykQCrKtTmyt9LBxcU\+kbMCMSiq\+PR$''',
+]
