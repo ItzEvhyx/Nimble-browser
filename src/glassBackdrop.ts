@@ -20,6 +20,7 @@ const GLASS_SURFACE_SELECTOR = [
   ".extension-notice-host",
 ].join(", ");
 
+const MAX_LENS_DIMENSION = 480;
 const controls = new Set(document.querySelectorAll<HTMLElement>(".top-row .floating-glass"));
 const observedSurfaces = new WeakSet<HTMLElement>();
 const root = document.documentElement;
@@ -28,10 +29,12 @@ const lastOffsets = new WeakMap<HTMLElement, string>();
 const lenses = new Map<HTMLElement, {
   canvas: HTMLCanvasElement;
   key: string;
+  sampleKey: string;
   samples: Uint32Array;
   image: HTMLImageElement;
 }>();
 let pageImage: HTMLImageElement | null = null;
+let alignQueued = false;
 
 interface Source {
   image: HTMLImageElement;
@@ -42,7 +45,6 @@ interface Source {
 }
 
 function sourceBounds(): Source | null {
-  if (root.dataset.dockedChrome === "true") return null;
   if (document.body.dataset.internalPage === "true") {
     const image = wallpaper.lastElementChild;
     if (!(image instanceof HTMLImageElement) || !image.naturalWidth) return null;
@@ -57,38 +59,73 @@ function sourceBounds(): Source | null {
   if (!pageImage?.naturalWidth || !root.hasAttribute("data-glass-backdrop")) return null;
   const bleed = parseFloat(root.style.getPropertyValue("--glass-image-bleed"));
   const [width, height] = root.style.getPropertyValue("--glass-image-size").split(" ").map(parseFloat);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || !width || !height) return null;
   return { image: pageImage, width, height, left: -bleed, top: -bleed };
+}
+
+function removeLens(surface: HTMLElement): void {
+  const existing = lenses.get(surface);
+  if (!existing) return;
+  existing.canvas.remove();
+  lenses.delete(surface);
+}
+
+function surfaceBevelRadius(surface: HTMLElement, width: number, height: number, isControl: boolean): number | undefined {
+  if (isControl) return undefined;
+  const raw = parseFloat(getComputedStyle(surface).borderTopLeftRadius);
+  const corner = Number.isFinite(raw) && raw > 0 ? raw : 18;
+  return Math.min(Math.max(corner + 8, 22), 34, Math.min(width, height) / 2);
 }
 
 const buffer = document.createElement("canvas");
 const context = buffer.getContext("2d", { willReadFrequently: true });
-function paintLens(surface: HTMLElement, source: Source, x: number, y: number, width: number, height: number): void {
+function paintLens(
+  surface: HTMLElement,
+  source: Source,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  isControl: boolean,
+): void {
   if (!context || !width || !height) return;
   const liquid = root.dataset.glassStyle === "liquid-glass";
-  const key = [width, height, liquid, x, y, source.left, source.top, source.width, source.height].join(",");
+  const scale = Math.min(1, MAX_LENS_DIMENSION / Math.max(width, height));
+  const cw = Math.max(2, Math.round(width * scale));
+  const ch = Math.max(2, Math.round(height * scale));
+  const logicalBevel = surfaceBevelRadius(surface, width, height, isControl);
+  const bevel = logicalBevel !== undefined ? Math.max(2, Math.round(logicalBevel * scale)) : undefined;
+  const sampleKey = [cw, ch, bevel ?? "pill", liquid].join(",");
+  const key = [sampleKey, x, y, source.left, source.top, source.width, source.height].join(",");
   const last = lenses.get(surface);
   if (last?.key === key && last.image === source.image) return;
   const canvas = last?.canvas ?? document.createElement("canvas");
   const output = canvas.getContext("2d");
   if (!output) return;
-  const samples = last?.key === key ? last.samples : lensSamples(width, height, liquid);
+  const samples = last?.sampleKey === sampleKey ? last.samples : lensSamples(cw, ch, liquid, bevel);
   if (!last) {
     canvas.className = "glass-lens";
     canvas.setAttribute("aria-hidden", "true");
   }
-  if (canvas.width !== width) canvas.width = width;
-  if (canvas.height !== height) canvas.height = height;
-  if (buffer.width !== width) buffer.width = width;
-  if (buffer.height !== height) buffer.height = height;
-  context.clearRect(0, 0, width, height);
-  context.drawImage(source.image, source.left - x, source.top - y, source.width, source.height);
-  const pixels = new Uint32Array(context.getImageData(0, 0, width, height).data.buffer);
-  const result = output.createImageData(width, height);
+  if (canvas.width !== cw) canvas.width = cw;
+  if (canvas.height !== ch) canvas.height = ch;
+  if (buffer.width !== cw) buffer.width = cw;
+  if (buffer.height !== ch) buffer.height = ch;
+  context.clearRect(0, 0, cw, ch);
+  context.drawImage(
+    source.image,
+    (source.left - x) * scale,
+    (source.top - y) * scale,
+    source.width * scale,
+    source.height * scale,
+  );
+  const pixels = new Uint32Array(context.getImageData(0, 0, cw, ch).data.buffer);
+  const result = output.createImageData(cw, ch);
   const dest = new Uint32Array(result.data.buffer);
   for (let i = 0; i < samples.length; i++) dest[i] = pixels[samples[i]];
   output.putImageData(result, 0, 0);
-  if (!last) surface.prepend(canvas);
-  lenses.set(surface, { canvas, samples, key, image: source.image });
+  if (!canvas.isConnected || canvas.parentElement !== surface) surface.prepend(canvas);
+  lenses.set(surface, { canvas, samples, sampleKey, key, image: source.image });
 }
 
 function surfacePosition(surface: HTMLElement): { x: number; y: number; width: number; height: number } | null {
@@ -124,6 +161,8 @@ function surfacePosition(surface: HTMLElement): { x: number; y: number; width: n
 
 export function alignBackdrop(): void {
   const source = sourceBounds();
+  const docked = root.dataset.dockedChrome === "true";
+  const liquid = root.dataset.glassStyle === "liquid-glass";
   if (!source) {
     for (const { canvas } of lenses.values()) canvas.remove();
     lenses.clear();
@@ -131,26 +170,51 @@ export function alignBackdrop(): void {
   }
   // Batch all reads before writes to prevent forced synchronous layout thrashing.
   const surfaces = document.querySelectorAll<HTMLElement>(GLASS_SURFACE_SELECTOR);
+  const activeLensSurfaces = new Set<HTMLElement>();
   const updates = [];
   for (const surface of surfaces) {
     if (!observedSurfaces.has(surface)) {
       observedSurfaces.add(surface);
       observer.observe(surface);
     }
-    if (!controls.has(surface) && !pageImage) continue;
+    const isControl = controls.has(surface);
+    const needsLensCheck = Boolean(source) && (isControl ? !docked : liquid);
+    if (!isControl && !pageImage && !needsLensCheck) continue;
     const pos = surfacePosition(surface);
     if (!pos) continue;
-    updates.push({ surface, ...pos });
+    const scrollable = !isControl && surface.scrollHeight > surface.clientHeight + 4;
+    const coveredBySource = Boolean(
+      source &&
+      pos.y + pos.height <= source.top + source.height + 8 &&
+      pos.x + pos.width <= source.left + source.width + 8,
+    );
+    const shouldPaintLens = needsLensCheck && !scrollable && coveredBySource;
+    updates.push({ surface, ...pos, isControl, shouldPaintLens });
   }
-  for (const { surface, x, y, width, height } of updates) {
+  for (const { surface, x, y, width, height, isControl, shouldPaintLens } of updates) {
     const key = x + "," + y;
     if (lastOffsets.get(surface) !== key) {
       lastOffsets.set(surface, key);
       surface.style.setProperty("--glass-x", x + "px");
       surface.style.setProperty("--glass-y", y + "px");
     }
-    if (source && controls.has(surface)) paintLens(surface, source, x, y, width, height);
+    if (source && shouldPaintLens) {
+      activeLensSurfaces.add(surface);
+      paintLens(surface, source, x, y, width, height, isControl);
+    }
   }
+  for (const surface of Array.from(lenses.keys())) {
+    if (!activeLensSurfaces.has(surface)) removeLens(surface);
+  }
+}
+
+function scheduleAlign(): void {
+  if (alignQueued) return;
+  alignQueued = true;
+  requestAnimationFrame(() => {
+    alignQueued = false;
+    alignBackdrop();
+  });
 }
 
 // Reuse the native sampler's already blurred, throttled frame. No extra page snapshots.
@@ -176,8 +240,12 @@ for (const surface of document.querySelectorAll<HTMLElement>(GLASS_SURFACE_SELEC
   observedSurfaces.add(surface);
   observer.observe(surface);
 }
-new MutationObserver(alignBackdrop).observe(wallpaper, { childList: true });
-const changes = new MutationObserver(alignBackdrop);
+new MutationObserver(scheduleAlign).observe(wallpaper, { childList: true });
+const changes = new MutationObserver(scheduleAlign);
 changes.observe(root, { attributes: true, attributeFilter: ["data-glass-style", "data-docked-chrome"] });
-changes.observe(document.body, { attributes: true, attributeFilter: ["data-internal-page"] });
+changes.observe(document.body, {
+  attributes: true,
+  subtree: true,
+  attributeFilter: ["data-internal-page", "hidden", "open", "data-phase"],
+});
 alignBackdrop();

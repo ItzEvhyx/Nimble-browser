@@ -19,6 +19,23 @@ test("glass refraction leaves the center stable and bends both edges symmetrical
   }
 });
 
+test("rounded-rectangle liquid glass containers keep the interior clear and warp the outer bevel rim", () => {
+  const width = 240;
+  const height = 260;
+  const bevel = 28;
+  const samples = lensSamples(width, height, true, bevel);
+  // Interior pixels well inside the bevel remain identity-mapped for clear readability.
+  for (const [x, y] of [[120, 130], [60, 80], [180, 190]]) {
+    assert.equal(samples[y * width + x], y * width + x);
+  }
+  // Top, bottom, left, and right perimeter edges refract inward symmetrically.
+  assert.ok(samples[120] > 120);
+  assert.ok(samples[(height - 1) * width + 120] < (height - 1) * width + 120);
+  assert.ok(samples[130 * width] > 130 * width);
+  assert.ok(samples[130 * width + (width - 1)] < 130 * width + (width - 1));
+  assert.ok(samples.every(index => index < samples.length));
+});
+
 test("all popup, dropdown, modal, and floating containers adapt to the active glass style", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   const backdropTs = readFileSync(new URL("../src/glassBackdrop.ts", import.meta.url), "utf8");

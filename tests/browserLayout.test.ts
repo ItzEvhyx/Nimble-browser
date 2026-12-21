@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -42,4 +43,20 @@ test("Save and restart commit gating disables when draft equals applied or while
   assert.equal(canCommitBrowserLayout("nimble-floating", "nimble-floating", false), false);
   assert.equal(canCommitBrowserLayout("nimble-floating", "compact", false), true);
   assert.equal(canCommitBrowserLayout("nimble-floating", "compact", true), false);
+});
+
+test("Compact mode widens the address bar and scrolls tabs horizontally after 7 tabs", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /:root\[data-browser-layout="compact"\] body\[data-tab-layout="horizontal"\]:not\(\[data-fullscreen="true"\]\) #omnibox\s*\{[\s\S]*?clamp\(210px, 24vw, 420px\)/,
+  );
+  assert.match(
+    css,
+    /:root\[data-browser-layout="compact"\] body\[data-tab-layout="horizontal"\]:not\(\[data-fullscreen="true"\]\) #tab-strip\s*\{[\s\S]*?container-type: inline-size;/,
+  );
+  assert.match(
+    css,
+    /:root\[data-browser-layout="compact"\] body\[data-tab-layout="horizontal"\]:not\(\[data-fullscreen="true"\]\) \.browser-tab:not\(\.is-pinned\)\s*\{[\s\S]*?calc\(\(100cqi - 38px\) \/ 7\)/,
+  );
 });

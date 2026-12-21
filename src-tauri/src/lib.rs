@@ -19780,18 +19780,18 @@ window.popup.csd decoration {
 menu,
 .context-menu {
   background-color: transparent;
-  background-image: linear-gradient(172deg, rgba(60, 65, 78, 0.78), rgba(18, 20, 28, 0.86) 58%, rgba(42, 46, 58, 0.80));
+  background-image: linear-gradient(164deg, rgba(255, 255, 255, 0.16), rgba(14, 18, 26, 0.34) 48%, rgba(168, 198, 238, 0.14));
   box-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.48),
-    inset 0 -1px 2px rgba(255, 255, 255, 0.28),
-    inset 0 -8px 14px -10px rgba(206, 232, 255, 0.24);
+    inset 0 1px 1px rgba(255, 255, 255, 0.56),
+    inset 0 -1px 2px rgba(255, 255, 255, 0.32),
+    inset 0 -8px 14px -10px rgba(206, 232, 255, 0.28);
   margin: 0;
-  color: #f6f6f6;
+  color: #f8f9fc;
   border-style: solid;
   border-width: 1px;
-  border-color: rgba(255, 255, 255, 0.36);
+  border-color: rgba(255, 255, 255, 0.42);
   border-top-color: rgba(255, 255, 255, 0.80);
-  border-bottom-color: rgba(255, 255, 255, 0.56);
+  border-bottom-color: rgba(255, 255, 255, 0.52);
   border-radius: 16px;
   padding: 8px;
   font-family: "DM Sans", sans-serif;
@@ -19827,6 +19827,7 @@ menu menuitem label,
   margin: 0;
   padding: 0;
   font-weight: 500;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.52);
 }
 menu menuitem accelerator,
 .context-menu menuitem accelerator {
@@ -19961,18 +19962,18 @@ window.popup.csd decoration {
 menu,
 .context-menu {
   background-color: transparent;
-  background-image: linear-gradient(172deg, rgba(255, 255, 255, 0.84), rgba(226, 233, 248, 0.80) 62%, rgba(255, 255, 255, 0.82));
+  background-image: linear-gradient(164deg, rgba(255, 255, 255, 0.44), rgba(226, 236, 252, 0.28) 52%, rgba(255, 255, 255, 0.36));
   box-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.92),
-    inset 0 -1px 2px rgba(255, 255, 255, 0.56),
-    inset 0 -8px 14px -10px rgba(175, 208, 255, 0.26);
+    inset 0 1px 1px rgba(255, 255, 255, 0.94),
+    inset 0 -1px 2px rgba(255, 255, 255, 0.62),
+    inset 0 -8px 14px -10px rgba(175, 208, 255, 0.28);
   margin: 0;
-  color: #18181c;
+  color: #14151a;
   border-style: solid;
   border-width: 1px;
   border-color: rgba(255, 255, 255, 0.72);
   border-top-color: rgba(255, 255, 255, 0.98);
-  border-bottom-color: rgba(24, 24, 30, 0.22);
+  border-bottom-color: rgba(255, 255, 255, 0.58);
   border-radius: 16px;
   padding: 8px;
   font-family: "DM Sans", sans-serif;
@@ -20008,6 +20009,7 @@ menu menuitem label,
   margin: 0;
   padding: 0;
   font-weight: 500;
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.58);
 }
 menu menuitem accelerator,
 .context-menu menuitem accelerator {

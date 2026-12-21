@@ -4901,6 +4901,14 @@ async function init(): Promise<void> {
     tabHoverPreview.close();
     syncChromeInput();
   }, { passive: true });
+  tabStrip.addEventListener("wheel", (event) => {
+    if (event.ctrlKey || document.body.dataset.tabLayout !== "horizontal") return;
+    if (tabStrip.scrollWidth <= tabStrip.clientWidth + 1) return;
+    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    if (!delta) return;
+    event.preventDefault();
+    tabStrip.scrollLeft += delta;
+  }, { passive: false });
   document.addEventListener("pointerdown", () => tabHoverPreview.close(), true);
   document.addEventListener("keydown", () => tabHoverPreview.close(), true);
   document.addEventListener("contextmenu", () => tabHoverPreview.close(), true);

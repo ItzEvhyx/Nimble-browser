@@ -28,8 +28,16 @@ const STEADY_RESAMPLE_INTERVAL: Duration = Duration::from_millis(1200);
 const LOADING_RESAMPLE_INTERVAL: Duration = Duration::from_millis(1600);
 const TOOLBAR_SETTLE: Duration = Duration::from_millis(120);
 const GESTURE_SETTLE: Duration = Duration::from_millis(600);
-const DOWNSAMPLE: f64 = 6.0;
+const FROSTED_DOWNSAMPLE: f64 = 6.0;
+const LIQUID_DOWNSAMPLE: f64 = 2.0;
 const BLEED: f64 = 48.0;
+
+fn downsample_for_style(style: GlassStyle) -> f64 {
+    match style {
+        GlassStyle::FrostedGlass => FROSTED_DOWNSAMPLE,
+        GlassStyle::LiquidGlass => LIQUID_DOWNSAMPLE,
+    }
+}
 // Skip blur + JPEG encode + shell repaint when the sampled strip under the glass
 // changed by less than 2/255 on average (e.g. animations below the floating toolbar).
 const MEAN_DIFF_THRESHOLD: f64 = 2.0;
@@ -496,7 +504,12 @@ fn start_sampler_loop(app: AppHandle, win: String) {
                         .ok()
                         .and_then(|surface| ImageSurface::try_from(surface).ok());
                     let frame = snapshot.and_then(|surface| {
-                        extract_downsampled_rgb(&surface, target.content, target.surface)
+                        extract_downsampled_rgb(
+                            &surface,
+                            target.content,
+                            target.surface,
+                            target.style,
+                        )
                     });
 
                     let should_encode = COORDINATORS.with(|cell| {
@@ -587,9 +600,11 @@ fn extract_downsampled_rgb(
     snapshot: &ImageSurface,
     content: LogicalRect,
     shell: LogicalRect,
+    style: GlassStyle,
 ) -> Option<RawFrame> {
-    let width = ((shell.width + 2.0 * BLEED) / DOWNSAMPLE).ceil() as i32;
-    let height = ((shell.height + 2.0 * BLEED) / DOWNSAMPLE).ceil() as i32;
+    let downsample = downsample_for_style(style);
+    let width = ((shell.width + 2.0 * BLEED) / downsample).ceil() as i32;
+    let height = ((shell.height + 2.0 * BLEED) / downsample).ceil() as i32;
     if width <= 0 || height <= 0 || snapshot.width() <= 0 || snapshot.height() <= 0 {
         return None;
     }
@@ -634,14 +649,15 @@ fn extract_downsampled_rgb(
 }
 
 fn blur_and_encode_jpeg(frame: RawFrame, style: GlassStyle) -> Option<String> {
-    let radius = match style {
-        GlassStyle::FrostedGlass => 15.0,
-        GlassStyle::LiquidGlass => 5.5,
+    let (radius, quality) = match style {
+        GlassStyle::FrostedGlass => (15.0f32, 78u8),
+        GlassStyle::LiquidGlass => (2.0f32, 86u8),
     };
+    let downsample = downsample_for_style(style) as f32;
     let crop = RgbImage::from_raw(frame.width, frame.height, frame.rgb)?;
-    let blurred = fast_blur(&crop, radius / DOWNSAMPLE as f32);
+    let blurred = fast_blur(&crop, radius / downsample);
     let mut image = Vec::with_capacity(8192);
-    JpegEncoder::new_with_quality(&mut image, 78)
+    JpegEncoder::new_with_quality(&mut image, quality)
         .encode_image(&blurred)
         .ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(image))
@@ -696,15 +712,21 @@ mod tests {
 
     #[test]
     fn blurs_and_encodes_downsampled_frame_to_jpeg_base64() {
-        let frame = RawFrame {
-            width: 32,
-            height: 12,
-            rgb: vec![64u8; 32 * 12 * 3],
-        };
-        let encoded = blur_and_encode_jpeg(frame, GlassStyle::FrostedGlass).expect("encoded jpeg");
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .expect("valid base64");
-        assert!(decoded.starts_with(&[0xFF, 0xD8]));
+        for style in [GlassStyle::FrostedGlass, GlassStyle::LiquidGlass] {
+            let frame = RawFrame {
+                width: 32,
+                height: 12,
+                rgb: vec![64u8; 32 * 12 * 3],
+            };
+            let encoded = blur_and_encode_jpeg(frame, style).expect("encoded jpeg");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("valid base64");
+            assert!(decoded.starts_with(&[0xFF, 0xD8]));
+        }
+        assert!(
+            downsample_for_style(GlassStyle::LiquidGlass)
+                < downsample_for_style(GlassStyle::FrostedGlass)
+        );
     }
 }
