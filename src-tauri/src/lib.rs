@@ -20336,10 +20336,14 @@ fn update_preferences(
     state.require_regular(&win)?;
     let (next_appearance, restore_session, next_prefs) = {
         let mut browser = state.browser.lock().expect("shell state lock poisoned");
+        let previous_prefs = browser.preferences.clone();
         browser.preferences.apply_update(update)?;
-        save_private_store(&state.preferences_path, |p| {
+        if let Err(err) = save_private_store(&state.preferences_path, |p| {
             browser.preferences.save_to_path(p)
-        })?;
+        }) {
+            browser.preferences = previous_prefs;
+            return Err(err);
+        }
         (
             browser.preferences.appearance,
             browser.preferences.startup == StartupPreference::RestoreSession,

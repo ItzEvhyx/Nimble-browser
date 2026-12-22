@@ -1290,4 +1290,48 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_fresh_and_upgrade_profile_hardening_are_idempotent_and_writable() {
+        let base = disposable_dir("win-layout");
+        let app_data = base.join(APP_IDENTIFIER);
+
+        // Fresh creation secures root, profiles, and profiles/default with protected per-user DACLs.
+        let report = ensure_private_app_data_layout(&app_data).expect("fresh Windows layout");
+        assert!(report.root_hardened);
+        assert_eq!(report.root_skipped_reason, None);
+        assert!(report.profile_dir_hardened);
+        assert!(report.errors.is_empty());
+
+        for dir in [
+            app_data.clone(),
+            app_data.join("profiles"),
+            app_data.join("profiles").join("default"),
+        ] {
+            assert!(
+                is_dir_already_private_and_usable(&dir).expect("verify Windows private dir"),
+                "expected protected per-user DACL on {}",
+                dir.display()
+            );
+        }
+
+        // Writing preferences and updater state inside the hardened root must succeed and overwrite.
+        let prefs_path = app_data.join("preferences.json");
+        let updater_path = app_data.join("updater-state.json");
+        crate::platform::paths::write_private_file_atomic(&prefs_path, b"{\"version\":1}")
+            .expect("write preferences.json");
+        crate::platform::paths::write_file_atomic(&updater_path, b"{\"schema_version\":1}")
+            .expect("write updater-state.json");
+
+        // Second startup pass finds everything already private and performs zero redundant re-ACLs.
+        let second = ensure_private_app_data_layout(&app_data).expect("second Windows layout");
+        assert_eq!(second.hardened_dirs, 0);
+        assert_eq!(second.hardened_files, 0);
+        assert!(second.already_private_dirs >= 3);
+        assert!(second.already_private_files >= 2);
+        assert!(second.errors.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

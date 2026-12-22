@@ -52,6 +52,7 @@ jobs:
         run: node scripts/audit-release-config.mjs
 
       - name: Install Node dependencies, build frontend, and run JS tests
+        shell: bash
         run: |
           npm ci --ignore-scripts
           npm run build
@@ -70,6 +71,7 @@ jobs:
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit and offline service contract tests
+        shell: bash
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
           cargo test --manifest-path src-tauri/Cargo.toml --locked --test phase11_service_and_ipc_contracts

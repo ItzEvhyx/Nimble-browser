@@ -147,6 +147,7 @@ jobs:
           $shimDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Install Node dependencies and run frontend tests
+        shell: bash
         run: |
           npm ci --ignore-scripts
           npm test
@@ -305,6 +306,7 @@ jobs:
           $shimDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Install Node dependencies and run frontend tests
+        shell: bash
         run: |
           npm ci --ignore-scripts
           npm test

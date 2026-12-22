@@ -389,7 +389,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Writes `bytes` atomically to `path` with owner-only permissions from file creation time
 /// (`0o600` on Unix via `OpenOptionsExt::mode`, protected per-user NTFS DACL on Windows
-/// applied to the newly created file handle before writing any bytes).
+/// via `CreateFileW` + `SECURITY_ATTRIBUTES`).
 ///
 /// Refuses to overwrite a destination that is a symbolic link, reparse point, or hard link,
 /// and never changes permissions on pre-existing ancestor directories.
@@ -444,6 +444,11 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], private_mode: bool) -> io:
 }
 
 fn create_new_temp_file(tmp_path: &Path, private_mode: bool) -> io::Result<File> {
+    #[cfg(target_os = "windows")]
+    if private_mode {
+        return windows_acl::create_private_file_windows(tmp_path);
+    }
+
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -463,21 +468,42 @@ fn create_new_temp_file(tmp_path: &Path, private_mode: bool) -> io::Result<File>
         }
     }
 
-    #[cfg(target_os = "windows")]
-    if private_mode {
-        use std::os::windows::io::AsRawHandle;
-        if let Err(err) = windows_acl::apply_private_dacl_to_handle(file.as_raw_handle(), false) {
-            drop(file);
-            let _ = fs::remove_file(tmp_path);
-            return Err(err);
-        }
-    }
-
     Ok(file)
 }
 
 fn replace_file(tmp_path: &Path, dest_path: &Path) -> io::Result<()> {
-    fs::rename(tmp_path, dest_path)
+    #[cfg(target_os = "windows")]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const RETRY_DELAYS_MS: [u64; 4] = [10, 25, 50, 100];
+
+        let mut last_err = match fs::rename(tmp_path, dest_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        for delay_ms in RETRY_DELAYS_MS {
+            let raw = last_err.raw_os_error();
+            let transient = raw == Some(ERROR_SHARING_VIOLATION)
+                || (raw == Some(ERROR_ACCESS_DENIED)
+                    && !fs::symlink_metadata(dest_path)
+                        .is_ok_and(|meta| meta.file_type().is_dir()));
+            if !transient {
+                return Err(last_err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            match fs::rename(tmp_path, dest_path) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(tmp_path, dest_path)
+    }
 }
 
 /// Validates a Windows SID string (`S-1-...`) and builds a protected per-user SDDL string
@@ -699,8 +725,10 @@ mod unix_perms {
 #[cfg(target_os = "windows")]
 mod windows_acl {
     use std::ffi::c_void;
+    use std::fs::File;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
     use std::path::Path;
     use std::ptr;
 
@@ -712,13 +740,16 @@ mod windows_acl {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const CREATE_NEW: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -975,10 +1006,37 @@ mod windows_acl {
         Ok(())
     }
 
-    pub(super) fn apply_private_dacl_to_handle(
-        handle: *mut c_void,
-        is_dir: bool,
-    ) -> io::Result<()> {
+    pub(super) fn create_private_file_windows(path: &Path) -> io::Result<File> {
+        let sd_guard = build_private_security_descriptor(false)?;
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd_guard.0,
+            b_inherit_handle: 0,
+        };
+        let wide_path = encode_wide_null(path);
+        // SAFETY: `wide_path` is NUL-terminated and `sd_guard` outlives `CreateFileW`.
+        // `CREATE_NEW` atomically fails if the path already exists (preventing symlink or
+        // reparse-point following) and applies the protected per-user DACL at creation time.
+        let handle = unsafe {
+            CreateFileW(
+                wide_path.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a newly created valid Win32 file handle owned exclusively by this
+        // function; transferring ownership to `File` guarantees `CloseHandle` on drop.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    fn apply_private_dacl_to_handle(handle: *mut c_void, is_dir: bool) -> io::Result<()> {
         let sd_guard = build_private_security_descriptor(is_dir)?;
         let mut dacl_present: i32 = 0;
         let mut dacl_ptr: *mut c_void = ptr::null_mut();
@@ -1432,6 +1490,75 @@ mod tests {
         fs::create_dir(&dest_dir).expect("create occupied dir");
         fs::write(dest_dir.join("existing.txt"), b"preserve-me").expect("write existing");
         assert!(write_file_atomic(&dest_dir, b"replacement").is_err());
+        assert_eq!(
+            fs::read(dest_dir.join("existing.txt")).expect("existing preserved"),
+            b"preserve-me"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_private_dir_and_atomic_file_primitives_apply_protected_dacl_and_refuse_hard_links() {
+        let base = env::temp_dir().join(format!(
+            "nimble-paths-win-priv-test-{}-{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create disposable base");
+
+        let priv_dir = base.join("priv-dir");
+        create_private_dir(&priv_dir).expect("create private dir on Windows");
+        assert!(
+            is_dir_already_private_and_usable(&priv_dir).expect("usable private dir on Windows")
+        );
+        assert!(
+            !ensure_private_dir_permissions(&priv_dir)
+                .expect("already-private dir should skip redundant SetSecurityInfo")
+        );
+
+        for name in [
+            "preferences.json",
+            "updater-state.json",
+            "passwords.vault.json",
+            "session_cookies.enc",
+        ] {
+            let secret_file = priv_dir.join(name);
+            write_file_atomic(&secret_file, b"{\"v\":1}")
+                .expect("initial private atomic write on Windows");
+            assert_eq!(fs::read(&secret_file).expect("read v1"), b"{\"v\":1}");
+            assert!(
+                !ensure_private_file_permissions(&secret_file)
+                    .expect("newly created private file should already have protected DACL"),
+                "expected protected DACL from creation time for {name}"
+            );
+
+            write_file_atomic(&secret_file, b"{\"v\":2}")
+                .expect("overwrite private atomic write on Windows");
+            assert_eq!(fs::read(&secret_file).expect("read v2"), b"{\"v\":2}");
+            assert!(
+                !ensure_private_file_permissions(&secret_file)
+                    .expect("overwritten private file should retain protected DACL"),
+                "expected protected DACL after overwrite for {name}"
+            );
+        }
+
+        // Hard-linked sensitive files must be rejected without modifying the external target.
+        let external_file = base.join("external-keep.txt");
+        fs::write(&external_file, b"keep-me").expect("write external file");
+        let hard_link = priv_dir.join("hard-linked.json");
+        fs::hard_link(&external_file, &hard_link).expect("create Windows hard link");
+        assert!(set_private_file_permissions_checked(&hard_link).is_err());
+        assert!(write_private_file_atomic(&hard_link, b"overwrite").is_err());
+        assert_eq!(fs::read(&external_file).expect("read external"), b"keep-me");
+
+        // Failed atomic replacement preserves existing occupied directory and cleans up temp files.
+        let dest_dir = priv_dir.join("occupied-dir");
+        fs::create_dir(&dest_dir).expect("create occupied dir");
+        fs::write(dest_dir.join("existing.txt"), b"preserve-me").expect("write existing");
+        assert!(write_private_file_atomic(&dest_dir, b"replacement").is_err());
         assert_eq!(
             fs::read(dest_dir.join("existing.txt")).expect("existing preserved"),
             b"preserve-me"
