@@ -252,7 +252,7 @@ static guint64 nimble_read_proc_kb_field(const char *path, const char *prefix) {
     return kb;
 }
 
-static guint64 nimble_parse_drm_size_bytes(const char *val_str) {
+static guint64 parse_drm_size_bytes(const char *val_str) {
     unsigned long long val = 0;
     char unit[16] = {0};
     int matched = sscanf(val_str, "%llu %15s", &val, unit);
@@ -272,7 +272,7 @@ static guint64 nimble_parse_drm_size_bytes(const char *val_str) {
     return (guint64)val * mult;
 }
 
-static guint64 nimble_self_drm_sys_bytes(void) {
+static guint64 read_drm_sys_bytes(void) {
     DIR *dir = opendir("/proc/self/fdinfo");
     if (!dir) {
         return 0;
@@ -306,11 +306,11 @@ static guint64 nimble_self_drm_sys_bytes(void) {
                     client_id = (guint64)cid;
                 }
             } else if (strncmp(line, "drm-resident-gtt:", 17) == 0) {
-                fd_bytes += nimble_parse_drm_size_bytes(line + 17);
+                fd_bytes += parse_drm_size_bytes(line + 17);
             } else if (strncmp(line, "drm-resident-system0:", 21) == 0) {
-                fd_bytes += nimble_parse_drm_size_bytes(line + 21);
+                fd_bytes += parse_drm_size_bytes(line + 21);
             } else if (strncmp(line, "drm-resident-system:", 20) == 0) {
-                fd_bytes += nimble_parse_drm_size_bytes(line + 20);
+                fd_bytes += parse_drm_size_bytes(line + 20);
             }
         }
         fclose(fp);
@@ -344,7 +344,7 @@ static guint64 nimble_self_memory_bytes(void) {
         guint64 rss_kb = nimble_read_proc_kb_field("/proc/self/status", "VmRSS:");
         cpu_bytes = rss_kb * 1024ULL;
     }
-    return cpu_bytes + nimble_self_drm_sys_bytes();
+    return cpu_bytes + read_drm_sys_bytes();
 }
 
 // This library is also preloaded by non-WebKit helpers, so resolve WebKit

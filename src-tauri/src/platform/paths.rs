@@ -504,6 +504,9 @@ fn replace_file(tmp_path: &Path, dest_path: &Path) -> io::Result<()> {
                 repaired_dest = true;
                 if meta.permissions().readonly() {
                     let mut perms = meta.permissions();
+                    // Windows-only: clears FILE_ATTRIBUTE_READONLY (not Unix mode bits);
+                    // the private NTFS DACL is immediately enforced below.
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(dest_path, perms);
                 }
