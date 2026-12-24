@@ -148,6 +148,8 @@ pub fn zoom_level_from_percent(percent: u32) -> f64 {
 pub const DEFAULT_TAB_SLEEP_MINUTES: u32 = 120;
 pub const DEFAULT_FONT_SIZE: u32 = 16;
 pub const MIN_FONT_SIZE_LIMIT: u32 = 24;
+pub const DEFAULT_GLASS_GRADIENT_CONTRAST: u32 = 100;
+pub const MAX_GLASS_GRADIENT_CONTRAST: u32 = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,6 +176,8 @@ pub struct UserPreferences {
     pub collapsed_vertical_tabs: bool,
     #[serde(default)]
     pub glass_style: GlassStyle,
+    #[serde(default = "default_glass_gradient_contrast")]
+    pub glass_gradient_contrast: u32,
     #[serde(default)]
     pub prefer_dark_sites: bool,
     #[serde(default)]
@@ -244,6 +248,10 @@ fn default_tab_sleep_minutes() -> u32 {
 
 fn default_font_size() -> u32 {
     DEFAULT_FONT_SIZE
+}
+
+fn default_glass_gradient_contrast() -> u32 {
+    DEFAULT_GLASS_GRADIENT_CONTRAST
 }
 
 fn default_true() -> bool {
@@ -358,6 +366,7 @@ impl Default for UserPreferences {
             vertical_tabs: false,
             collapsed_vertical_tabs: false,
             glass_style: GlassStyle::default(),
+            glass_gradient_contrast: DEFAULT_GLASS_GRADIENT_CONTRAST,
             prefer_dark_sites: false,
             muted_origins: Vec::new(),
             inspector_dock_width: DEFAULT_INSPECTOR_DOCK_WIDTH,
@@ -389,6 +398,7 @@ pub struct UserPreferencesUpdate {
     pub appearance: Option<AppearanceMode>,
     pub ui_scale_percent: Option<u32>,
     pub glass_style: Option<GlassStyle>,
+    pub glass_gradient_contrast: Option<u32>,
     pub prefer_dark_sites: Option<bool>,
     pub startup: Option<StartupPreference>,
     pub download_behavior: Option<DownloadBehavior>,
@@ -423,6 +433,9 @@ impl UserPreferences {
         };
         prefs.version = PREFERENCES_VERSION;
         prefs.ui_scale_percent = normalize_ui_scale_percent(prefs.ui_scale_percent);
+        prefs.glass_gradient_contrast = prefs
+            .glass_gradient_contrast
+            .min(MAX_GLASS_GRADIENT_CONTRAST);
         prefs.download_dir = sanitize_download_dir(prefs.download_dir.as_deref());
         prefs
             .muted_origins
@@ -480,6 +493,9 @@ impl UserPreferences {
         }
         if let Some(style) = update.glass_style {
             self.glass_style = style;
+        }
+        if let Some(contrast) = update.glass_gradient_contrast {
+            self.glass_gradient_contrast = contrast.min(MAX_GLASS_GRADIENT_CONTRAST);
         }
         if let Some(enabled) = update.prefer_dark_sites {
             self.prefer_dark_sites = enabled;
@@ -1145,5 +1161,30 @@ mod tests {
         assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn glass_gradient_contrast_defaults_clamps_and_persists() {
+        let mut prefs = UserPreferences::default();
+        assert_eq!(
+            prefs.glass_gradient_contrast,
+            DEFAULT_GLASS_GRADIENT_CONTRAST
+        );
+
+        prefs
+            .apply_update(UserPreferencesUpdate {
+                glass_gradient_contrast: Some(165),
+                ..Default::default()
+            })
+            .expect("update glass gradient contrast");
+        assert_eq!(prefs.glass_gradient_contrast, 165);
+
+        prefs
+            .apply_update(UserPreferencesUpdate {
+                glass_gradient_contrast: Some(999),
+                ..Default::default()
+            })
+            .expect("clamp glass gradient contrast");
+        assert_eq!(prefs.glass_gradient_contrast, MAX_GLASS_GRADIENT_CONTRAST);
     }
 }

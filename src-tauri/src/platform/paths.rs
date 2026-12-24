@@ -476,20 +476,38 @@ fn replace_file(tmp_path: &Path, dest_path: &Path) -> io::Result<()> {
     {
         const ERROR_ACCESS_DENIED: i32 = 5;
         const ERROR_SHARING_VIOLATION: i32 = 32;
-        const RETRY_DELAYS_MS: [u64; 4] = [10, 25, 50, 100];
+        const RETRY_DELAYS_MS: [u64; 6] = [10, 25, 50, 100, 200, 350];
 
         let mut last_err = match fs::rename(tmp_path, dest_path) {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
+        let mut repaired_dest = false;
         for delay_ms in RETRY_DELAYS_MS {
             let raw = last_err.raw_os_error();
+            let dest_meta = fs::symlink_metadata(dest_path).ok();
+            let dest_is_dir = dest_meta
+                .as_ref()
+                .is_some_and(|meta| meta.file_type().is_dir());
             let transient = raw == Some(ERROR_SHARING_VIOLATION)
-                || (raw == Some(ERROR_ACCESS_DENIED)
-                    && !fs::symlink_metadata(dest_path)
-                        .is_ok_and(|meta| meta.file_type().is_dir()));
+                || (raw == Some(ERROR_ACCESS_DENIED) && !dest_is_dir);
             if !transient {
                 return Err(last_err);
+            }
+            if raw == Some(ERROR_ACCESS_DENIED)
+                && !repaired_dest
+                && let Some(meta) = dest_meta.as_ref()
+                && !is_symlink_or_reparse_point(meta)
+                && meta.file_type().is_file()
+                && !is_hard_linked_file(dest_path, meta)
+            {
+                repaired_dest = true;
+                if meta.permissions().readonly() {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(dest_path, perms);
+                }
+                let _ = windows_acl::set_private_acl_windows(dest_path, false);
             }
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             match fs::rename(tmp_path, dest_path) {

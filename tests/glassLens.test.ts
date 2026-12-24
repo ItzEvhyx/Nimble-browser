@@ -44,6 +44,9 @@ test("all popup, dropdown, modal, and floating containers adapt to the active gl
   assert.match(css, /:root\[data-glass-style="liquid-glass"\]\s*\{[\s\S]*?--glass-dialog-bg:/);
   assert.match(css, /:root\[data-glass-style="liquid-glass"\]\s*\{[\s\S]*?--glass-surface-elevation:/);
   assert.match(css, /:root\[data-appearance="light"\]\[data-glass-style="liquid-glass"\]\s*\{[\s\S]*?--glass-panel-bg:/);
+  assert.match(css, /--glass-gc:\s*1;/);
+  assert.match(css, /--glass-control-bg:[\s\S]*?var\(--glass-gc\)/);
+  assert.match(css, /--liquid-tint:[\s\S]*?var\(--glass-gc\)/);
 
   const surfaces = [
     ".floating-glass",

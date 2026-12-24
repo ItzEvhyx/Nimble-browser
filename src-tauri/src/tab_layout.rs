@@ -131,6 +131,73 @@ pub fn site_origin(raw: &str) -> Option<String> {
     matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabSwitchChordOutcome {
+    Ignored,
+    Pending { buffer: String },
+    Commit { tab_index: usize },
+    OutOfRange,
+}
+
+/// Stateful chord accumulator for `Ctrl+1..9` and multi-digit `Ctrl+1 0`, `Ctrl+1 1`, ...
+/// tab switching across native window key handlers.
+#[derive(Debug, Default, Clone)]
+pub struct TabSwitchChord {
+    buffer: String,
+}
+
+impl TabSwitchChord {
+    pub fn has_pending(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
+    pub fn cancel(&mut self) {
+        self.buffer.clear();
+    }
+
+    pub fn push_digit(&mut self, digit: u8, tab_count: usize) -> TabSwitchChordOutcome {
+        if digit > 9 || tab_count == 0 {
+            self.buffer.clear();
+            return TabSwitchChordOutcome::Ignored;
+        }
+        if self.buffer.is_empty() && digit == 0 {
+            return TabSwitchChordOutcome::Ignored;
+        }
+        self.buffer.push(char::from(b'0' + digit));
+        let Ok(value) = self.buffer.parse::<usize>() else {
+            self.buffer.clear();
+            return TabSwitchChordOutcome::Ignored;
+        };
+        if value == 0 {
+            self.buffer.clear();
+            return TabSwitchChordOutcome::Ignored;
+        }
+        if value > tab_count {
+            self.buffer.clear();
+            return TabSwitchChordOutcome::OutOfRange;
+        }
+        if value.saturating_mul(10) <= tab_count {
+            TabSwitchChordOutcome::Pending {
+                buffer: self.buffer.clone(),
+            }
+        } else {
+            self.buffer.clear();
+            TabSwitchChordOutcome::Commit {
+                tab_index: value - 1,
+            }
+        }
+    }
+
+    pub fn flush_pending(&mut self, tab_count: usize) -> Option<usize> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let parsed = self.buffer.parse::<usize>().ok();
+        self.buffer.clear();
+        parsed.and_then(|value| (1..=tab_count).contains(&value).then_some(value - 1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +271,62 @@ mod tests {
         assert_eq!(fs.y, 0.0);
         assert_eq!(fs.width, 1920.0);
         assert_eq!(fs.height, 1080.0);
+    }
+
+    #[test]
+    fn tab_switch_chord_supports_single_and_multi_digit_tabs() {
+        let mut chord = TabSwitchChord::default();
+        // Leading 0 is ignored so Ctrl+0 zoom-reset continues working.
+        assert_eq!(chord.push_digit(0, 12), TabSwitchChordOutcome::Ignored);
+        assert!(!chord.has_pending());
+
+        // Fewer than 10 tabs: every valid digit commits immediately.
+        assert_eq!(
+            chord.push_digit(1, 5),
+            TabSwitchChordOutcome::Commit { tab_index: 0 }
+        );
+        assert_eq!(
+            chord.push_digit(5, 5),
+            TabSwitchChordOutcome::Commit { tab_index: 4 }
+        );
+        assert_eq!(chord.push_digit(6, 5), TabSwitchChordOutcome::OutOfRange);
+
+        // 12 tabs: Ctrl+2 commits immediately, Ctrl+1 buffers for 10/11/12.
+        assert_eq!(
+            chord.push_digit(2, 12),
+            TabSwitchChordOutcome::Commit { tab_index: 1 }
+        );
+        assert_eq!(
+            chord.push_digit(1, 12),
+            TabSwitchChordOutcome::Pending {
+                buffer: "1".to_string()
+            }
+        );
+        assert_eq!(
+            chord.push_digit(0, 12),
+            TabSwitchChordOutcome::Commit { tab_index: 9 }
+        );
+
+        // Ctrl+1 followed by Ctrl release flushes to tab 1 (index 0).
+        assert_eq!(
+            chord.push_digit(1, 12),
+            TabSwitchChordOutcome::Pending {
+                buffer: "1".to_string()
+            }
+        );
+        assert_eq!(chord.flush_pending(12), Some(0));
+        assert!(!chord.has_pending());
+
+        // Ctrl+1 then 2 commits tab 12 (index 11).
+        assert_eq!(
+            chord.push_digit(1, 12),
+            TabSwitchChordOutcome::Pending {
+                buffer: "1".to_string()
+            }
+        );
+        assert_eq!(
+            chord.push_digit(2, 12),
+            TabSwitchChordOutcome::Commit { tab_index: 11 }
+        );
     }
 }

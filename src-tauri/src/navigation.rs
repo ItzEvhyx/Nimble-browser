@@ -20,6 +20,15 @@ pub enum SearchProvider {
 }
 
 impl SearchProvider {
+    pub fn search_origin_host(self) -> &'static str {
+        match self {
+            Self::Google => "www.google.com",
+            Self::Brave => "search.brave.com",
+            Self::DuckDuckGo => "duckduckgo.com",
+            Self::Bing => "www.bing.com",
+        }
+    }
+
     pub fn build_search_url(self, query: &str) -> Url {
         let encoded: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
         let raw = match self {

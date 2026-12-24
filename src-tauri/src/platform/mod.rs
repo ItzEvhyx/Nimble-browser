@@ -352,10 +352,10 @@ pub fn default_windows_webview2_browser_args(total_ram_mib: u64) -> String {
     format!("--site-per-process --renderer-process-limit={renderer_limit}")
 }
 
-/// Returns `true` on 8 GiB-or-smaller machines where WebKit's JavaScriptCore should
+/// Returns `true` on 16 GiB-or-smaller machines where WebKit's JavaScriptCore should
 /// age out cold startup code blocks earlier without disabling JIT or normal GC.
 pub fn should_enable_jsc_eager_code_jettison(total_ram_bytes: u64) -> bool {
-    (1..=8 * 1024 * 1024 * 1024).contains(&total_ram_bytes)
+    (1..=16 * 1024 * 1024 * 1024).contains(&total_ram_bytes)
 }
 
 /// Default `GST_PLUGIN_FEATURE_RANK` overrides for Linux WebKitGTK media playback.
@@ -536,8 +536,11 @@ mod tests {
         assert!(should_enable_jsc_eager_code_jettison(
             8 * 1024 * 1024 * 1024
         ));
-        assert!(!should_enable_jsc_eager_code_jettison(
+        assert!(should_enable_jsc_eager_code_jettison(
             16 * 1024 * 1024 * 1024
+        ));
+        assert!(!should_enable_jsc_eager_code_jettison(
+            24 * 1024 * 1024 * 1024
         ));
     }
 }

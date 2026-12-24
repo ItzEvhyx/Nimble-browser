@@ -36,7 +36,17 @@ import {
 import { createQrDialog } from "./qrDialog";
 import { createTabLayout } from "./tabLayout";
 import { createTabHoverPreview } from "./tabHoverPreview";
+import {
+  computeResizedTabWidth,
+  type TabResizeEdge,
+  TabWidthStore,
+} from "./tabResize";
 import { createTabSearch } from "./tabSearch";
+import {
+  extractShortcutDigit,
+  TAB_SWITCH_CHORD_TIMEOUT_MS,
+  TabSwitchChordState,
+} from "./tabSwitchShortcut";
 import { createWallpaperControls } from "./wallpaper";
 import {
   BASE_PDF_DISPLAY_DPI,
@@ -183,6 +193,15 @@ const historyPageEmptyTitle = document.getElementById("history-page-empty-title"
 const historyPageEmptyCopy = document.getElementById("history-page-empty-copy") as HTMLElement;
 
 const DEFAULT_GLASS_STYLE = "liquid-glass";
+const DEFAULT_GLASS_GRADIENT_CONTRAST = 100;
+const tabSwitchHud = document.getElementById("tab-switch-hud") as HTMLElement | null;
+const glassContrastSlider = document.getElementById("pref-glass-gradient-contrast") as HTMLInputElement | null;
+const glassContrastValueEl = document.getElementById("pref-glass-gradient-contrast-value") as HTMLElement | null;
+const resetGlassContrastBtn = document.getElementById("btn-reset-glass-contrast") as HTMLButtonElement | null;
+const tabWidthStore = new TabWidthStore();
+const tabSwitchChord = new TabSwitchChordState();
+let tabSwitchChordTimer = 0;
+let isTabResizing = false;
 const uiScaleSelect = document.getElementById("pref-ui-scale-select") as HTMLSelectElement;
 const uiScaleDropdown = enhanceNativeSelect(uiScaleSelect);
 const settingsPageStage = document.getElementById("settings-page-stage") as HTMLElement;
@@ -1051,11 +1070,117 @@ function applyTabFaviconOrFallback(
   }
 }
 
+function applyTabCustomWidth(item: HTMLElement, tabId: number, pinned: boolean): void {
+  if (pinned) {
+    tabWidthStore.clearTab(tabId);
+    item.classList.remove("has-custom-width");
+    item.style.removeProperty("--tab-custom-width");
+    return;
+  }
+  const width = tabWidthStore.get(tabId);
+  if (width !== null) {
+    item.classList.add("has-custom-width");
+    item.style.setProperty("--tab-custom-width", `${width}px`);
+  } else {
+    item.classList.remove("has-custom-width");
+    item.style.removeProperty("--tab-custom-width");
+  }
+}
+
+function attachTabResizeHandlers(item: HTMLElement, tabId: number): void {
+  const handles = item.querySelectorAll<HTMLElement>(".tab-resize-handle");
+  for (const handle of handles) {
+    const edge: TabResizeEdge = handle.dataset.resizeEdge === "start" ? "start" : "end";
+    handle.addEventListener("pointerdown", (startEvent: PointerEvent) => {
+      if (startEvent.button !== 0) return;
+      if (!latestSnapshot || latestSnapshot.preferences.verticalTabs) return;
+      const tab = latestSnapshot.tabs.find((t) => t.id === tabId);
+      if (!tab || tab.pinned) return;
+
+      startEvent.preventDefault();
+      startEvent.stopPropagation();
+      tabHoverPreview.close();
+
+      const pointerId = startEvent.pointerId;
+      const startX = startEvent.clientX;
+      const startWidth = Math.round(item.getBoundingClientRect().width);
+      const previousWidth = tabWidthStore.get(tabId);
+      let currentWidth = startWidth;
+      let moved = false;
+
+      isTabResizing = true;
+      item.classList.add("is-resizing");
+      handle.classList.add("is-active-edge");
+      document.body.classList.add("is-resizing-tab");
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch {
+        // Synthetic pointer events may not support capture.
+      }
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
+        const dx = moveEvent.clientX - startX;
+        if (!moved && Math.abs(dx) < 2) return;
+        moved = true;
+        currentWidth = computeResizedTabWidth(startWidth, dx, edge);
+        item.classList.add("has-custom-width");
+        item.style.setProperty("--tab-custom-width", `${currentWidth}px`);
+      };
+
+      const finishResize = (commit: boolean) => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerCancel);
+        try {
+          if (handle.hasPointerCapture(pointerId)) {
+            handle.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore release failures.
+        }
+        isTabResizing = false;
+        item.classList.remove("is-resizing");
+        handle.classList.remove("is-active-edge");
+        document.body.classList.remove("is-resizing-tab");
+
+        if (commit && moved && currentWidth !== startWidth) {
+          const committed = tabWidthStore.commitResize(tabId, previousWidth, currentWidth);
+          item.classList.add("has-custom-width");
+          item.style.setProperty("--tab-custom-width", `${committed}px`);
+          suppressClickTabId = tabId;
+          window.setTimeout(() => {
+            if (suppressClickTabId === tabId) suppressClickTabId = null;
+          }, 80);
+        } else {
+          applyTabCustomWidth(item, tabId, false);
+        }
+      };
+
+      const onPointerUp = (upEvent: PointerEvent) => {
+        if (upEvent.pointerId !== pointerId) return;
+        finishResize(true);
+      };
+
+      const onPointerCancel = (cancelEvent: PointerEvent) => {
+        if (cancelEvent.pointerId !== pointerId) return;
+        finishResize(false);
+      };
+
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
+    });
+  }
+}
+
 function attachTabDragHandler(item: HTMLElement, tabId: number): void {
   item.addEventListener("pointerdown", (startEvent: PointerEvent) => {
     if (startEvent.button !== 0) return;
-    if ((startEvent.target as HTMLElement | null)?.closest(".tab-close")) return;
+    if ((startEvent.target as HTMLElement | null)?.closest(".tab-close, .tab-resize-handle")) return;
+    if (isTabResizing) return;
     if (!latestSnapshot) return;
+    tabWidthStore.clearUndo();
 
     // Activate immediately on pointerdown (like Brave/Chrome) instead of waiting for mouseup/click.
     const currentDisplayed = pendingTabSelection?.id ?? latestSnapshot.activeTab;
@@ -1291,6 +1416,7 @@ interface TabItemRefs {
   select: HTMLButtonElement;
   close: HTMLButtonElement;
   spinner: HTMLElement | null;
+  sleepBadge: HTMLElement | null;
   favicon: HTMLImageElement;
   icon: SVGSVGElement;
   label: Element;
@@ -1337,6 +1463,7 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
       tabItems.delete(id);
     }
   }
+  tabWidthStore.prune(tabIds);
 
   const newlyCreated: HTMLElement[] = [];
   let nextNode = tabDropMarker.nextElementSibling;
@@ -1352,6 +1479,7 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
         select: tabButton,
         close: closeButton,
         spinner: item.querySelector<HTMLElement>(".tab-spinner"),
+        sleepBadge: item.querySelector<HTMLElement>(".tab-sleep-badge"),
         favicon: item.querySelector<HTMLImageElement>(".tab-favicon")!,
         icon: item.querySelector<SVGSVGElement>(".tab-icon")!,
         label: item.querySelector(".tab-title")!,
@@ -1381,8 +1509,11 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
         const rect = tabButton.getBoundingClientRect();
         tabLayout.openMenu(tab.id, rect.left, rect.bottom + 4);
       });
-      item.addEventListener("pointerenter", (event) => tabHoverPreview.enter(tab.id, event.currentTarget as HTMLElement, event));
+      item.addEventListener("pointerenter", (event) => {
+        if (!isTabResizing) tabHoverPreview.enter(tab.id, event.currentTarget as HTMLElement, event);
+      });
       item.addEventListener("pointerleave", () => tabHoverPreview.close());
+      attachTabResizeHandlers(item, tab.id);
       attachTabDragHandler(item, tab.id);
       tabItems.set(tab.id, item);
       if (shouldAnimate) {
@@ -1404,17 +1535,31 @@ function renderTabs(state: ShellSnapshot, animateChanges = false): void {
     item.classList.toggle("is-unloaded", tab.isUnloaded);
     item.classList.toggle("is-pinned", tab.pinned);
     item.classList.toggle("is-split-member", state.splitView?.left === tab.id || state.splitView?.right === tab.id);
+    if (!isTabResizing) {
+      applyTabCustomWidth(item, tab.id, tab.pinned);
+    }
     const refs = tabItemRefs.get(item)!;
     const hideMuted = !tab.muted && !tab.siteMuted;
     if (refs.muted && refs.muted.hidden !== hideMuted) {
       refs.muted.hidden = hideMuted;
+    }
+    const hideSleepBadge = !tab.isUnloaded || loading;
+    if (refs.sleepBadge && refs.sleepBadge.hidden !== hideSleepBadge) {
+      refs.sleepBadge.hidden = hideSleepBadge;
     }
     applyTabFaviconOrFallback(refs.spinner, refs.favicon, refs.icon, tab, loading);
     const nextAriaCurrent = active ? "page" : "false";
     if (refs.select.getAttribute("aria-current") !== nextAriaCurrent) {
       refs.select.setAttribute("aria-current", nextAriaCurrent);
     }
-    const nextAriaLabel = [tab.title, tab.pinned && "Pinned", (tab.muted || tab.siteMuted) && "Muted"].filter(Boolean).join(", ");
+    const nextAriaLabel = [
+      tab.title,
+      tab.pinned && "Pinned",
+      tab.isUnloaded && "Sleeping",
+      (tab.muted || tab.siteMuted) && "Muted",
+    ]
+      .filter(Boolean)
+      .join(", ");
     if (refs.select.getAttribute("aria-label") !== nextAriaLabel) {
       refs.select.setAttribute("aria-label", nextAriaLabel);
     }
@@ -3761,6 +3906,16 @@ function renderSettingsPage(prefs: UserPreferences, shields?: ShieldsSnapshot): 
   for (const btn of settingsPageStage.querySelectorAll<HTMLButtonElement>("[data-control-style]")) {
     btn.setAttribute("aria-checked", String(btn.dataset.controlStyle === (prefs.glassStyle ?? DEFAULT_GLASS_STYLE)));
   }
+  const glassContrast = Math.max(0, Math.min(200, Math.round(prefs.glassGradientContrast ?? DEFAULT_GLASS_GRADIENT_CONTRAST)));
+  if (glassContrastSlider && document.activeElement !== glassContrastSlider) {
+    glassContrastSlider.value = String(glassContrast);
+  }
+  if (glassContrastValueEl) {
+    glassContrastValueEl.textContent = `${glassContrast}%`;
+  }
+  if (resetGlassContrastBtn) {
+    resetGlassContrastBtn.hidden = glassContrast === DEFAULT_GLASS_GRADIENT_CONTRAST;
+  }
   document.getElementById("pref-prefer-dark-sites")!.setAttribute("aria-checked", String(!!prefs.preferDarkSites));
   const previewsEnabled = prefs.tabHoverPreviews ?? true;
   const previewsToggle = document.getElementById("pref-tab-hover-previews") as HTMLButtonElement;
@@ -3923,6 +4078,7 @@ async function patchPreferences(update: {
   tabHoverPreviewMemory?: boolean;
   uiScalePercent?: number;
   glassStyle?: UserPreferences["glassStyle"];
+  glassGradientContrast?: number;
   preferDarkSites?: boolean;
 }): Promise<boolean> {
   try {
@@ -4381,6 +4537,57 @@ async function submitCloseConfirmResponse(confirm: boolean): Promise<void> {
 
 let lastSiteInfoRefreshKey = "";
 
+function applyGlassGradientContrast(percent: number): void {
+  const clamped = Math.max(0, Math.min(200, Math.round(percent)));
+  setRootStyleVarIfChanged("--glass-gc", String(clamped / 100));
+  if (glassContrastValueEl) {
+    glassContrastValueEl.textContent = `${clamped}%`;
+  }
+  if (resetGlassContrastBtn) {
+    resetGlassContrastBtn.hidden = clamped === DEFAULT_GLASS_GRADIENT_CONTRAST;
+  }
+}
+
+function updateTabSwitchHud(buffer: string): void {
+  if (!tabSwitchHud) return;
+  if (!buffer) {
+    tabSwitchHud.hidden = true;
+    tabSwitchHud.textContent = "";
+    return;
+  }
+  tabSwitchHud.textContent = `Tab ${buffer}…`;
+  tabSwitchHud.hidden = false;
+}
+
+function clearTabSwitchChord(): void {
+  if (tabSwitchChordTimer) {
+    window.clearTimeout(tabSwitchChordTimer);
+    tabSwitchChordTimer = 0;
+  }
+  tabSwitchChord.cancel();
+  updateTabSwitchHud("");
+}
+
+function selectTabByOneBasedIndex(tabIndex: number): void {
+  const target = latestSnapshot?.tabs[tabIndex];
+  if (!target) return;
+  tabWidthStore.clearUndo();
+  void runTabAction({ kind: "select", id: target.id });
+}
+
+function flushTabSwitchChord(): void {
+  if (tabSwitchChordTimer) {
+    window.clearTimeout(tabSwitchChordTimer);
+    tabSwitchChordTimer = 0;
+  }
+  const tabCount = latestSnapshot?.tabs.length ?? 0;
+  const committed = tabSwitchChord.flushPending(tabCount);
+  updateTabSwitchHud("");
+  if (committed) {
+    selectTabByOneBasedIndex(committed.tabIndex);
+  }
+}
+
 function render(state: ShellSnapshot): void {
   if (latestSnapshot && state !== latestSnapshot && state.revision <= latestSnapshot.revision) return;
   const previous = latestSnapshot;
@@ -4450,6 +4657,10 @@ function render(state: ShellSnapshot): void {
   const nextDockedStr = String(isDockedChrome);
   setDatasetIfChanged(document.documentElement, "appearance", nextAppearance);
   setDatasetIfChanged(document.documentElement, "glassStyle", state.preferences.glassStyle ?? DEFAULT_GLASS_STYLE);
+  applyGlassGradientContrast(state.preferences.glassGradientContrast ?? DEFAULT_GLASS_GRADIENT_CONTRAST);
+  if (previous && (previous.activeTab !== state.activeTab || previous.activeWorkspaceId !== state.activeWorkspaceId)) {
+    tabWidthStore.clearUndo();
+  }
   extensionHost.syncAppearance(nextAppearance);
   setDatasetIfChanged(document.documentElement, "browserLayout", effectiveBrowserLayout);
   setDatasetIfChanged(document.documentElement, "dockedChrome", nextDockedStr);
@@ -5480,6 +5691,10 @@ async function init(): Promise<void> {
     }
   });
 
+  await currentWebview.listen<{ buffer: string }>("shell:tab-switch-hud", (event) => {
+    updateTabSwitchHud(event.payload?.buffer ?? "");
+  });
+
   await currentWebview.listen<FocusDirective>("shell:focus", (event) => {
     flushPendingShellState();
     if (event.payload.target === "task-manager") {
@@ -5938,6 +6153,23 @@ async function init(): Promise<void> {
       void patchPreferences({ glassStyle: button.dataset.controlStyle as UserPreferences["glassStyle"] });
     });
   }
+  if (glassContrastSlider) {
+    glassContrastSlider.addEventListener("input", () => {
+      applyGlassGradientContrast(Number(glassContrastSlider.value));
+    });
+    glassContrastSlider.addEventListener("change", () => {
+      const contrast = Math.max(0, Math.min(200, Math.round(Number(glassContrastSlider.value))));
+      applyGlassGradientContrast(contrast);
+      void patchPreferences({ glassGradientContrast: contrast });
+    });
+  }
+  if (resetGlassContrastBtn && glassContrastSlider) {
+    resetGlassContrastBtn.addEventListener("click", () => {
+      glassContrastSlider.value = String(DEFAULT_GLASS_GRADIENT_CONTRAST);
+      applyGlassGradientContrast(DEFAULT_GLASS_GRADIENT_CONTRAST);
+      void patchPreferences({ glassGradientContrast: DEFAULT_GLASS_GRADIENT_CONTRAST });
+    });
+  }
   uiScaleSelect.addEventListener("change", async () => {
     const percent = Number(uiScaleSelect.value);
     uiScaleSelect.disabled = true;
@@ -6382,6 +6614,62 @@ async function init(): Promise<void> {
           activeEl.tagName === "TEXTAREA" ||
           activeEl.isContentEditable),
     );
+
+    // Undo the most recent manual tab width resize immediately afterward with Ctrl+Z / Cmd+Z.
+    if (
+      !isEditingShellText &&
+      primaryMod &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === "z" &&
+      tabWidthStore.hasPendingUndo()
+    ) {
+      event.preventDefault();
+      if (event.repeat) return;
+      const reverted = tabWidthStore.undoLastResize();
+      if (reverted) {
+        const node = tabItems.get(reverted.tabId);
+        if (node) {
+          applyTabCustomWidth(node, reverted.tabId, node.classList.contains("is-pinned"));
+        }
+        showShellToast("Tab width reverted");
+      }
+      return;
+    }
+
+    // Easier tab switching: Ctrl+1..9 and multi-digit Ctrl+1 0, Ctrl+1 1, ... for 10+ tabs.
+    // Leading Ctrl+0 is ignored when no prefix is buffered so zoom-reset (Ctrl+0) still works.
+    if (primaryMod && !event.shiftKey && !event.altKey) {
+      const digit = extractShortcutDigit(event);
+      if (digit !== null && (tabSwitchChord.hasPending() || digit !== 0)) {
+        const tabCount = latestSnapshot?.tabs.length ?? 0;
+        if (tabCount > 0) {
+          event.preventDefault();
+          if (event.repeat) return;
+          if (tabSwitchChordTimer) {
+            window.clearTimeout(tabSwitchChordTimer);
+            tabSwitchChordTimer = 0;
+          }
+          const outcome = tabSwitchChord.pushDigit(digit, tabCount);
+          if (outcome.status === "commit") {
+            updateTabSwitchHud("");
+            selectTabByOneBasedIndex(outcome.tabIndex);
+          } else if (outcome.status === "pending") {
+            updateTabSwitchHud(outcome.buffer);
+            tabSwitchChordTimer = window.setTimeout(() => {
+              tabSwitchChordTimer = 0;
+              flushTabSwitchChord();
+            }, TAB_SWITCH_CHORD_TIMEOUT_MS);
+          } else {
+            updateTabSwitchHud("");
+          }
+          return;
+        }
+      }
+    }
+    if (tabSwitchChord.hasPending() && event.key !== "Control" && event.key !== "Meta") {
+      clearTabSwitchChord();
+    }
     const navBackShortcut =
       (!isEditingShellText && matchesAction("navigate-back")) ||
       (!isShortcutCustomized(customShortcuts, "navigate-back", os) &&
@@ -6595,6 +6883,20 @@ async function init(): Promise<void> {
 
       const next = await invoke<ShellSnapshot>("dismiss_active_overlay");
       render(next);
+    }
+  });
+
+  window.addEventListener("keyup", (event) => {
+    if (!tabSwitchChord.hasPending()) return;
+    const isPrimaryRelease =
+      platformInfo.os === "macos" ? event.key === "Meta" : event.key === "Control";
+    if (isPrimaryRelease) {
+      flushTabSwitchChord();
+    }
+  });
+  window.addEventListener("blur", () => {
+    if (tabSwitchChord.hasPending()) {
+      clearTabSwitchChord();
     }
   });
 

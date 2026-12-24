@@ -2513,6 +2513,53 @@ pub(crate) fn dismiss_tools_when_content_focused(app: &AppHandle, win: &str, tab
     }
 }
 
+const TAB_SWITCH_CHORD_TIMEOUT_MS: u64 = 650;
+
+#[derive(Clone, Serialize)]
+struct TabSwitchHudPayload {
+    buffer: String,
+}
+
+fn emit_tab_switch_hud(app: &AppHandle, win: &str, buffer: &str) {
+    let topbar_label = topbar_label_for_window(win);
+    let _ = app.emit_to(
+        &topbar_label,
+        "shell:tab-switch-hud",
+        TabSwitchHudPayload {
+            buffer: buffer.to_string(),
+        },
+    );
+}
+
+fn select_tab_by_index(app: &AppHandle, win: &str, tab_index: usize) {
+    let target_id = app
+        .state::<ShellState>()
+        .snapshot_for(win)
+        .and_then(|snap| snap.tabs.get(tab_index).map(|tab| tab.id));
+    if let Some(id) = target_id {
+        let _ = change_tab(app, win, TabAction::Select { id });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parse_non_linux_shortcut_digit(key_str: &str) -> Option<u8> {
+    if key_str.len() == 1 {
+        let b = key_str.as_bytes()[0];
+        if b.is_ascii_digit() {
+            return Some(b - b'0');
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn non_linux_tab_switch_chords() -> &'static Mutex<HashMap<String, (tab_layout::TabSwitchChord, u64)>>
+{
+    static CHORDS: OnceLock<Mutex<HashMap<String, (tab_layout::TabSwitchChord, u64)>>> =
+        OnceLock::new();
+    CHORDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_non_linux_content_shortcut(
@@ -2963,6 +3010,89 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
             }
         });
         return true;
+    }
+
+    if ctrl_held && !shift_held && !alt_held && !super_held {
+        if let Some(digit) = parse_non_linux_shortcut_digit(key_str) {
+            let tab_count = state
+                .snapshot_for(win)
+                .map(|snap| snap.tabs.len())
+                .unwrap_or(0);
+            let (outcome, seq) = {
+                let mut map = non_linux_tab_switch_chords()
+                    .lock()
+                    .expect("tab switch chord lock poisoned");
+                let entry = map.entry(win.to_string()).or_default();
+                let should_consume = entry.0.has_pending() || digit != 0;
+                if should_consume && tab_count > 0 {
+                    entry.1 = entry.1.wrapping_add(1);
+                    (entry.0.push_digit(digit, tab_count), entry.1)
+                } else {
+                    (tab_layout::TabSwitchChordOutcome::Ignored, entry.1)
+                }
+            };
+            match outcome {
+                tab_layout::TabSwitchChordOutcome::Commit { tab_index } => {
+                    if !is_repeat {
+                        let app_h = app.clone();
+                        let w = win.to_string();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            emit_tab_switch_hud(&app_h, &w, "");
+                            select_tab_by_index(&app_h, &w, tab_index);
+                        });
+                    }
+                    return true;
+                }
+                tab_layout::TabSwitchChordOutcome::Pending { buffer } => {
+                    if !is_repeat {
+                        let app_h = app.clone();
+                        let w = win.to_string();
+                        emit_tab_switch_hud(&app_h, &w, &buffer);
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(TAB_SWITCH_CHORD_TIMEOUT_MS))
+                                .await;
+                            let flushed = {
+                                let tab_count = app_h
+                                    .state::<ShellState>()
+                                    .snapshot_for(&w)
+                                    .map(|snap| snap.tabs.len())
+                                    .unwrap_or(0);
+                                let mut map = non_linux_tab_switch_chords()
+                                    .lock()
+                                    .expect("tab switch chord lock poisoned");
+                                map.get_mut(&w).and_then(|entry| {
+                                    (entry.1 == seq)
+                                        .then(|| entry.0.flush_pending(tab_count))
+                                        .flatten()
+                                })
+                            };
+                            emit_tab_switch_hud(&app_h, &w, "");
+                            if let Some(tab_index) = flushed {
+                                let app_sel = app_h.clone();
+                                let w_sel = w.clone();
+                                let _ = tauri::async_runtime::spawn_blocking(move || {
+                                    select_tab_by_index(&app_sel, &w_sel, tab_index);
+                                })
+                                .await;
+                            }
+                        });
+                    }
+                    return true;
+                }
+                tab_layout::TabSwitchChordOutcome::OutOfRange => {
+                    emit_tab_switch_hud(app, win, "");
+                    return true;
+                }
+                tab_layout::TabSwitchChordOutcome::Ignored => {}
+            }
+        }
+    } else if let Ok(mut map) = non_linux_tab_switch_chords().lock()
+        && let Some(entry) = map.get_mut(win)
+        && entry.0.has_pending()
+    {
+        entry.0.cancel();
+        entry.1 = entry.1.wrapping_add(1);
+        emit_tab_switch_hud(app, win, "");
     }
 
     if matches_action("zoom-reset") {
@@ -5754,10 +5884,13 @@ fn linux_web_process_pool_limit(total_ram_mib: u64) -> usize {
 /// cleanly via GC and cache eviction without ever being terminated.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn web_process_memory_pressure_budget(total_ram_mib: u64) -> (u32, f64, f64, f64) {
-    if total_ram_mib >= 16 * 1024 {
-        (1024, 0.55, 0.85, 10.0)
+    if total_ram_mib >= 24 * 1024 {
+        (768, 0.45, 0.80, 10.0)
     } else if total_ram_mib >= 10 * 1024 {
-        (768, 0.50, 0.80, 10.0)
+        // Keep mid-RAM laptops (e.g. 14–16 GiB APUs) trimming decoded caches and
+        // GPU backing stores around ~205 MiB conservative / ~400 MiB strict per tab
+        // so several open SPAs do not balloon across CPU RAM and APU GTT.
+        (512, 0.40, 0.78, 8.0)
     } else {
         // On small machines ask WebKit to release noncritical caches at 128 MiB
         // per renderer. Leave strict reclamation and polling unchanged.
@@ -7916,6 +8049,8 @@ fn apply_content_webview_settings(settings: &webkit2gtk::Settings) {
     // Let WebKit restore eligible history entries. Keep the DocumentBrowser cache
     // model and per-process memory pressure limits instead of retaining views ourselves.
     settings.set_enable_page_cache(true);
+    // Resolve hostnames ahead of navigation/link clicks for faster page loads.
+    settings.set_enable_dns_prefetching(true);
     settings.set_enable_smooth_scrolling(true);
     settings.set_enable_site_specific_quirks(true);
     // Enable Web Inspector in both dev and personal release builds for local development workflows.
@@ -8026,7 +8161,8 @@ fn record_tab_shields_block(app: &AppHandle, win: &str, id: u64, domain: &str) {
 
 #[cfg(target_os = "linux")]
 fn nimble_auth_user_script() -> webkit2gtk::UserScript {
-    webkit2gtk::UserScript::for_world(
+    thread_local! {
+        static SCRIPT: webkit2gtk::UserScript = webkit2gtk::UserScript::for_world(
         r#"(function() {
   if (window.__nimbleAuthHooked) return;
   window.__nimbleAuthHooked = true;
@@ -8167,12 +8303,15 @@ fn nimble_auth_user_script() -> webkit2gtk::UserScript {
         NIMBLE_INTERNAL_WORLD,
         &["https://*/*", "http://*/*"],
         &[],
-    )
+        );
+    }
+    SCRIPT.with(Clone::clone)
 }
 
 #[cfg(target_os = "linux")]
 fn nimble_zoom_user_script() -> webkit2gtk::UserScript {
-    webkit2gtk::UserScript::for_world(
+    thread_local! {
+        static SCRIPT: webkit2gtk::UserScript = webkit2gtk::UserScript::for_world(
         r#"(function() {
   if (window.__nimbleZoomBridgeInstalled) return;
   window.__nimbleZoomBridgeInstalled = true;
@@ -8245,7 +8384,9 @@ fn nimble_zoom_user_script() -> webkit2gtk::UserScript {
         NIMBLE_INTERNAL_WORLD,
         &[],
         &[],
-    )
+        );
+    }
+    SCRIPT.with(Clone::clone)
 }
 
 #[cfg(target_os = "linux")]
@@ -8656,18 +8797,22 @@ const NIMBLE_WEBRTC_COMPAT_ALLOW_LIST: &[&str] = &[
 
 #[cfg(target_os = "linux")]
 fn nimble_webrtc_compat_user_script() -> webkit2gtk::UserScript {
-    webkit2gtk::UserScript::new(
-        NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE,
-        webkit2gtk::UserContentInjectedFrames::AllFrames,
-        webkit2gtk::UserScriptInjectionTime::Start,
-        NIMBLE_WEBRTC_COMPAT_ALLOW_LIST,
-        &[],
-    )
+    thread_local! {
+        static SCRIPT: webkit2gtk::UserScript = webkit2gtk::UserScript::new(
+            NIMBLE_WEBRTC_COMPAT_SCRIPT_SOURCE,
+            webkit2gtk::UserContentInjectedFrames::AllFrames,
+            webkit2gtk::UserScriptInjectionTime::Start,
+            NIMBLE_WEBRTC_COMPAT_ALLOW_LIST,
+            &[],
+        );
+    }
+    SCRIPT.with(Clone::clone)
 }
 
 #[cfg(target_os = "linux")]
 fn nimble_file_drop_bridge_user_script() -> webkit2gtk::UserScript {
-    webkit2gtk::UserScript::for_world(
+    thread_local! {
+        static SCRIPT: webkit2gtk::UserScript = webkit2gtk::UserScript::for_world(
         r#"(function() {
   if (window.__nimbleFileDropBridgeInstalled) return;
   window.__nimbleFileDropBridgeInstalled = true;
@@ -8747,7 +8892,9 @@ fn nimble_file_drop_bridge_user_script() -> webkit2gtk::UserScript {
         NIMBLE_INTERNAL_WORLD,
         &[],
         &[],
-    )
+        );
+    }
+    SCRIPT.with(Clone::clone)
 }
 
 #[cfg(target_os = "linux")]
@@ -15532,6 +15679,43 @@ fn cycle_tab_target_id(tabs: &[TabSummary], active_tab: u64, forward: bool) -> O
     Some(tabs[next_idx].id)
 }
 
+#[cfg(target_os = "linux")]
+fn prewarm_search_provider_dns(app: &AppHandle, win: &str) {
+    let state = app.state::<ShellState>();
+    let (private_id, provider, restore_session_cookies, block_3p_cookies) = {
+        let browser = state.browser.lock().expect("shell state lock poisoned");
+        let Ok(private_id) = browser.profile_for(win) else {
+            return;
+        };
+        let provider = browser.preferences_for(win).search_provider;
+        let restore_session_cookies =
+            browser.preferences.startup == StartupPreference::RestoreSession;
+        let block_3p_cookies = browser.shields.defaults.block_third_party_cookies;
+        (
+            private_id,
+            provider,
+            restore_session_cookies,
+            block_3p_cookies,
+        )
+    };
+    if private_id.is_some() {
+        return;
+    }
+    let host = provider.search_origin_host();
+    let profile_dir = state.profile_dir.clone();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        use webkit2gtk::WebContextExt;
+        let ctx = storage::linux::regular_context(
+            &handle,
+            &profile_dir,
+            restore_session_cookies,
+            block_3p_cookies,
+        );
+        ctx.prefetch_dns(host);
+    });
+}
+
 fn change_tab(app: &AppHandle, win: &str, action: TabAction) -> Result<ShellSnapshot, String> {
     let state = app.state::<ShellState>();
     match action {
@@ -15546,6 +15730,8 @@ fn change_tab(app: &AppHandle, win: &str, action: TabAction) -> Result<ShellSnap
             }
             activate_tab(app, &state, win, id)?;
             send_address_focus(app, win);
+            #[cfg(target_os = "linux")]
+            prewarm_search_provider_dns(app, win);
             state
                 .snapshot_for(win)
                 .ok_or_else(|| "window is unavailable".to_string())
@@ -17675,6 +17861,8 @@ fn focus_address_bar(app: &AppHandle, win: &str) {
         inner.snapshot.active_overlay = None;
     });
     send_address_focus(app, win);
+    #[cfg(target_os = "linux")]
+    prewarm_search_provider_dns(app, win);
 }
 
 fn send_address_focus(app: &AppHandle, win: &str) {
@@ -17781,6 +17969,24 @@ fn is_inspector_focused(gtk_window: &gtk::ApplicationWindow, win: &str) -> bool 
 }
 
 #[cfg(target_os = "linux")]
+fn gdk_key_to_digit(key: gdk::keys::Key) -> Option<u8> {
+    use gdk::keys::constants as keys;
+    match key {
+        keys::_0 | keys::KP_0 => Some(0),
+        keys::_1 | keys::KP_1 => Some(1),
+        keys::_2 | keys::KP_2 => Some(2),
+        keys::_3 | keys::KP_3 => Some(3),
+        keys::_4 | keys::KP_4 => Some(4),
+        keys::_5 | keys::KP_5 => Some(5),
+        keys::_6 | keys::KP_6 => Some(6),
+        keys::_7 | keys::KP_7 => Some(7),
+        keys::_8 | keys::KP_8 => Some(8),
+        keys::_9 | keys::KP_9 => Some(9),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
     use gdk::keys::{Key, constants as keys};
     use gtk::prelude::{EventControllerExt, WidgetExt};
@@ -17792,6 +17998,8 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
     let last_super_tap = Rc::new(Cell::new(None::<Instant>));
     let super_pressed = Rc::new(Cell::new(false));
     let floating_shortcut_held = Rc::new(Cell::new(false));
+    let tab_switch_chord = Rc::new(RefCell::new(tab_layout::TabSwitchChord::default()));
+    let tab_switch_timer: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
     let controller = gtk::EventControllerKey::new(&gtk_window);
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let app_handle = app.clone();
@@ -17801,6 +18009,8 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
         let last_super_tap = Rc::clone(&last_super_tap);
         let super_pressed = Rc::clone(&super_pressed);
         let floating_shortcut_held = Rc::clone(&floating_shortcut_held);
+        let tab_switch_chord = Rc::clone(&tab_switch_chord);
+        let tab_switch_timer = Rc::clone(&tab_switch_timer);
         let w = win_label.clone();
         let gtk_window = gtk_window_for_keys;
         move |_, keyval, _keycode, state| {
@@ -18140,6 +18350,70 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 }
                 return true;
             }
+            if ctrl && !inspector_focused {
+                if let Some(digit) = gdk_key_to_digit(key) {
+                    let has_pending = tab_switch_chord.borrow().has_pending();
+                    if has_pending || digit != 0 {
+                        let tab_count = app_handle
+                            .state::<ShellState>()
+                            .snapshot_for(&w)
+                            .map(|snap| snap.tabs.len())
+                            .unwrap_or(0);
+                        if tab_count > 0 {
+                            if let Some(source_id) = tab_switch_timer.take() {
+                                source_id.remove();
+                            }
+                            let outcome = tab_switch_chord.borrow_mut().push_digit(digit, tab_count);
+                            match outcome {
+                                tab_layout::TabSwitchChordOutcome::Commit { tab_index } => {
+                                    emit_tab_switch_hud(&app_handle, &w, "");
+                                    select_tab_by_index(&app_handle, &w, tab_index);
+                                    return true;
+                                }
+                                tab_layout::TabSwitchChordOutcome::Pending { buffer } => {
+                                    emit_tab_switch_hud(&app_handle, &w, &buffer);
+                                    let chord_ref = Rc::clone(&tab_switch_chord);
+                                    let timer_ref = Rc::clone(&tab_switch_timer);
+                                    let app_t = app_handle.clone();
+                                    let w_t = w.clone();
+                                    tab_switch_timer.set(Some(glib::timeout_add_local_once(
+                                        Duration::from_millis(TAB_SWITCH_CHORD_TIMEOUT_MS),
+                                        move || {
+                                            timer_ref.set(None);
+                                            let count = app_t
+                                                .state::<ShellState>()
+                                                .snapshot_for(&w_t)
+                                                .map(|snap| snap.tabs.len())
+                                                .unwrap_or(0);
+                                            let flushed =
+                                                chord_ref.borrow_mut().flush_pending(count);
+                                            emit_tab_switch_hud(&app_t, &w_t, "");
+                                            if let Some(idx) = flushed {
+                                                select_tab_by_index(&app_t, &w_t, idx);
+                                            }
+                                        },
+                                    )));
+                                    return true;
+                                }
+                                tab_layout::TabSwitchChordOutcome::OutOfRange => {
+                                    emit_tab_switch_hud(&app_handle, &w, "");
+                                    return true;
+                                }
+                                tab_layout::TabSwitchChordOutcome::Ignored => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if !matches!(key, keys::Control_L | keys::Control_R)
+                && tab_switch_chord.borrow().has_pending()
+            {
+                if let Some(source_id) = tab_switch_timer.take() {
+                    source_id.remove();
+                }
+                tab_switch_chord.borrow_mut().cancel();
+                emit_tab_switch_hud(&app_handle, &w, "");
+            }
             if matches_action("zoom-reset") {
                 if !capture_zoom("zoom-reset") {
                     return false;
@@ -18243,11 +18517,30 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
         let last_super_tap = Rc::clone(&last_super_tap);
         let super_pressed = Rc::clone(&super_pressed);
         let floating_shortcut_held = Rc::clone(&floating_shortcut_held);
-        let w = win_label;
+        let tab_switch_chord = Rc::clone(&tab_switch_chord);
+        let tab_switch_timer = Rc::clone(&tab_switch_timer);
+        let w = win_label.clone();
         move |_, keyval, _keycode, _| {
             let released = Key::from(keyval);
             if matches!(released, keys::s | keys::S | keys::Alt_L | keys::Alt_R) {
                 floating_shortcut_held.set(false);
+            }
+            if matches!(released, keys::Control_L | keys::Control_R)
+                && tab_switch_chord.borrow().has_pending()
+            {
+                if let Some(source_id) = tab_switch_timer.take() {
+                    source_id.remove();
+                }
+                let count = app_handle
+                    .state::<ShellState>()
+                    .snapshot_for(&w)
+                    .map(|snap| snap.tabs.len())
+                    .unwrap_or(0);
+                let flushed = tab_switch_chord.borrow_mut().flush_pending(count);
+                emit_tab_switch_hud(&app_handle, &w, "");
+                if let Some(idx) = flushed {
+                    select_tab_by_index(&app_handle, &w, idx);
+                }
             }
             if matches!(released, keys::Super_L | keys::Super_R) && super_pressed.replace(false) {
                 if last_super_tap
@@ -18265,10 +18558,18 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
         workspace_visibility::resume();
         glib::Propagation::Proceed
     });
+    let app_focus_out = app.clone();
     gtk_window.connect_focus_out_event(move |_, _| {
         super_pressed.set(false);
         last_super_tap.set(None);
         floating_shortcut_held.set(false);
+        if tab_switch_chord.borrow().has_pending() {
+            if let Some(source_id) = tab_switch_timer.take() {
+                source_id.remove();
+            }
+            tab_switch_chord.borrow_mut().cancel();
+            emit_tab_switch_hud(&app_focus_out, &win_label, "");
+        }
         glib::Propagation::Proceed
     });
     gtk_window.connect_destroy(move |_| controller.reset());
@@ -25845,6 +26146,17 @@ pub fn run() {
                     }
             }
 
+            #[cfg(target_os = "linux")]
+            {
+                // Eagerly warm the regular WebContext (NetworkProcess + encrypted cookie store)
+                // and prefetch DNS for the active search engine shortly after startup so the
+                // very first search from a New Tab does not stall on cold-start initialization.
+                let app_warm = app.handle().clone();
+                glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                    prewarm_search_provider_dns(&app_warm, MAIN_WINDOW_LABEL);
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -28362,8 +28674,12 @@ mod tests {
         assert!(poll8 > 0.0 && poll8 <= 10.0);
 
         let (lim16, cons16, strict16, _) = web_process_memory_pressure_budget(16 * 1024);
-        assert_eq!(lim16, 1024);
+        assert_eq!(lim16, 512);
         assert!(cons16 > 0.0 && cons16 < strict16 && strict16 < 1.0);
+
+        let (lim32, cons32, strict32, _) = web_process_memory_pressure_budget(32 * 1024);
+        assert_eq!(lim32, 768);
+        assert!(cons32 > 0.0 && cons32 < strict32 && strict32 < 1.0);
 
         assert_eq!(network_memory_pressure_limit_mib(8 * 1024), 128);
         assert_eq!(network_memory_pressure_limit_mib(16 * 1024), 192);

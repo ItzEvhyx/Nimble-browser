@@ -84,6 +84,7 @@ export interface UserPreferences {
   verticalTabs: boolean;
   collapsedVerticalTabs?: boolean;
   glassStyle?: "frosted-glass" | "liquid-glass";
+  glassGradientContrast?: number;
   preferDarkSites?: boolean;
   tabHoverPreviews?: boolean;
   tabHoverPreviewMemory?: boolean;

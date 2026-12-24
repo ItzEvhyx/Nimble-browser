@@ -136,17 +136,76 @@ fn proc_kib_bytes(raw: &str, field: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_drm_size_bytes(raw_value: &str) -> Option<u64> {
+    let mut parts = raw_value.split_whitespace();
+    let val = parts.next()?.parse::<u64>().ok()?;
+    let mult = match parts.next() {
+        Some("KiB") | Some("kB") => 1024u64,
+        Some("MiB") | Some("MB") => 1024 * 1024,
+        Some("GiB") | Some("GB") => 1024 * 1024 * 1024,
+        _ => 1,
+    };
+    Some(val.saturating_mul(mult))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_drm_fdinfo_resident_sys_bytes(raw: &str) -> Option<(String, u64)> {
+    let mut client_id: Option<&str> = None;
+    let mut sys_bytes: u64 = 0;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("drm-client-id:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                client_id = Some(trimmed);
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("drm-resident-gtt:")
+            .or_else(|| line.strip_prefix("drm-resident-system0:"))
+            .or_else(|| line.strip_prefix("drm-resident-system:"))
+            && let Some(bytes) = parse_drm_size_bytes(rest)
+        {
+            sys_bytes = sys_bytes.saturating_add(bytes);
+        }
+    }
+    let cid = client_id?;
+    (sys_bytes > 0).then(|| (cid.to_string(), sys_bytes))
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_drm_sys_bytes(pid: u32) -> u64 {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+        return 0;
+    };
+    let mut seen_clients = HashSet::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Some((client_id, bytes)) = parse_drm_fdinfo_resident_sys_bytes(&raw)
+            && seen_clients.insert(client_id)
+        {
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+    }
+    total_bytes
+}
+
+#[cfg(target_os = "linux")]
 fn read_proc_memory_bytes(pid: u32) -> u64 {
-    // Match the Linux tab preview. Summing RSS counts shared WebKit, GPU
-    // driver and font mappings in full in every renderer.
-    fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+    // Match the Linux tab preview (`procname.c`) for CPU mappings (Pss avoids
+    // double-counting shared WebKit/GTK/Mesa libraries), plus deduplicated resident
+    // DRM system RAM (`drm-resident-gtt` on AMD/nouveau, `drm-resident-system0` on
+    // Intel i915/Xe) which consumes real system RAM without appearing in `smaps_rollup`.
+    let cpu_bytes = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
         .ok()
         .and_then(|raw| proc_kib_bytes(&raw, "Pss:"))
         .or_else(|| {
             let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
             proc_kib_bytes(&status, "VmRSS:")
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+    cpu_bytes.saturating_add(read_proc_drm_sys_bytes(pid))
 }
 
 #[cfg(target_os = "linux")]
@@ -361,6 +420,28 @@ mod tests {
         assert_eq!(proc_kib_bytes("SwapPss: 9 kB", "Pss:"), None);
         assert_eq!(proc_kib_bytes("Pss: -1 kB", "Pss:"), None);
         assert_eq!(proc_kib_bytes("VmRSS: 12 kB", "VmRSS:"), Some(12288));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_drm_fdinfo_resident_sys_bytes_for_amd_and_intel() {
+        let amd = "drm-driver:\tamdgpu\ndrm-client-id:\t50\ndrm-resident-gtt:\t357844 KiB\n";
+        assert_eq!(
+            parse_drm_fdinfo_resident_sys_bytes(amd),
+            Some(("50".to_string(), 357_844 * 1024))
+        );
+        let intel = "drm-driver:\ti915\ndrm-client-id:\t592\ndrm-resident-system0:\t61484 KiB\n";
+        assert_eq!(
+            parse_drm_fdinfo_resident_sys_bytes(intel),
+            Some(("592".to_string(), 61_484 * 1024))
+        );
+        let mib = "drm-client-id:\t12\ndrm-resident-gtt:\t42 MiB\n";
+        assert_eq!(
+            parse_drm_fdinfo_resident_sys_bytes(mib),
+            Some(("12".to_string(), 42 * 1024 * 1024))
+        );
+        let zero = "drm-client-id:\t7\ndrm-resident-gtt:\t0\n";
+        assert_eq!(parse_drm_fdinfo_resident_sys_bytes(zero), None);
     }
 
     #[test]

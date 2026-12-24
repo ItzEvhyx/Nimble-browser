@@ -57,6 +57,28 @@ fn main() -> ExitCode {
             if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
                 std::env::set_var("MALLOC_ARENA_MAX", "2");
             }
+            if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+                std::env::set_var("MALLOC_TRIM_THRESHOLD_", "131072");
+            }
+            // Bound WebKitGTK 2.54 Skia/Mesa GPU thread & MSAA surface sprawl per process.
+            // Without this, each WebKitWebProcess on multi-core AMD/Intel laptops spawns
+            // multiple EGL/Mesa glthread contexts + 6 Skia workers + 4x MSAA render targets,
+            // pinning 150-450 MiB of APU GTT/system GPU memory per tab and in the topbar UI.
+            if std::env::var_os("WEBKIT_SKIA_GPU_PAINTING_THREADS").is_none() {
+                std::env::set_var("WEBKIT_SKIA_GPU_PAINTING_THREADS", "1");
+            }
+            if std::env::var_os("WEBKIT_SKIA_CPU_PAINTING_THREADS").is_none() {
+                std::env::set_var("WEBKIT_SKIA_CPU_PAINTING_THREADS", "2");
+            }
+            if std::env::var_os("WEBKIT_SKIA_MSAA_SAMPLE_COUNT").is_none() {
+                std::env::set_var("WEBKIT_SKIA_MSAA_SAMPLE_COUNT", "0");
+            }
+            if std::env::var_os("WEBKIT_SKIA_ENABLE_DYNAMIC_MSAA").is_none() {
+                std::env::set_var("WEBKIT_SKIA_ENABLE_DYNAMIC_MSAA", "0");
+            }
+            if std::env::var_os("mesa_glthread").is_none() {
+                std::env::set_var("mesa_glthread", "false");
+            }
             // Let JavaScriptCore age out cold startup code earlier on small
             // machines. Keep JIT compilation and normal GC scheduling intact.
             // This WebKit port option is inherited by the web processes.

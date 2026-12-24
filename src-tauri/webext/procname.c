@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -251,13 +252,99 @@ static guint64 nimble_read_proc_kb_field(const char *path, const char *prefix) {
     return kb;
 }
 
+static guint64 nimble_parse_drm_size_bytes(const char *val_str) {
+    unsigned long long val = 0;
+    char unit[16] = {0};
+    int matched = sscanf(val_str, "%llu %15s", &val, unit);
+    if (matched < 1 || val == 0) {
+        return 0;
+    }
+    guint64 mult = 1ULL;
+    if (matched >= 2) {
+        if (strcmp(unit, "KiB") == 0 || strcmp(unit, "kB") == 0) {
+            mult = 1024ULL;
+        } else if (strcmp(unit, "MiB") == 0 || strcmp(unit, "MB") == 0) {
+            mult = 1024ULL * 1024ULL;
+        } else if (strcmp(unit, "GiB") == 0 || strcmp(unit, "GB") == 0) {
+            mult = 1024ULL * 1024ULL * 1024ULL;
+        }
+    }
+    return (guint64)val * mult;
+}
+
+static guint64 nimble_self_drm_sys_bytes(void) {
+    DIR *dir = opendir("/proc/self/fdinfo");
+    if (!dir) {
+        return 0;
+    }
+    guint64 seen_clients[32];
+    size_t seen_count = 0;
+    guint64 total_bytes = 0;
+    struct dirent *ent = NULL;
+    char path[128];
+    char line[256];
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+            continue;
+        }
+        int n = snprintf(path, sizeof(path), "/proc/self/fdinfo/%s", ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(path)) {
+            continue;
+        }
+        FILE *fp = fopen(path, "r");
+        if (!fp) {
+            continue;
+        }
+        gboolean has_client = FALSE;
+        guint64 client_id = 0;
+        guint64 fd_bytes = 0;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (strncmp(line, "drm-client-id:", 14) == 0) {
+                unsigned long long cid = 0;
+                if (sscanf(line + 14, "%llu", &cid) == 1) {
+                    has_client = TRUE;
+                    client_id = (guint64)cid;
+                }
+            } else if (strncmp(line, "drm-resident-gtt:", 17) == 0) {
+                fd_bytes += nimble_parse_drm_size_bytes(line + 17);
+            } else if (strncmp(line, "drm-resident-system0:", 21) == 0) {
+                fd_bytes += nimble_parse_drm_size_bytes(line + 21);
+            } else if (strncmp(line, "drm-resident-system:", 20) == 0) {
+                fd_bytes += nimble_parse_drm_size_bytes(line + 20);
+            }
+        }
+        fclose(fp);
+        if (!has_client || fd_bytes == 0) {
+            continue;
+        }
+        gboolean duplicate = FALSE;
+        for (size_t i = 0; i < seen_count; i++) {
+            if (seen_clients[i] == client_id) {
+                duplicate = TRUE;
+                break;
+            }
+        }
+        if (!duplicate) {
+            if (seen_count < 32) {
+                seen_clients[seen_count++] = client_id;
+            }
+            total_bytes += fd_bytes;
+        }
+    }
+    closedir(dir);
+    return total_bytes;
+}
+
 static guint64 nimble_self_memory_bytes(void) {
+    guint64 cpu_bytes = 0;
     guint64 pss_kb = nimble_read_proc_kb_field("/proc/self/smaps_rollup", "Pss:");
     if (pss_kb > 0) {
-        return pss_kb * 1024ULL;
+        cpu_bytes = pss_kb * 1024ULL;
+    } else {
+        guint64 rss_kb = nimble_read_proc_kb_field("/proc/self/status", "VmRSS:");
+        cpu_bytes = rss_kb * 1024ULL;
     }
-    guint64 rss_kb = nimble_read_proc_kb_field("/proc/self/status", "VmRSS:");
-    return rss_kb * 1024ULL;
+    return cpu_bytes + nimble_self_drm_sys_bytes();
 }
 
 // This library is also preloaded by non-WebKit helpers, so resolve WebKit
