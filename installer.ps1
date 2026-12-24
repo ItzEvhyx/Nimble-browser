@@ -44,7 +44,7 @@ function Assert-ValidRepo {
 function Assert-ValidVersionTag {
     param([string]$TagValue)
     if ([string]::IsNullOrWhiteSpace($TagValue) -or ($TagValue -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') -or ($TagValue -like '*..*')) {
-        throw "Invalid release version tag: '$TagValue' (expected format like v1.1.2)."
+        throw "Invalid release version tag: '$TagValue' (expected format like v1.1.4)."
     }
 }
 

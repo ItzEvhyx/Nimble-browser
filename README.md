@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest stable release: v1.1.2</strong>
+  <strong>Latest stable release: v1.1.4</strong>
 </p>
 
 <p align="center">
@@ -209,10 +209,10 @@ You can also update via the direct native installers above or by re-running the 
 To install or pin a specific version tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.1.2
+curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.1.4
 ```
 ```powershell
-.\installer.ps1 -Version v1.1.2
+.\installer.ps1 -Version v1.1.4
 ```
 
 ## Uninstalling

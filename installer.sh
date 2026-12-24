@@ -4,7 +4,7 @@
 #
 # Usage:
 #   Install / Update: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash
-#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.1.2
+#   Specific version: curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --version v1.1.4
 #   Uninstall:        curl -fsSL https://raw.githubusercontent.com/ItzEvhyx/Nimble-browser/main/installer.sh | bash -s -- --uninstall
 
 set -euo pipefail
@@ -42,7 +42,7 @@ validate_repo() {
 validate_version_tag() {
     local tag="$1"
     if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]] || [[ "${tag}" == *".."* ]]; then
-        die "invalid release version tag: '${tag}' (expected format like v1.1.2)."
+        die "invalid release version tag: '${tag}' (expected format like v1.1.4)."
     fi
 }
 
@@ -99,7 +99,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --version)
             if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-                die "--version requires a release tag (e.g. v1.1.2)."
+                die "--version requires a release tag (e.g. v1.1.4)."
             fi
             shift
             REQUESTED_VERSION="$1"
@@ -107,7 +107,7 @@ while [ "$#" -gt 0 ]; do
         --version=*)
             REQUESTED_VERSION="${1#*=}"
             if [ -z "${REQUESTED_VERSION}" ]; then
-                die "--version requires a release tag (e.g. v1.1.2)."
+                die "--version requires a release tag (e.g. v1.1.4)."
             fi
             ;;
         -h|--help)
@@ -118,7 +118,7 @@ Usage:
   installer.sh [options]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g. v1.1.2)
+  --version <tag>   Install a specific release tag (e.g. v1.1.4)
   --no-launch       Do not automatically launch Nimble after installing
   --uninstall       Remove the Nimble binary, desktop launcher, and icons
   --purge           With --uninstall, also delete local Nimble profile data
