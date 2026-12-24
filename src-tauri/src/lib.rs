@@ -2553,8 +2553,8 @@ fn parse_non_linux_shortcut_digit(key_str: &str) -> Option<u8> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn non_linux_tab_switch_chords() -> &'static Mutex<HashMap<String, (tab_layout::TabSwitchChord, u64)>>
-{
+fn non_linux_tab_switch_chords()
+-> &'static Mutex<HashMap<String, (tab_layout::TabSwitchChord, u64)>> {
     static CHORDS: OnceLock<Mutex<HashMap<String, (tab_layout::TabSwitchChord, u64)>>> =
         OnceLock::new();
     CHORDS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -3012,79 +3012,82 @@ pub(crate) fn dispatch_non_linux_content_shortcut(
         return true;
     }
 
-    if ctrl_held && !shift_held && !alt_held && !super_held {
-        if let Some(digit) = parse_non_linux_shortcut_digit(key_str) {
-            let tab_count = state
-                .snapshot_for(win)
-                .map(|snap| snap.tabs.len())
-                .unwrap_or(0);
-            let (outcome, seq) = {
-                let mut map = non_linux_tab_switch_chords()
-                    .lock()
-                    .expect("tab switch chord lock poisoned");
-                let entry = map.entry(win.to_string()).or_default();
-                let should_consume = entry.0.has_pending() || digit != 0;
-                if should_consume && tab_count > 0 {
-                    entry.1 = entry.1.wrapping_add(1);
-                    (entry.0.push_digit(digit, tab_count), entry.1)
-                } else {
-                    (tab_layout::TabSwitchChordOutcome::Ignored, entry.1)
-                }
-            };
-            match outcome {
-                tab_layout::TabSwitchChordOutcome::Commit { tab_index } => {
-                    if !is_repeat {
-                        let app_h = app.clone();
-                        let w = win.to_string();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            emit_tab_switch_hud(&app_h, &w, "");
-                            select_tab_by_index(&app_h, &w, tab_index);
-                        });
-                    }
-                    return true;
-                }
-                tab_layout::TabSwitchChordOutcome::Pending { buffer } => {
-                    if !is_repeat {
-                        let app_h = app.clone();
-                        let w = win.to_string();
-                        emit_tab_switch_hud(&app_h, &w, &buffer);
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(TAB_SWITCH_CHORD_TIMEOUT_MS))
-                                .await;
-                            let flushed = {
-                                let tab_count = app_h
-                                    .state::<ShellState>()
-                                    .snapshot_for(&w)
-                                    .map(|snap| snap.tabs.len())
-                                    .unwrap_or(0);
-                                let mut map = non_linux_tab_switch_chords()
-                                    .lock()
-                                    .expect("tab switch chord lock poisoned");
-                                map.get_mut(&w).and_then(|entry| {
-                                    (entry.1 == seq)
-                                        .then(|| entry.0.flush_pending(tab_count))
-                                        .flatten()
-                                })
-                            };
-                            emit_tab_switch_hud(&app_h, &w, "");
-                            if let Some(tab_index) = flushed {
-                                let app_sel = app_h.clone();
-                                let w_sel = w.clone();
-                                let _ = tauri::async_runtime::spawn_blocking(move || {
-                                    select_tab_by_index(&app_sel, &w_sel, tab_index);
-                                })
-                                .await;
-                            }
-                        });
-                    }
-                    return true;
-                }
-                tab_layout::TabSwitchChordOutcome::OutOfRange => {
-                    emit_tab_switch_hud(app, win, "");
-                    return true;
-                }
-                tab_layout::TabSwitchChordOutcome::Ignored => {}
+    if ctrl_held
+        && !shift_held
+        && !alt_held
+        && !super_held
+        && let Some(digit) = parse_non_linux_shortcut_digit(key_str)
+    {
+        let tab_count = state
+            .snapshot_for(win)
+            .map(|snap| snap.tabs.len())
+            .unwrap_or(0);
+        let (outcome, seq) = {
+            let mut map = non_linux_tab_switch_chords()
+                .lock()
+                .expect("tab switch chord lock poisoned");
+            let entry = map.entry(win.to_string()).or_default();
+            let should_consume = entry.0.has_pending() || digit != 0;
+            if should_consume && tab_count > 0 {
+                entry.1 = entry.1.wrapping_add(1);
+                (entry.0.push_digit(digit, tab_count), entry.1)
+            } else {
+                (tab_layout::TabSwitchChordOutcome::Ignored, entry.1)
             }
+        };
+        match outcome {
+            tab_layout::TabSwitchChordOutcome::Commit { tab_index } => {
+                if !is_repeat {
+                    let app_h = app.clone();
+                    let w = win.to_string();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        emit_tab_switch_hud(&app_h, &w, "");
+                        select_tab_by_index(&app_h, &w, tab_index);
+                    });
+                }
+                return true;
+            }
+            tab_layout::TabSwitchChordOutcome::Pending { buffer } => {
+                if !is_repeat {
+                    let app_h = app.clone();
+                    let w = win.to_string();
+                    emit_tab_switch_hud(&app_h, &w, &buffer);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(TAB_SWITCH_CHORD_TIMEOUT_MS))
+                            .await;
+                        let flushed = {
+                            let tab_count = app_h
+                                .state::<ShellState>()
+                                .snapshot_for(&w)
+                                .map(|snap| snap.tabs.len())
+                                .unwrap_or(0);
+                            let mut map = non_linux_tab_switch_chords()
+                                .lock()
+                                .expect("tab switch chord lock poisoned");
+                            map.get_mut(&w).and_then(|entry| {
+                                (entry.1 == seq)
+                                    .then(|| entry.0.flush_pending(tab_count))
+                                    .flatten()
+                            })
+                        };
+                        emit_tab_switch_hud(&app_h, &w, "");
+                        if let Some(tab_index) = flushed {
+                            let app_sel = app_h.clone();
+                            let w_sel = w.clone();
+                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                                select_tab_by_index(&app_sel, &w_sel, tab_index);
+                            })
+                            .await;
+                        }
+                    });
+                }
+                return true;
+            }
+            tab_layout::TabSwitchChordOutcome::OutOfRange => {
+                emit_tab_switch_hud(app, win, "");
+                return true;
+            }
+            tab_layout::TabSwitchChordOutcome::Ignored => {}
         }
     } else if let Ok(mut map) = non_linux_tab_switch_chords().lock()
         && let Some(entry) = map.get_mut(win)
@@ -18350,57 +18353,57 @@ fn attach_window_shortcuts(app: &AppHandle, win: &str, window: &tauri::Window) {
                 }
                 return true;
             }
-            if ctrl && !inspector_focused {
-                if let Some(digit) = gdk_key_to_digit(key) {
-                    let has_pending = tab_switch_chord.borrow().has_pending();
-                    if has_pending || digit != 0 {
-                        let tab_count = app_handle
-                            .state::<ShellState>()
-                            .snapshot_for(&w)
-                            .map(|snap| snap.tabs.len())
-                            .unwrap_or(0);
-                        if tab_count > 0 {
-                            if let Some(source_id) = tab_switch_timer.take() {
-                                source_id.remove();
+            if ctrl
+                && !inspector_focused
+                && let Some(digit) = gdk_key_to_digit(key)
+            {
+                let has_pending = tab_switch_chord.borrow().has_pending();
+                if has_pending || digit != 0 {
+                    let tab_count = app_handle
+                        .state::<ShellState>()
+                        .snapshot_for(&w)
+                        .map(|snap| snap.tabs.len())
+                        .unwrap_or(0);
+                    if tab_count > 0 {
+                        if let Some(source_id) = tab_switch_timer.take() {
+                            source_id.remove();
+                        }
+                        let outcome = tab_switch_chord.borrow_mut().push_digit(digit, tab_count);
+                        match outcome {
+                            tab_layout::TabSwitchChordOutcome::Commit { tab_index } => {
+                                emit_tab_switch_hud(&app_handle, &w, "");
+                                select_tab_by_index(&app_handle, &w, tab_index);
+                                return true;
                             }
-                            let outcome = tab_switch_chord.borrow_mut().push_digit(digit, tab_count);
-                            match outcome {
-                                tab_layout::TabSwitchChordOutcome::Commit { tab_index } => {
-                                    emit_tab_switch_hud(&app_handle, &w, "");
-                                    select_tab_by_index(&app_handle, &w, tab_index);
-                                    return true;
-                                }
-                                tab_layout::TabSwitchChordOutcome::Pending { buffer } => {
-                                    emit_tab_switch_hud(&app_handle, &w, &buffer);
-                                    let chord_ref = Rc::clone(&tab_switch_chord);
-                                    let timer_ref = Rc::clone(&tab_switch_timer);
-                                    let app_t = app_handle.clone();
-                                    let w_t = w.clone();
-                                    tab_switch_timer.set(Some(glib::timeout_add_local_once(
-                                        Duration::from_millis(TAB_SWITCH_CHORD_TIMEOUT_MS),
-                                        move || {
-                                            timer_ref.set(None);
-                                            let count = app_t
-                                                .state::<ShellState>()
-                                                .snapshot_for(&w_t)
-                                                .map(|snap| snap.tabs.len())
-                                                .unwrap_or(0);
-                                            let flushed =
-                                                chord_ref.borrow_mut().flush_pending(count);
-                                            emit_tab_switch_hud(&app_t, &w_t, "");
-                                            if let Some(idx) = flushed {
-                                                select_tab_by_index(&app_t, &w_t, idx);
-                                            }
-                                        },
-                                    )));
-                                    return true;
-                                }
-                                tab_layout::TabSwitchChordOutcome::OutOfRange => {
-                                    emit_tab_switch_hud(&app_handle, &w, "");
-                                    return true;
-                                }
-                                tab_layout::TabSwitchChordOutcome::Ignored => {}
+                            tab_layout::TabSwitchChordOutcome::Pending { buffer } => {
+                                emit_tab_switch_hud(&app_handle, &w, &buffer);
+                                let chord_ref = Rc::clone(&tab_switch_chord);
+                                let timer_ref = Rc::clone(&tab_switch_timer);
+                                let app_t = app_handle.clone();
+                                let w_t = w.clone();
+                                tab_switch_timer.set(Some(glib::timeout_add_local_once(
+                                    Duration::from_millis(TAB_SWITCH_CHORD_TIMEOUT_MS),
+                                    move || {
+                                        timer_ref.set(None);
+                                        let count = app_t
+                                            .state::<ShellState>()
+                                            .snapshot_for(&w_t)
+                                            .map(|snap| snap.tabs.len())
+                                            .unwrap_or(0);
+                                        let flushed = chord_ref.borrow_mut().flush_pending(count);
+                                        emit_tab_switch_hud(&app_t, &w_t, "");
+                                        if let Some(idx) = flushed {
+                                            select_tab_by_index(&app_t, &w_t, idx);
+                                        }
+                                    },
+                                )));
+                                return true;
                             }
+                            tab_layout::TabSwitchChordOutcome::OutOfRange => {
+                                emit_tab_switch_hud(&app_handle, &w, "");
+                                return true;
+                            }
+                            tab_layout::TabSwitchChordOutcome::Ignored => {}
                         }
                     }
                 }
